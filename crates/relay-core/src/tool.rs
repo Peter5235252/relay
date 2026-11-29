@@ -102,201 +102,219 @@ impl Tool {
     }
 }
 
-/// Heuristic: is a shell command likely non-destructive/read-only?
+/// Read-only commands that may be auto-approved (first word, lowercased).
+const SAFE_COMMANDS: &[&str] = &[
+    // POSIX
+    "ls",
+    "cat",
+    "head",
+    "tail",
+    "grep",
+    "rg",
+    "find",
+    "pwd",
+    "echo",
+    "whoami",
+    "id",
+    "uname",
+    "which",
+    "type",
+    "stat",
+    "file",
+    "wc",
+    "du",
+    "df",
+    "tree",
+    "hostname",
+    // PowerShell / cmd
+    "dir",
+    "get-childitem",
+    "gci",
+    "get-content",
+    "gc",
+    "get-location",
+    "get-item",
+    "gi",
+    "get-itemproperty",
+    "get-process",
+    "gps",
+    "get-service",
+    "gsv",
+    "get-date",
+    "get-command",
+    "gcm",
+    "get-help",
+    "help",
+    "select-string",
+    "sls",
+    "measure-object",
+    "measure",
+    "test-path",
+    "resolve-path",
+    "get-filehash",
+    "get-acl",
+    "systeminfo",
+    "ipconfig",
+    "get-netipaddress",
+    "get-netadapter",
+    "get-volume",
+    "get-disk",
+    "get-computerinfo",
+    "get-culture",
+    "get-timezone",
+    "ver",
+    "where.exe",
+    "more",
+];
+
+const FIND_DENIED: &[&str] = &[
+    "-delete", "-exec", "-execdir", "-ok", "-okdir", "-fprint", "-fprint0", "-fprintf", "-fls",
+];
+
+const GIT_SAFE_SUBCOMMANDS: &[&str] = &[
+    "status",
+    "log",
+    "diff",
+    "show",
+    "branch",
+    "rev-parse",
+    "describe",
+    "ls-files",
+    "remote",
+];
+
+const GIT_BRANCH_DENIED: &[&str] = &[
+    "-d",
+    "-D",
+    "-m",
+    "-M",
+    "-c",
+    "-C",
+    "--delete",
+    "--move",
+    "--copy",
+    "--set-upstream-to",
+    "-u",
+];
+
+/// Heuristic: is a shell command read-only enough to auto-approve?
 ///
-/// This covers both POSIX shells and PowerShell/cmd so auto-approval behaves
-/// the same on every platform.
+/// Deliberately strict: no shell metacharacters (chaining, pipes, redirects,
+/// substitution), and the first word must be on an exact allowlist with
+/// per-command argument checks. Anything else requires explicit approval.
 pub fn is_command_nondestructive(cmd: &str) -> bool {
-    let c = cmd.trim().to_lowercase();
-    let safe_prefixes = [
-        // POSIX
-        "ls",
-        "cat ",
-        "head ",
-        "tail ",
-        "grep ",
-        "rg ",
-        "find ",
-        "pwd",
-        "echo ",
-        "whoami",
-        "id",
-        "uname",
-        "which ",
-        "type ",
-        "env",
-        "printenv",
-        "stat ",
-        "file ",
-        "wc ",
-        "du ",
-        "df ",
-        "tree",
-        // PowerShell / cmd
-        "dir",
-        "get-childitem",
-        "gci",
-        "get-content",
-        "gc ",
-        "get-location",
-        "get-item",
-        "gi ",
-        "get-itemproperty",
-        "get-process",
-        "gps",
-        "get-service",
-        "gsv",
-        "get-date",
-        "get-command",
-        "gcm",
-        "get-help",
-        "help ",
-        "select-string",
-        "sls ",
-        "measure-object",
-        "measure",
-        "test-path",
-        "resolve-path",
-        "get-filehash",
-        "get-acl",
-        "hostname",
-        "systeminfo",
-        "ipconfig",
-        "get-netipaddress",
-        "get-netadapter",
-        "get-volume",
-        "get-disk",
-        "get-computerinfo",
-        "get-culture",
-        "get-timezone",
-        "ver",
-        "where.exe",
-        "more ",
-        // Version checks
-        "git status",
-        "git log",
-        "git diff",
-        "git show",
-        "git branch",
-        "git rev-parse",
-        "git describe",
-        "git ls-files",
-        "git remote -v",
-        "cargo --version",
-        "rustc --version",
-        "python3 --version",
-        "python --version",
-        "node --version",
-        "pwsh --version",
-        "powershell -version",
-    ];
+    let c = cmd.trim();
     if c.is_empty() {
         return false;
     }
-    // obvious destructive patterns
-    let bad = [
-        // POSIX
-        " rm ",
-        "rm ",
-        "sudo",
-        "pkexec",
-        "mv ",
-        "cp ",
-        "chmod",
-        "chown",
-        "dd ",
-        "mkfs",
-        "shutdown",
-        "reboot",
-        "kill",
-        "pkill",
-        "tee ",
-        "curl ",
-        "wget ",
-        "pip install",
-        "npm install",
-        "apt",
-        "pacman",
-        "dnf",
-        "systemctl",
-        // PowerShell / cmd
-        "remove-item",
-        "ri ",
-        "del ",
-        "erase ",
-        "rd ",
-        "rmdir",
-        "move-item",
-        "copy-item",
-        "set-content",
-        "add-content",
-        "clear-content",
-        "out-file",
-        "new-item",
-        "invoke-expression",
-        "iex ",
-        "invoke-webrequest",
-        "iwr ",
-        "invoke-restmethod",
-        "irm ",
-        "start-process",
-        "saps ",
-        "start-job",
-        "stop-process",
-        "spps ",
-        "taskkill",
-        "stop-computer",
-        "restart-computer",
-        "clear-disk",
-        "initialize-disk",
-        "diskpart",
-        "format-volume",
-        "reg ",
-        "reg.exe",
-        "sc.exe",
-        "schtasks",
-        "wmic",
-        "takeown",
-        "icacls",
-        "bcdedit",
-        "cipher ",
-        "manage-bde",
-        "net user",
-        "net localgroup",
-        "set-executionpolicy",
-        "install-module",
-        "install-package",
-        "winget",
-        "choco ",
-        "scoop ",
-        ">",
-        ">>",
+    if c.chars()
+        .any(|ch| matches!(ch, ';' | '&' | '|' | '`' | '$' | '>' | '<') || ch.is_control())
+    {
+        return false;
+    }
+    let words: Vec<&str> = c.split_whitespace().collect();
+    let first = words[0].to_lowercase();
+    let args = &words[1..];
+    match first.as_str() {
+        "find" => !args
+            .iter()
+            .any(|a| FIND_DENIED.contains(&a.to_lowercase().as_str())),
+        "git" => {
+            let Some(sub) = args.first() else {
+                return false;
+            };
+            let rest = &args[1..];
+            if !GIT_SAFE_SUBCOMMANDS.contains(sub) {
+                return false;
+            }
+            if rest
+                .iter()
+                .any(|a| a.starts_with("--output") || a.starts_with("-o"))
+            {
+                return false;
+            }
+            match *sub {
+                "branch" => !rest.iter().any(|a| {
+                    GIT_BRANCH_DENIED.contains(a)
+                        || a.starts_with("--set-upstream-to")
+                        || a.starts_with("--delete")
+                        || a.starts_with("--move")
+                        || a.starts_with("--copy")
+                }),
+                "remote" => rest.is_empty() || rest == ["-v"],
+                _ => true,
+            }
+        }
+        "cargo" | "rustc" | "python" | "python3" | "node" | "pwsh" => args == ["--version"],
+        "powershell" => args.len() == 1 && args[0].eq_ignore_ascii_case("-version"),
+        other => SAFE_COMMANDS.contains(&other),
+    }
+}
+
+/// Does this path point at credentials/secrets or escape via `..`?
+pub fn is_sensitive_path(path: &str) -> bool {
+    let p = path.to_lowercase().replace('\\', "/");
+    if p.contains("..") || p.contains(".config/gcloud") || p.contains("/etc/shadow") {
+        return true;
+    }
+    const DIRS: &[&str] = &[
+        ".ssh",
+        ".gnupg",
+        ".aws",
+        ".azure",
+        ".kube",
+        ".docker",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        ".git-credentials",
+        ".password-store",
+        "keychains",
+        "relay",
     ];
-    for b in bad {
-        if c.contains(b) || c.starts_with(b.trim()) {
-            return false;
+    let mut comps = p.split('/').filter(|s| !s.is_empty()).peekable();
+    let mut last = "";
+    while let Some(comp) = comps.next() {
+        if DIRS.contains(&comp) {
+            return true;
+        }
+        if comps.peek().is_none() {
+            last = comp;
         }
     }
-    safe_prefixes.iter().any(|p| c == *p || c.starts_with(p))
+    last.starts_with(".env")
+        || last.ends_with("id_rsa")
+        || last.ends_with("id_ed25519")
+        || last.ends_with(".pem")
+        || last.ends_with(".key")
 }
 
 /// Should this tool call be auto-approved given mode/policy?
+///
+/// `fetch_url` is never auto-approved (except by `ToolApproval::All`) because
+/// the URL can carry exfiltrated data. Callers must prompt when this is false.
 pub fn should_auto_approve(
     mode: AgentMode,
     policy: ToolApproval,
     name: &str,
     args: &serde_json::Value,
 ) -> bool {
+    let path_ok = || {
+        let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
+        !is_sensitive_path(path)
+    };
     match mode {
-        AgentMode::Plan => matches!(
-            name,
-            "read_file" | "list_dir" | "delegate" | "web_search" | "fetch_url"
-        ),
+        AgentMode::Plan => match name {
+            "read_file" | "list_dir" => path_ok(),
+            "delegate" | "web_search" => true,
+            _ => false,
+        },
         AgentMode::Build => match policy {
             ToolApproval::All => true,
             ToolApproval::None => false,
             ToolApproval::NonDestructive => match name {
-                "read_file" | "list_dir" | "web_search" | "fetch_url" => true,
+                "read_file" | "list_dir" => path_ok(),
+                "web_search" => true,
                 "run_command" => {
                     let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
                     is_command_nondestructive(cmd)
@@ -304,6 +322,173 @@ pub fn should_auto_approve(
                 _ => false,
             },
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn command_heuristic() {
+        let deny = [
+            "",
+            "   ",
+            "python3 --version; python -c \"import os\"",
+            "cat x | sh",
+            "ls && rm -rf /",
+            "ls & rm x",
+            "echo `id`",
+            "echo $(id)",
+            "echo $HOME",
+            "echo hi > f",
+            "cat < f",
+            "ls\nrm x",
+            "ls\r\nrm x",
+            "find . -delete",
+            "find . -exec rm {} ;",
+            "find . -execdir rm {} +",
+            "find . -fprint out",
+            "git branch -D x",
+            "git branch --delete x",
+            "git branch -m a b",
+            "git branch --set-upstream-to=origin/x",
+            "git diff --output=x",
+            "git log -o x",
+            "git push",
+            "git remote add x y",
+            "git",
+            "lsblk",
+            "idle",
+            "env",
+            "printenv",
+            "python --version --foo",
+            "python -c pass",
+            "cargo --version x",
+            "rm x",
+            "curl http://x",
+        ];
+        for c in deny {
+            assert!(!is_command_nondestructive(c), "should deny: {c:?}");
+        }
+        let allow = [
+            "ls",
+            "ls -la src",
+            "cat Cargo.toml",
+            "grep -rn foo .",
+            "find . -name '*.rs'",
+            "git status",
+            "git log --oneline -5",
+            "git diff HEAD~1",
+            "git branch",
+            "git branch -a",
+            "git remote",
+            "git remote -v",
+            "cargo --version",
+            "python3 --version",
+            "node --version",
+            "powershell -version",
+            "Get-ChildItem -Recurse",
+            "pwd",
+            "  whoami  ",
+        ];
+        for c in allow {
+            assert!(is_command_nondestructive(c), "should allow: {c:?}");
+        }
+    }
+
+    #[test]
+    fn sensitive_paths() {
+        for p in [
+            "/home/u/.ssh/id_rsa",
+            "~/.aws/credentials",
+            "C:\\Users\\u\\.ssh\\config",
+            "/home/u/.config/gcloud/x",
+            "/etc/shadow",
+            "project/.env",
+            "project/.env.local",
+            "../secret",
+            "a/b/server.pem",
+            "a/tls.key",
+            "/home/u/.local/share/relay/db",
+            "/home/u/.npmrc",
+            "/home/u/Library/Keychains/login.keychain",
+            "keys/id_ed25519",
+        ] {
+            assert!(is_sensitive_path(p), "should be sensitive: {p}");
+        }
+        for p in [
+            "src/main.rs",
+            "/home/u/project/README.md",
+            ".",
+            "docs/environment.md",
+        ] {
+            assert!(!is_sensitive_path(p), "should not be sensitive: {p}");
+        }
+    }
+
+    #[test]
+    fn auto_approve_policy() {
+        let ok = json!({"path": "src/lib.rs"});
+        let bad = json!({"path": "/home/u/.ssh/id_rsa"});
+        let url = json!({"url": "https://example.com"});
+        for mode in [AgentMode::Plan, AgentMode::Build] {
+            assert!(!should_auto_approve(
+                mode,
+                ToolApproval::NonDestructive,
+                "fetch_url",
+                &url
+            ));
+            assert!(!should_auto_approve(
+                mode,
+                ToolApproval::None,
+                "fetch_url",
+                &url
+            ));
+        }
+        assert!(should_auto_approve(
+            AgentMode::Build,
+            ToolApproval::All,
+            "fetch_url",
+            &url
+        ));
+        assert!(should_auto_approve(
+            AgentMode::Plan,
+            ToolApproval::None,
+            "read_file",
+            &ok
+        ));
+        assert!(!should_auto_approve(
+            AgentMode::Plan,
+            ToolApproval::None,
+            "read_file",
+            &bad
+        ));
+        assert!(should_auto_approve(
+            AgentMode::Build,
+            ToolApproval::NonDestructive,
+            "list_dir",
+            &ok
+        ));
+        assert!(!should_auto_approve(
+            AgentMode::Build,
+            ToolApproval::NonDestructive,
+            "list_dir",
+            &bad
+        ));
+        assert!(should_auto_approve(
+            AgentMode::Build,
+            ToolApproval::NonDestructive,
+            "run_command",
+            &json!({"command": "git status"})
+        ));
+        assert!(!should_auto_approve(
+            AgentMode::Build,
+            ToolApproval::NonDestructive,
+            "run_command",
+            &json!({"command": "ls; rm x"})
+        ));
     }
 }
 
