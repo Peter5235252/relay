@@ -254,7 +254,18 @@ pub fn is_command_nondestructive(cmd: &str) -> bool {
 /// Does this path point at credentials/secrets or escape via `..`?
 pub fn is_sensitive_path(path: &str) -> bool {
     let p = path.to_lowercase().replace('\\', "/");
-    if p.contains("..") || p.contains(".config/gcloud") || p.contains("/etc/shadow") {
+    // Relay's own data dir (encrypted DB, model downloads) on each platform.
+    const RELAY_DATA: &[&str] = &[
+        ".local/share/relay/",
+        "application support/relay/",
+        "appdata/roaming/relay/",
+    ];
+    let with_slash = format!("{p}/");
+    if p.contains("..")
+        || p.contains(".config/gcloud")
+        || p.contains("/etc/shadow")
+        || RELAY_DATA.iter().any(|d| with_slash.contains(d))
+    {
         return true;
     }
     const DIRS: &[&str] = &[
@@ -270,7 +281,6 @@ pub fn is_sensitive_path(path: &str) -> bool {
         ".git-credentials",
         ".password-store",
         "keychains",
-        "relay",
     ];
     let mut comps = p.split('/').filter(|s| !s.is_empty()).peekable();
     let mut last = "";
@@ -421,6 +431,8 @@ mod tests {
         for p in [
             "src/main.rs",
             "/home/u/project/README.md",
+            "/home/user/relay/crates/relay-core/src/tool.rs",
+            "C:\\Users\\u\\AppData\\Roaming\\relay-notes\\a.txt",
             ".",
             "docs/environment.md",
         ] {
