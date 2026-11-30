@@ -22,6 +22,8 @@ relay-engine.workspace = true
 relay-providers.workspace = true
 relay-store.workspace = true
 chrono.workspace = true
+crossterm = { version = "0.29", default-features = false }
+reedline = { version = "0.53", default-features = false }
 rpassword = "7"
 serde.workspace = true
 serde_json.workspace = true

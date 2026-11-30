@@ -1023,49 +1023,21 @@ Environment:
 "
 }
 
-pub fn chat_help() -> &'static str {
-    "\
+pub fn chat_help() -> String {
+    format!(
+        "\
 Usage: relay-cli [chat] [options] [prompt...]
 
-Interactive commands:
-  /help                 Show chat commands
-  /new                  Start a new conversation
-  /sessions [query]     List or search conversations
-  /open <id|index>      Open a conversation (index from /sessions)
-  /show [n]             Show transcript (all, or the last n messages)
-  /edit <n> <text>      Edit a user message, delete later turns, regenerate
-  /retry                Regenerate the last turn
-  /model [slug]         Show or switch the conversation's model
-  /models               List all models
-  /mode [chat|work]     Switch interaction mode
-  /plan | /build        Switch Plan/Build agent mode
-  /reasoning [level]    Show or set reasoning effort
-  /temperature [value]  Show or set sampling temperature (0.0-2.0)
-  /max-output [tokens|default]  Show or set the output cap
-  /instructions [text|clear|file <path>]  Show or set custom instructions
-  /approval [policy]    Show or set tool approval policy
-  /thinking [on|off]    Show or hide reasoning
-  /rename <title>       Rename the current conversation
-  /pin | /unpin         Pin or unpin the current conversation
-  /archive              Archive the current conversation
-  /delete               Delete the current conversation (asks first)
-  /export [file]        Export the conversation as Markdown
-  /copy [n|last]        Copy a message to the clipboard
-  /clear                Clear the screen and show the header again
-  /settings             Show settings
-  /presets              List personality presets
-  /preset <id>          Use a personality preset
-  /memory [list|add|delete]  Manage cross-session memories
-  /tools                List tools active in this mode
-  /web <query>          Search the web directly
-  /fetch <url>          Fetch a page directly
-  /mcp                  List configured MCP tools
-  /status               Runtime/connectivity status
-  /quit                 Exit
-
+Interactive commands (Tab completes commands, models, ids and paths):
+{commands}
+Keys (in a terminal): Up/Down and Ctrl-R recall earlier prompts, Alt-Enter
+inserts a newline, pasted multi-line text stays one message. End a line with \\
+to continue it on the next line.
 While Relay is responding, Ctrl+C stops the response and keeps partial text.
-End a line with \\ for a multi-line prompt.
-"
+At the prompt, Ctrl+C clears the line (or exits when it is empty); Ctrl+D exits.
+",
+        commands = crate::slash::help_lines()
+    )
 }
 
 pub fn sessions_help() -> &'static str {
@@ -1192,19 +1164,19 @@ the daemon is not already running.
 "
 }
 
-pub fn help_for(topic: &str) -> &'static str {
+pub fn help_for(topic: &str) -> std::borrow::Cow<'static, str> {
     match topic {
-        "chat" | "prompt" | "ask" => chat_help(),
-        "sessions" | "history" => sessions_help(),
-        "settings" | "config" => settings_help(),
-        "keys" => keys_help(),
-        "presets" => presets_help(),
-        "memory" => memory_help(),
-        "mcp" => mcp_help(),
-        "bundled" => bundled_help(),
-        "ollama" => ollama_help(),
-        "clear" | "cls" | "relay-clear" => clear_help(),
-        _ => main_help(),
+        "chat" | "prompt" | "ask" => chat_help().into(),
+        "sessions" | "history" => sessions_help().into(),
+        "settings" | "config" => settings_help().into(),
+        "keys" => keys_help().into(),
+        "presets" => presets_help().into(),
+        "memory" => memory_help().into(),
+        "mcp" => mcp_help().into(),
+        "bundled" => bundled_help().into(),
+        "ollama" => ollama_help().into(),
+        "clear" | "cls" | "relay-clear" => clear_help().into(),
+        _ => main_help().into(),
     }
 }
 

@@ -1,10 +1,12 @@
 //! Relay command-line client.
 
+mod approvals;
 mod args;
 mod chat;
 mod commands;
 mod input;
 mod output;
+mod slash;
 
 use std::process::ExitCode;
 
@@ -121,6 +123,7 @@ fn main() -> ExitCode {
         bundled: bundled_state,
         ollama_child: None,
         exit_code: 0,
+        allowances: Default::default(),
     };
 
     let result = runtime.block_on(commands::dispatch(command, &mut ctx));

@@ -38,6 +38,8 @@ pub struct CliContext {
     pub ollama_child: Option<Child>,
     /// Process exit code on success (130 after Ctrl-C at the chat prompt).
     pub exit_code: u8,
+    /// "Always allow this session" tool approvals; memory only, never saved.
+    pub allowances: crate::approvals::SessionAllowances,
 }
 
 impl CliContext {

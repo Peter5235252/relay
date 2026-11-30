@@ -268,3 +268,31 @@ fn stats_count_conversations_messages_and_tokens() {
     assert_eq!(stats.messages, 2);
     assert_eq!(stats.tokens, 150);
 }
+
+#[test]
+fn recent_user_texts_are_oldest_first_and_skip_other_roles() {
+    let store = store();
+    let first = store.create_conversation("claude-sonnet-5-5").expect("c1");
+    let second = store.create_conversation("claude-sonnet-5-5").expect("c2");
+    store
+        .append_message(&first, &ChatMessage::user("one"))
+        .expect("append");
+    store
+        .append_message(&first, &ChatMessage::assistant("reply", Vec::new(), None))
+        .expect("append");
+    store
+        .append_message(&second, &ChatMessage::user("two"))
+        .expect("append");
+    store
+        .append_message(&second, &ChatMessage::user_blocks(Vec::new()))
+        .expect("append");
+    store
+        .append_message(&first, &ChatMessage::user("three"))
+        .expect("append");
+
+    let all = store.recent_user_texts(10).expect("recent");
+    assert_eq!(all, ["one", "two", "three"]);
+    let last_two = store.recent_user_texts(2).expect("recent");
+    assert_eq!(last_two, ["two", "three"]);
+    assert!(store.recent_user_texts(0).expect("recent").is_empty());
+}

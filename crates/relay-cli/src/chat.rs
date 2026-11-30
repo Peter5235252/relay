@@ -270,7 +270,16 @@ pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), 
     }
     spawn_auto_summary(ctx);
 
+    // Restores the terminal on every way out of the REPL (return, `?`, unwind).
+    let _terminal = crate::input::TerminalGuard;
+    let editor = crate::input::configure_editor(history_seed(ctx), completion_data(ctx));
+
     loop {
+        if editor {
+            // Anything the last command or turn did (new/renamed/opened
+            // conversations, presets, ...) shows up in the next completion.
+            crate::input::update_completion(completion_data(ctx));
+        }
         let prompt = match read_input("You ❯ ").await? {
             Prompt::Line(prompt) => prompt,
             Prompt::Eof => break,
@@ -503,6 +512,47 @@ fn print_banner(session: &ChatSession) {
     println!();
 }
 
+/// Recent user messages for in-memory prompt recall (never written to disk).
+fn history_seed(ctx: &CliContext) -> Vec<String> {
+    const SEED: usize = 500;
+    let texts = ctx.store.recent_user_texts(SEED).unwrap_or_default();
+    crate::slash::seed_history(texts, SEED)
+}
+
+/// Models, recent conversations and presets offered by Tab completion.
+fn completion_data(ctx: &CliContext) -> crate::slash::CompletionData {
+    let mut models: Vec<(String, String)> = relay_core::models()
+        .iter()
+        .map(|spec| (spec.slug.to_owned(), spec.name.to_owned()))
+        .collect();
+    models.extend(bundled::BundledVariant::all().iter().map(|variant| {
+        (
+            format!("local/{}", variant.id()),
+            variant.display_name().to_owned(),
+        )
+    }));
+    let sessions = ctx
+        .store
+        .list_conversations()
+        .unwrap_or_default()
+        .into_iter()
+        .take(50)
+        .map(|summary| (output::short_id(&summary.id), summary.title))
+        .collect();
+    let presets = ctx
+        .store
+        .presets()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|preset| (preset.id, preset.name))
+        .collect();
+    crate::slash::CompletionData {
+        models,
+        sessions,
+        presets,
+    }
+}
+
 enum Prompt {
     Line(String),
     Eof,
@@ -512,6 +562,14 @@ enum Prompt {
 
 /// Read one (possibly `\`-continued) prompt. Ctrl-C ends the read.
 async fn read_input(prompt: &str) -> Result<Prompt, String> {
+    use crate::input::Edit;
+    // On a terminal the line editor handles Ctrl-C/Ctrl-D itself (raw mode).
+    match crate::input::edit_line(prompt).await? {
+        Some(Edit::Line(text)) => return Ok(Prompt::Line(text)),
+        Some(Edit::Eof) => return Ok(Prompt::Eof),
+        Some(Edit::Interrupted) => return Ok(Prompt::Interrupted),
+        None => {}
+    }
     let mut collected = String::new();
     print!("{}", output::bold(&output::cyan(prompt)));
     let _ = std::io::stdout().flush();
@@ -729,13 +787,29 @@ async fn stream_assistant(
                         live.break_line();
                         let verdict = if report.cancelled {
                             Verdict::Deny
+                        } else if ctx.allowances.allows(&request.call) {
+                            eprintln!(
+                                "{}",
+                                output::err::dim(&format!(
+                                    "auto-approved (session): {}",
+                                    request.call.name
+                                ))
+                            );
+                            Verdict::Allow
                         } else {
-                            ask_approval(&request.call, request.preview.as_deref()).await
+                            let verdict =
+                                ask_approval(&request.call, request.preview.as_deref()).await;
+                            if verdict == Verdict::AllowAlways
+                                && let Some(scope) = crate::approvals::scope_for(&request.call)
+                            {
+                                ctx.allowances.grant(scope);
+                            }
+                            verdict
                         };
-                        let approved = verdict == Verdict::Allow;
+                        let approved = matches!(verdict, Verdict::Allow | Verdict::AllowAlways);
                         let _ = request.respond.send(approved);
                         match verdict {
-                            Verdict::Allow => {
+                            Verdict::Allow | Verdict::AllowAlways => {
                                 spinner.show(&format!("Running {}…", request.call.name));
                             }
                             Verdict::Deny => spinner.show("Thinking…"),
@@ -876,6 +950,8 @@ async fn stream_assistant(
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Verdict {
     Allow,
+    /// Allow now and remember the call's scope for this session.
+    AllowAlways,
     Deny,
     /// Ctrl-C while the prompt was waiting: deny and cancel the turn.
     Interrupted,
@@ -901,15 +977,33 @@ async fn ask_approval(call: &relay_core::ToolCall, preview: Option<&str>) -> Ver
         eprintln!("Denied: no interactive terminal. Use --approval non-destructive or all.");
         return Verdict::Deny;
     }
-    eprint!("Run this tool? [y/N] ");
+    let scope = crate::approvals::scope_for(call);
+    if let Some(scope) = &scope {
+        eprintln!(
+            "{}",
+            output::err::dim(&format!(
+                "a = always allow {} this session",
+                scope.describe()
+            ))
+        );
+    }
+    eprint!(
+        "Run this tool? [y/N{}] ",
+        if scope.is_some() {
+            "/a=always this session"
+        } else {
+            ""
+        }
+    );
     let _ = std::io::stderr().flush();
+    let can_remember = scope.is_some();
     tokio::select! {
         line = crate::input::read_line() => match line {
-            Ok(Some(answer))
-                if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") =>
-            {
-                Verdict::Allow
-            }
+            Ok(Some(answer)) => match crate::approvals::parse_answer(&answer, can_remember) {
+                crate::approvals::Answer::Allow => Verdict::Allow,
+                crate::approvals::Answer::AllowAlways => Verdict::AllowAlways,
+                crate::approvals::Answer::Deny => Verdict::Deny,
+            },
             _ => Verdict::Deny,
         },
         _ = tokio::signal::ctrl_c() => {
@@ -1305,6 +1399,24 @@ async fn run_slash(
                 ctx.settings.tool_approval = commands::parse_approval(rest)?;
                 ctx.save()?;
                 println!("Tool approval: {}", ctx.settings.tool_approval.label());
+            }
+        }
+        "approvals" => {
+            if rest.eq_ignore_ascii_case("reset") || rest.eq_ignore_ascii_case("clear") {
+                let count = ctx.allowances.clear();
+                println!("Cleared {count} session approval(s).");
+            } else if !rest.is_empty() {
+                return Err("Usage: /approvals [reset]".to_owned());
+            } else {
+                let allowed = ctx.allowances.describe();
+                if allowed.is_empty() {
+                    println!("No session approvals. Answer `a` at a tool prompt to add one.");
+                } else {
+                    println!("Always allowed this session (memory only; /approvals reset clears):");
+                    for entry in allowed {
+                        println!("  {entry}");
+                    }
+                }
             }
         }
         "thinking" => {

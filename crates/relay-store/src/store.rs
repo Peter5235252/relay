@@ -326,6 +326,39 @@ impl Store {
         Ok(messages)
     }
 
+    /// The text of the most recent user messages across all conversations
+    /// (archived ones included), oldest first, at most `limit` entries.
+    ///
+    /// Messages without text (attachment-only) are skipped. This feeds
+    /// in-memory prompt recall in the CLI, so nothing here is written out.
+    pub fn recent_user_texts(&self, limit: usize) -> Result<Vec<String>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT content_json FROM messages WHERE role = 'user'
+             ORDER BY created_at DESC, rowid DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit.saturating_mul(2) as i64], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut texts = Vec::new();
+        for row in rows {
+            let blocks: Vec<ContentBlock> = serde_json::from_str(&row?)?;
+            let text = blocks
+                .iter()
+                .filter_map(ContentBlock::as_text)
+                .collect::<Vec<_>>()
+                .join("\n\n");
+            if !text.trim().is_empty() {
+                texts.push(text);
+            }
+            if texts.len() >= limit {
+                break;
+            }
+        }
+        texts.reverse();
+        Ok(texts)
+    }
+
     /// Append a message and touch the conversation.
     pub fn append_message(
         &self,
