@@ -188,11 +188,15 @@ impl ColorPreset {
             Self::Graphite => "Graphite",
         }
     }
+}
 
-    /// Resolve from a stored id/label.
-    pub fn from_str(value: &str) -> Self {
+impl std::str::FromStr for ColorPreset {
+    type Err = std::convert::Infallible;
+
+    /// Resolve from a stored id/label; unknown values fall back to `Default`.
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
         let v = value.trim().to_ascii_lowercase();
-        match v.as_str() {
+        Ok(match v.as_str() {
             "ocean" | "blue" => Self::Ocean,
             "forest" | "green" | "teal" => Self::Forest,
             "rose" | "pink" => Self::Rose,
@@ -200,7 +204,7 @@ impl ColorPreset {
             "violet" | "purple" => Self::Violet,
             "graphite" | "slate" | "neutral" => Self::Graphite,
             _ => Self::Default,
-        }
+        })
     }
 }
 

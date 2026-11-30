@@ -6,58 +6,36 @@ use std::borrow::Cow;
 #[derive(Debug, Clone, Copy)]
 pub struct BundledFont {
     pub family: &'static str,
-    pub label: &'static str,
-    pub mono: bool,
 }
 
 pub const UI_FONTS: &[BundledFont] = &[
     BundledFont {
         family: "Fira Sans",
-        label: "Fira Sans (bundled)",
-        mono: false,
     },
-    BundledFont {
-        family: "Inter",
-        label: "Inter (system if installed)",
-        mono: false,
-    },
+    BundledFont { family: "Inter" },
     BundledFont {
         family: "Noto Sans",
-        label: "Noto Sans (system if installed)",
-        mono: false,
     },
     BundledFont {
         family: "DejaVu Sans",
-        label: "DejaVu Sans (system if installed)",
-        mono: false,
     },
 ];
 
 pub const MONO_FONTS: &[BundledFont] = &[
     BundledFont {
         family: "JetBrains Mono",
-        label: "JetBrains Mono (bundled)",
-        mono: true,
     },
     BundledFont {
         family: "Source Code Pro",
-        label: "Source Code Pro (bundled)",
-        mono: true,
     },
     BundledFont {
         family: "IBM Plex Mono",
-        label: "IBM Plex Mono (bundled)",
-        mono: true,
     },
     BundledFont {
         family: "DejaVu Sans Mono",
-        label: "DejaVu Sans Mono (system if installed)",
-        mono: true,
     },
     BundledFont {
         family: "Fira Code",
-        label: "Fira Code (system if installed)",
-        mono: true,
     },
 ];
 

@@ -1,0 +1,16 @@
+# cargo-deny configuration. Only advisories and sources are checked in CI;
+# license and ban checks are intentionally not enabled.
+
+[advisories]
+# Vulnerabilities and unmaintained crates fail; yanked crates are denied.
+version = 2
+yanked = "deny"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "Informational unmaintained notice, not a vulnerability; all chrono versions are affected and no fixed release exists. chrono is used directly by relay-core, relay-store, relay-daemon, relay-cli, relay-engine and relay-ui, and by the gpui crates. The advisory suggests jiff or time, but no migration has been adopted yet; revisit then." },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []

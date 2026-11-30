@@ -1,4 +1,6 @@
 //! End-to-end tests for the local IPC daemon.
+// Test code: panicking on unexpected failures is the desired behaviour.
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};

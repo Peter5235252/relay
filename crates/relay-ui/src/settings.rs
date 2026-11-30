@@ -311,7 +311,7 @@ impl SettingsView {
             .parse::<f32>()
             .unwrap_or(self.settings.font_size);
         if let Some(v) = self.color_preset.read(cx).selected_value().cloned() {
-            self.settings.color_preset = ColorPreset::from_str(v.as_ref());
+            self.settings.color_preset = v.as_ref().parse::<ColorPreset>().unwrap_or_default();
         }
         self.settings.ollama_base_url = self.ollama_url.read(cx).value().to_string();
         self.settings.ollama_model = self.ollama_model.read(cx).value().to_string();

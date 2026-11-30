@@ -161,8 +161,7 @@ impl RelayApp {
                     ),
             )
             .child(transcript)
-            .when(self.pending_ollama_install.is_some(), |this| {
-                let tag = self.pending_ollama_install.clone().unwrap();
+            .when_some(self.pending_ollama_install.clone(), |this, tag| {
                 this.child(
                     div()
                         .max_w(px(900.))
@@ -216,8 +215,7 @@ impl RelayApp {
                         )
                 )
             })
-            .when(self.pending_bundled_download.is_some(), |this| {
-                let variant = self.pending_bundled_download.unwrap();
+            .when_some(self.pending_bundled_download, |this, variant| {
                 this.child(
                     div()
                         .max_w(px(900.))

@@ -792,7 +792,7 @@ fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), Strin
                 .map_err(|_| "font_size must be a number".to_owned())?;
         }
         "color_preset" => {
-            let parsed = ColorPreset::from_str(value);
+            let parsed = value.parse::<ColorPreset>().unwrap_or_default();
             if parsed == ColorPreset::Default
                 && !value.eq_ignore_ascii_case("default")
                 && !value.eq_ignore_ascii_case("system")

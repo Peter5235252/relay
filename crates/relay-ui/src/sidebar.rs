@@ -297,10 +297,12 @@ impl RelayApp {
                     .min_w_0()
                     .gap_0p5()
                     .child(
-                        if self.renaming_conversation.as_ref().map(|(id, _)| id)
-                            == Some(&summary.id)
+                        if let Some(input) = self
+                            .renaming_conversation
+                            .as_ref()
+                            .filter(|(id, _)| *id == summary.id)
+                            .map(|(_, input)| input.clone())
                         {
-                            let input = self.renaming_conversation.as_ref().unwrap().1.clone();
                             let id = summary.id.clone();
                             h_flex()
                                 .gap_1()
