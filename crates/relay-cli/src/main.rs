@@ -4,14 +4,17 @@ mod approvals;
 mod args;
 mod chat;
 mod commands;
+mod error;
 mod input;
 mod output;
+mod settings_state;
 mod slash;
 
 use std::process::ExitCode;
 
 use crate::args::Command;
 use commands::CliContext;
+use error::CliError;
 use relay_store::Store;
 
 #[cfg(unix)]
@@ -40,12 +43,12 @@ fn main() -> ExitCode {
         Command::Prompt(options, _) if options.json => Some(options.clone()),
         _ => None,
     };
-    let fail = |message: String| -> ExitCode {
+    let fail = |error: CliError| -> ExitCode {
         if let Some(options) = &json_options {
-            let _ = output::json(&chat::json_error(&message, options));
+            let _ = output::json(&chat::json_error(&error.message, options));
         }
-        eprintln!("{message}");
-        ExitCode::FAILURE
+        eprintln!("{}", error.message);
+        ExitCode::from(error.exit_code())
     };
 
     restrict_umask();
@@ -88,7 +91,9 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            return fail(format!("Relay could not start its runtime: {error}"));
+            return fail(CliError::from(format!(
+                "Relay could not start its runtime: {error}"
+            )));
         }
     };
     let handle = runtime.handle().clone();
@@ -96,40 +101,36 @@ fn main() -> ExitCode {
     let vault = match relay_engine::vault::Vault::init() {
         Ok(vault) => vault,
         Err(error) => {
-            return fail(format!(
+            return fail(CliError::auth(format!(
                 "Relay could not unlock its encryption key: {error}"
-            ));
+            )));
         }
     };
     let database_key = match vault.database_key() {
         Ok(key) => key,
         Err(error) => {
-            return fail(format!("Relay could not derive its database key: {error}"));
+            return fail(CliError::auth(format!(
+                "Relay could not derive its database key: {error}"
+            )));
         }
     };
     let store = match Store::open_default(&database_key) {
         Ok(store) => store,
         Err(error) => {
-            return fail(format!("Relay could not open its database: {error}"));
+            return fail(CliError::from(format!(
+                "Relay could not open its database: {error}"
+            )));
         }
     };
 
     let settings = store.load_settings().unwrap_or_default();
-    relay_engine::mcp::init_global(&settings.mcp_servers);
+    // Only commands that can call tools pay for (and report failures of)
+    // starting the configured MCP servers.
+    if commands::needs_mcp(&command) {
+        relay_engine::mcp::init_global(&settings.mcp_servers);
+    }
 
-    let bundled_state = std::sync::Arc::new(std::sync::Mutex::new(
-        relay_engine::bundled::BundledState::default(),
-    ));
-
-    let mut ctx = CliContext {
-        store,
-        settings,
-        runtime: handle,
-        bundled: bundled_state,
-        ollama_child: None,
-        exit_code: 0,
-        allowances: Default::default(),
-    };
+    let mut ctx = CliContext::new(store, settings, handle);
 
     let result = runtime.block_on(commands::dispatch(command, &mut ctx));
     ctx.shutdown();
@@ -138,8 +139,14 @@ fn main() -> ExitCode {
     match result {
         Ok(()) => ExitCode::from(exit_code),
         Err(error) => {
-            eprintln!("{}", crate::output::err::red(&format!("error: {error}")));
-            ExitCode::FAILURE
+            // An empty message was already reported (e.g. Ctrl-C's "cancelled").
+            if !error.message.is_empty() {
+                eprintln!(
+                    "{}",
+                    crate::output::err::red(&format!("error: {}", error.message))
+                );
+            }
+            ExitCode::from(error.exit_code())
         }
     }
 }

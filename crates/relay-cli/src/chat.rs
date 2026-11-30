@@ -16,7 +16,9 @@ use relay_engine::{agent, bundled, keys, local, mcp, memory, search, streaming};
 use relay_providers::StreamEvent;
 
 use crate::commands::{self, CliContext};
+use crate::error::{CliError, ErrorKind, classify_stream_error};
 use crate::output;
+use crate::settings_state::Change;
 
 /// How long to wait for the stream to wind down after a cancel.
 const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
@@ -215,6 +217,11 @@ pub struct ChatOptions {
     pub json: bool,
     /// Reasoning display override.
     pub show_thinking: Option<bool>,
+    /// Also store the generation options above as the new defaults. Without
+    /// it they apply to this run only.
+    pub save: bool,
+    /// One-shot only: do not store the conversation or its messages.
+    pub no_save: bool,
     /// Image files to attach to the first prompt.
     pub images: Vec<std::path::PathBuf>,
     /// Arbitrary files to attach to the first prompt.
@@ -245,6 +252,8 @@ struct ChatSession {
     yes: bool,
     show_thinking: bool,
     pending_attachments: Vec<relay_core::ContentBlock>,
+    /// `--no-save`: nothing about this conversation reaches the store.
+    ephemeral: bool,
 }
 
 enum Flow {
@@ -253,7 +262,10 @@ enum Flow {
 }
 
 /// Run the interactive REPL.
-pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), String> {
+pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), CliError> {
+    if options.no_save {
+        return Err(CliError::usage(NO_SAVE_REPL));
+    }
     let show_thinking = apply_options(ctx, &options)?;
     let mut session = open_session(ctx, &options, false)?;
     session.show_thinking = show_thinking;
@@ -263,7 +275,7 @@ pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), 
         let start = session.messages.len().saturating_sub(10);
         print!(
             "{}",
-            render_messages_from(&session.messages, start, show_thinking, &ctx.settings)
+            render_messages_from(&session.messages, start, show_thinking, ctx.settings())
         );
         if start > 0 {
             println!("({start} earlier messages hidden; use /show all to see them)");
@@ -322,7 +334,7 @@ pub async fn run_prompt(
     ctx: &mut CliContext,
     options: ChatOptions,
     prompt: String,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     let json = options.json;
     match run_prompt_inner(ctx, &options, prompt).await {
         Ok(()) => Ok(()),
@@ -330,23 +342,57 @@ pub async fn run_prompt(
         Err(PromptFailure::Preflight(error)) => {
             // Nothing was printed yet: scripts still get one JSON object.
             if json {
-                output::json(&json_error(&error, &options))?;
+                output::json(&json_error(&error.message, &options))?;
             }
             Err(error)
         }
     }
 }
 
+/// Why `--no-save` cannot be used in the interactive client.
+pub const NO_SAVE_REPL: &str = "--no-save only applies to one-shot prompts (`relay-cli --no-save \"…\"`, `ask`, `-p`, or piped stdin); the interactive chat always keeps its history.";
+
+/// Check option combinations that cannot work. Pure, so `args` and `chat`
+/// share it. `interactive` is true when no prompt was given on a terminal.
+pub fn check_options(options: &ChatOptions, interactive: bool) -> Result<(), String> {
+    if options.no_save {
+        if options.session.is_some() {
+            return Err(
+                "--no-save cannot be combined with --session: an ephemeral run has no stored \
+                 conversation to resume"
+                    .to_owned(),
+            );
+        }
+        if options.save {
+            return Err(
+                "--no-save and --save cannot be combined (--save stores your options as the \
+                 new defaults)"
+                    .to_owned(),
+            );
+        }
+        if interactive {
+            return Err(NO_SAVE_REPL.to_owned());
+        }
+    }
+    Ok(())
+}
+
 /// Why a one-shot failed, and whether `--json` output already carries it.
 enum PromptFailure {
     /// Failed before or outside the turn; no JSON result was written.
-    Preflight(String),
+    Preflight(CliError),
     /// The turn ran and its JSON result (with `error` set) was written.
-    Reported(String),
+    Reported(CliError),
 }
 
 impl From<String> for PromptFailure {
     fn from(error: String) -> Self {
+        Self::Preflight(error.into())
+    }
+}
+
+impl From<CliError> for PromptFailure {
+    fn from(error: CliError) -> Self {
         Self::Preflight(error)
     }
 }
@@ -377,9 +423,9 @@ async fn run_prompt_inner(
     let show_thinking = apply_options(ctx, options)?;
     let prompt = if prompt.trim().is_empty() {
         if std::io::stdin().is_terminal() {
-            return Err("No prompt given. Try `relay-cli \"your question\"`."
-                .to_owned()
-                .into());
+            return Err(
+                CliError::usage("No prompt given. Try `relay-cli \"your question\"`.").into(),
+            );
         }
         let mut input = String::new();
         std::io::stdin()
@@ -390,13 +436,14 @@ async fn run_prompt_inner(
         prompt
     };
     if prompt.trim().is_empty() {
-        return Err("The prompt is empty.".to_owned().into());
+        return Err(CliError::usage("The prompt is empty.").into());
     }
 
     let mut session = open_session(ctx, options, true)?;
     session.show_thinking = show_thinking;
     session.yes = options.yes;
     let report = send_prompt(ctx, &mut session, prompt.trim(), options.json).await?;
+    let outcome = one_shot_outcome(&report);
     if options.json {
         let usage = report.usage.map(|usage| {
             serde_json::json!({
@@ -409,16 +456,16 @@ async fn run_prompt_inner(
         let model = agent::resolve_model(&session.model_slug);
         output::json(&serde_json::json!({
             "conversation_id": session.conversation_id,
-            "title": session.title,
+            "title": if session.ephemeral { None } else { Some(session.title.clone()) },
             "model": session.model_slug,
-            "context_window": agent::context_window(&ctx.settings, &model),
+            "context_window": agent::context_window(ctx.settings(), &model),
             "generation": {
-                "temperature": ctx.settings.temperature,
-                "max_output_tokens": ctx.settings.max_output_tokens,
-                "reasoning": agent::effective_reasoning(&ctx.settings, &model),
+                "temperature": ctx.settings().temperature,
+                "max_output_tokens": ctx.settings().max_output_tokens,
+                "reasoning": agent::effective_reasoning(ctx.settings(), &model),
                 "reasoning_supported": model.reasoning != ReasoningKind::None,
-                "preset": ctx.settings.active_preset_id,
-                "custom_instructions": ctx.settings.custom_instructions,
+                "preset": ctx.settings().active_preset_id,
+                "custom_instructions": ctx.settings().custom_instructions,
             },
             "text": report.text,
             "thinking": if show_thinking { Some(report.thinking.clone()) } else { None },
@@ -428,58 +475,88 @@ async fn run_prompt_inner(
             "cancelled": report.cancelled,
         }))?;
     }
-    match report.error {
+    match outcome {
         Some(error) => Err(PromptFailure::Reported(error)),
         None => Ok(()),
     }
 }
 
-fn apply_options(ctx: &mut CliContext, options: &ChatOptions) -> Result<bool, String> {
+/// How a finished one-shot turn maps to a failure, if any.
+///
+/// A turn the user stopped with Ctrl-C ends with exit code 130 (its JSON
+/// result still says `cancelled: true`); a provider error is classified from
+/// the engine's message. A denied tool call is not a failure.
+fn one_shot_outcome(report: &TurnReport) -> Option<CliError> {
+    if report.cancelled {
+        return Some(CliError::cancelled_turn());
+    }
+    report.error.as_ref().map(|error| {
+        let kind = match classify_stream_error(error) {
+            // A stream can only report "cancelled" when the user cancelled it.
+            ErrorKind::Cancelled => ErrorKind::Other,
+            kind => kind,
+        };
+        CliError::new(kind, error.clone())
+    })
+}
+
+/// The settings this run's options override, validated.
+fn option_changes(ctx: &CliContext, options: &ChatOptions) -> Result<Vec<Change>, CliError> {
+    let mut changes = Vec::new();
     if let Some(model) = &options.model {
         if !agent::is_known_model(model) {
-            return Err(format!("Unknown model: {model}"));
+            return Err(CliError::unknown_model(model));
         }
-        ctx.settings.default_model = model.clone();
+        changes.push(Change::Model(model.clone()));
     }
     if let Some(reasoning) = options.reasoning {
-        ctx.settings.reasoning = reasoning;
+        changes.push(Change::Reasoning(reasoning));
     }
     if let Some(temperature) = options.temperature {
-        ctx.settings.temperature = temperature;
+        changes.push(Change::Temperature(temperature));
     }
     if let Some(max_output) = options.max_output_tokens {
-        ctx.settings.max_output_tokens = max_output;
+        changes.push(Change::MaxOutput(max_output));
     }
     if let Some(preset) = &options.preset {
         if !commands::preset_exists(ctx, preset)? {
-            return Err(format!("Unknown preset: {preset}"));
+            return Err(CliError::unknown_preset(preset));
         }
-        ctx.settings.active_preset_id = preset.clone();
+        changes.push(Change::Preset(preset.clone()));
     }
     if let Some(instructions) = &options.instructions {
-        ctx.settings.custom_instructions = instructions.clone();
+        changes.push(Change::Instructions(instructions.clone()));
     }
     if let Some(mode) = &options.interaction_mode {
-        ctx.settings.interaction_mode = commands::parse_interaction(mode)?;
+        changes.push(Change::InteractionMode(
+            commands::parse_interaction(mode).map_err(CliError::usage)?,
+        ));
     }
     if let Some(mode) = options.agent_mode {
-        ctx.settings.agent_mode = mode;
+        changes.push(Change::Agent(mode));
     }
     if let Some(approval) = options.approval {
-        ctx.settings.tool_approval = approval;
+        changes.push(Change::Approval(approval));
     }
     if let Some(show) = options.show_thinking {
-        ctx.settings.show_thinking = show;
+        changes.push(Change::ShowThinking(show));
     }
-    ctx.save()?;
-    Ok(ctx.settings.show_thinking)
+    Ok(changes)
+}
+
+/// Apply this run's options. They affect this process only unless `--save`
+/// was given, in which case they also become the stored defaults.
+fn apply_options(ctx: &mut CliContext, options: &ChatOptions) -> Result<bool, CliError> {
+    let changes = option_changes(ctx, options)?;
+    ctx.apply_changes(changes, options.save)?;
+    Ok(ctx.settings().show_thinking)
 }
 
 fn open_session(
     ctx: &CliContext,
     options: &ChatOptions,
     one_shot: bool,
-) -> Result<ChatSession, String> {
+) -> Result<ChatSession, CliError> {
     if !options.new
         && let Some(selector) = &options.session
     {
@@ -499,7 +576,7 @@ fn open_session(
     let slug = options
         .model
         .clone()
-        .unwrap_or_else(|| ctx.settings.default_model.clone());
+        .unwrap_or_else(|| ctx.settings().default_model.clone());
     let mut pending_attachments = Vec::new();
     for path in options.images.iter().chain(options.files.iter()) {
         match read_file_attachment(path) {
@@ -513,8 +590,9 @@ fn open_session(
         model_slug: slug,
         messages: Vec::new(),
         yes: options.yes,
-        show_thinking: ctx.settings.show_thinking,
+        show_thinking: ctx.settings().show_thinking,
         pending_attachments,
+        ephemeral: one_shot && options.no_save,
     })
 }
 
@@ -522,7 +600,7 @@ fn session_from_summary(
     ctx: &CliContext,
     summary: ConversationSummary,
     model_override: Option<&str>,
-) -> Result<ChatSession, String> {
+) -> Result<ChatSession, CliError> {
     let messages = ctx
         .store
         .messages(&summary.id)
@@ -542,8 +620,9 @@ fn session_from_summary(
         model_slug,
         messages,
         yes: false,
-        show_thinking: ctx.settings.show_thinking,
+        show_thinking: ctx.settings().show_thinking,
         pending_attachments: Vec::new(),
+        ephemeral: false,
     })
 }
 
@@ -662,29 +741,65 @@ async fn send_prompt(
     session: &mut ChatSession,
     prompt: &str,
     silent: bool,
-) -> Result<TurnReport, String> {
+) -> Result<TurnReport, CliError> {
     let model = agent::resolve_model(&session.model_slug);
     ensure_model_ready(ctx, &model, session.yes).await?;
-    ensure_conversation(ctx, session)?;
-    let Some(id) = session.conversation_id.clone() else {
-        return Err("Could not create a conversation.".to_owned());
-    };
     let pending_attachments = std::mem::take(&mut session.pending_attachments);
     let mut blocks = Vec::new();
     if !prompt.trim().is_empty() {
         blocks.push(relay_core::ContentBlock::text(prompt));
     }
     blocks.extend(pending_attachments);
-    let user = relay_core::ChatMessage::user_blocks(blocks);
-    let outcome = ctx
-        .store
-        .append_message(&id, &user)
-        .map_err(|error| format!("could not save your message: {error}"))?;
-    if let Some(title) = outcome.title {
-        session.title = title;
+    record_user_message(ctx, session, relay_core::ChatMessage::user_blocks(blocks))?;
+    Ok(stream_assistant(ctx, session, &model, silent).await?)
+}
+
+/// Add the user's message to the session, and to the store unless the
+/// session is ephemeral (`--no-save`), in which case no conversation is ever
+/// created.
+fn record_user_message(
+    ctx: &mut CliContext,
+    session: &mut ChatSession,
+    user: ChatMessage,
+) -> Result<(), String> {
+    if !session.ephemeral {
+        ensure_conversation(ctx, session)?;
+        let Some(id) = session.conversation_id.clone() else {
+            return Err("Could not create a conversation.".to_owned());
+        };
+        let outcome = ctx
+            .store
+            .append_message(&id, &user)
+            .map_err(|error| format!("could not save your message: {error}"))?;
+        if let Some(title) = outcome.title {
+            session.title = title;
+        }
     }
     session.messages.push(user);
-    stream_assistant(ctx, session, &model, silent).await
+    Ok(())
+}
+
+/// Add the assistant's reply to the session, and to the store unless the
+/// session is ephemeral.
+fn record_assistant_message(
+    ctx: &mut CliContext,
+    session: &mut ChatSession,
+    message: ChatMessage,
+) -> Result<(), String> {
+    if !session.ephemeral
+        && let Some(id) = session.conversation_id.clone()
+    {
+        ctx.store
+            .append_message(&id, &message)
+            .map_err(|error| format!("could not save the response: {error}"))?;
+        session.messages.push(message);
+        if let Ok(summary) = ctx.store.conversation(&id) {
+            session.title = summary.title;
+        }
+    } else {
+        session.messages.push(message);
+    }
+    Ok(())
 }
 
 fn ensure_conversation(ctx: &mut CliContext, session: &mut ChatSession) -> Result<(), String> {
@@ -705,20 +820,25 @@ async fn stream_assistant(
     model: &ModelSelection,
     silent: bool,
 ) -> Result<TurnReport, String> {
-    let Some(conversation_id) = session.conversation_id.clone() else {
+    if session.conversation_id.is_none() && !session.ephemeral {
         return Err("No active conversation.".to_owned());
-    };
+    }
     let presets = ctx.store.presets().map_err(|error| error.to_string())?;
     let memories = ctx
         .store
         .list_memories()
         .map_err(|error| error.to_string())?;
-    let request =
-        agent::prepare_request(&ctx.settings, model, &session.messages, &presets, &memories);
+    let request = agent::prepare_request(
+        ctx.settings(),
+        model,
+        &session.messages,
+        &presets,
+        &memories,
+    );
     let started = streaming::start(
         &ctx.runtime,
         request,
-        streaming::AgentOptions::from_settings(&ctx.settings),
+        streaming::AgentOptions::from_settings(ctx.settings()),
     )
     .map_err(|error| format!("could not start the request: {error}"))?;
 
@@ -921,7 +1041,7 @@ async fn stream_assistant(
             .usage
             .map(|usage| usage.total_tokens())
             .unwrap_or(estimated);
-        let window = agent::context_window(&ctx.settings, model);
+        let window = agent::context_window(ctx.settings(), model);
         let percent = if window > 0 {
             used as f64 / f64::from(window) * 100.0
         } else {
@@ -992,13 +1112,7 @@ async fn stream_assistant(
         || !message.thinking().trim().is_empty()
         || message.error.is_some();
     if has_content {
-        ctx.store
-            .append_message(&conversation_id, &message)
-            .map_err(|error| format!("could not save the response: {error}"))?;
-        session.messages.push(message);
-        if let Ok(summary) = ctx.store.conversation(&conversation_id) {
-            session.title = summary.title;
-        }
+        record_assistant_message(ctx, session, message)?;
     }
     Ok(report)
 }
@@ -1101,6 +1215,12 @@ async fn run_slash(
         "h" | "?" => "help",
         other => other,
     };
+    // Commands that change a generation setting take a trailing `--save`.
+    let (rest, save) = if crate::slash::is_saveable(name) {
+        crate::slash::split_save(rest)
+    } else {
+        (rest, false)
+    };
     match name {
         "help" | "?" => print!("{}", crate::args::chat_help()),
         "clear" | "cls" => {
@@ -1121,7 +1241,7 @@ async fn run_slash(
         }
         "info" | "details" => {
             let model = agent::resolve_model(&session.model_slug);
-            let window = agent::context_window(&ctx.settings, &model);
+            let window = agent::context_window(ctx.settings(), &model);
             println!("{}", output::bold("Relay details"));
             println!(
                 "Model: {} · {} context",
@@ -1130,26 +1250,26 @@ async fn run_slash(
             );
             println!(
                 "Mode: {} · {} · reasoning {} · approval {}",
-                if ctx.settings.interaction_mode == "chat" {
+                if ctx.settings().interaction_mode == "chat" {
                     "Chat"
                 } else {
                     "Work"
                 },
-                ctx.settings.agent_mode.label(),
+                ctx.settings().agent_mode.label(),
                 if model.reasoning == ReasoningKind::None {
                     "not supported".to_owned()
                 } else {
-                    agent::effective_reasoning(&ctx.settings, &model)
+                    agent::effective_reasoning(ctx.settings(), &model)
                         .label()
                         .to_owned()
                 },
-                ctx.settings.tool_approval.label()
+                ctx.settings().tool_approval.label()
             );
             println!(
                 "Temp {:.2} · output {} · preset {}",
-                ctx.settings.temperature,
-                output::token_limit(ctx.settings.max_output_tokens),
-                ctx.settings.active_preset_id
+                ctx.settings().temperature,
+                output::token_limit(ctx.settings().max_output_tokens),
+                ctx.settings().active_preset_id
             );
             match &session.conversation_id {
                 Some(id) => println!(
@@ -1166,11 +1286,12 @@ async fn run_slash(
             *session = ChatSession {
                 conversation_id: None,
                 title: "New chat".to_owned(),
-                model_slug: ctx.settings.default_model.clone(),
+                model_slug: ctx.settings().default_model.clone(),
                 messages: Vec::new(),
                 yes: session.yes,
                 show_thinking: session.show_thinking,
                 pending_attachments: Vec::new(),
+                ephemeral: false,
             };
             println!("New conversation · {}", session.model_slug);
         }
@@ -1222,7 +1343,7 @@ async fn run_slash(
             println!();
             print!(
                 "{}",
-                render_messages(&session.messages, session.show_thinking, &ctx.settings)
+                render_messages(&session.messages, session.show_thinking, ctx.settings())
             );
         }
         "show" => {
@@ -1232,7 +1353,7 @@ async fn run_slash(
                 if rest.eq_ignore_ascii_case("all") {
                     print!(
                         "{}",
-                        render_messages(&session.messages, session.show_thinking, &ctx.settings)
+                        render_messages(&session.messages, session.show_thinking, ctx.settings())
                     );
                 } else {
                     let count = rest.parse::<usize>().unwrap_or(10);
@@ -1243,7 +1364,7 @@ async fn run_slash(
                             &session.messages,
                             start,
                             session.show_thinking,
-                            &ctx.settings
+                            ctx.settings()
                         )
                     );
                 }
@@ -1324,7 +1445,7 @@ async fn run_slash(
         "model" => {
             if rest.is_empty() {
                 let model = agent::resolve_model(&session.model_slug);
-                let window = agent::context_window(&ctx.settings, &model);
+                let window = agent::context_window(ctx.settings(), &model);
                 println!(
                     "{} · {} · {} context · output up to {}",
                     model.slug,
@@ -1336,25 +1457,25 @@ async fn run_slash(
                     println!(
                         "Reasoning: {} · temperature {:.2}",
                         commands::reasoning_kind_label(model.reasoning),
-                        ctx.settings.temperature
+                        ctx.settings().temperature
                     );
                 } else {
                     println!(
                         "Reasoning: {} ({}) · temperature {:.2}",
-                        agent::effective_reasoning(&ctx.settings, &model).label(),
+                        agent::effective_reasoning(ctx.settings(), &model).label(),
                         commands::reasoning_kind_label(model.reasoning),
-                        ctx.settings.temperature
+                        ctx.settings().temperature
                     );
                 }
                 println!(
                     "Output cap: {} · preset {}",
-                    output::token_limit(ctx.settings.max_output_tokens),
-                    ctx.settings.active_preset_id
+                    output::token_limit(ctx.settings().max_output_tokens),
+                    ctx.settings().active_preset_id
                 );
                 println!("Use /model <slug> or /models.");
             } else {
                 if !agent::is_known_model(rest) {
-                    return Err(format!("Unknown model: {rest}"));
+                    return Err(CliError::unknown_model(rest).message);
                 }
                 session.model_slug = rest.to_owned();
                 if let Some(id) = &session.conversation_id {
@@ -1362,99 +1483,108 @@ async fn run_slash(
                         .set_conversation_model(id, rest)
                         .map_err(|error| error.to_string())?;
                 }
-                ctx.settings.default_model = rest.to_owned();
-                ctx.save()?;
+                ctx.apply_changes(vec![Change::Model(rest.to_owned())], save)?;
                 println!("Model: {rest}");
+                scope_note(
+                    save,
+                    "for this conversation and new ones this session; add --save to make it the default",
+                );
             }
         }
-        "models" => commands::list_models(&ctx.settings, false)?,
+        "models" => commands::list_models(ctx.settings(), false)?,
         "mode" => {
             if rest.is_empty() {
-                println!("{}", ctx.settings.interaction_mode);
+                println!("{}", ctx.settings().interaction_mode);
             } else {
-                ctx.settings.interaction_mode = commands::parse_interaction(rest)?;
-                ctx.save()?;
-                println!("Mode: {}", ctx.settings.interaction_mode);
+                let mode = commands::parse_interaction(rest)?;
+                ctx.apply_changes(vec![Change::InteractionMode(mode)], save)?;
+                println!("Mode: {}", ctx.settings().interaction_mode);
+                scope_note(save, SESSION_ONLY);
             }
         }
         "plan" => {
-            ctx.settings.agent_mode = AgentMode::Plan;
-            ctx.save()?;
+            ctx.apply_changes(vec![Change::Agent(AgentMode::Plan)], save)?;
             println!("Agent mode: Plan (read-only)");
+            scope_note(save, SESSION_ONLY);
         }
         "build" => {
-            ctx.settings.agent_mode = AgentMode::Build;
-            ctx.save()?;
+            ctx.apply_changes(vec![Change::Agent(AgentMode::Build)], save)?;
             println!("Agent mode: Build (tools may write, subject to approval)");
+            scope_note(save, SESSION_ONLY);
         }
         "reasoning" => {
             if rest.is_empty() {
-                println!("{}", ctx.settings.reasoning.label());
+                println!("{}", ctx.settings().reasoning.label());
             } else {
-                ctx.settings.reasoning = commands::parse_reasoning(rest)?;
-                ctx.save()?;
-                println!("Reasoning: {}", ctx.settings.reasoning.label());
+                let effort = commands::parse_reasoning(rest)?;
+                ctx.apply_changes(vec![Change::Reasoning(effort)], save)?;
+                println!("Reasoning: {}", ctx.settings().reasoning.label());
+                scope_note(save, SESSION_ONLY);
             }
         }
         "temperature" | "temp" => {
             if rest.is_empty() {
-                println!("{:.2}", ctx.settings.temperature);
+                println!("{:.2}", ctx.settings().temperature);
             } else {
-                ctx.settings.temperature = commands::parse_temperature(rest)?;
-                ctx.save()?;
-                println!("Temperature: {:.2}", ctx.settings.temperature);
+                let value = commands::parse_temperature(rest)?;
+                ctx.apply_changes(vec![Change::Temperature(value)], save)?;
+                println!("Temperature: {:.2}", ctx.settings().temperature);
+                scope_note(save, SESSION_ONLY);
             }
         }
         "max-output" | "max_output" | "max-tokens" => {
             if rest.is_empty() {
-                println!("{}", output::token_limit(ctx.settings.max_output_tokens));
-            } else if rest.eq_ignore_ascii_case("default") || rest == "0" {
-                ctx.settings.max_output_tokens = 0;
-                ctx.save()?;
-                println!("Max output: model default");
+                println!("{}", output::token_limit(ctx.settings().max_output_tokens));
             } else {
-                ctx.settings.max_output_tokens = commands::parse_max_output_tokens(rest)?;
-                ctx.save()?;
-                println!(
-                    "Max output: {}",
-                    output::token_limit(ctx.settings.max_output_tokens)
-                );
+                let tokens = if rest.eq_ignore_ascii_case("default") {
+                    0
+                } else {
+                    commands::parse_max_output_tokens(rest)?
+                };
+                ctx.apply_changes(vec![Change::MaxOutput(tokens)], save)?;
+                if tokens == 0 {
+                    println!("Max output: model default");
+                } else {
+                    println!("Max output: {}", output::token_limit(tokens));
+                }
+                scope_note(save, SESSION_ONLY);
             }
         }
         "instructions" => {
             if rest.is_empty() {
-                if ctx.settings.custom_instructions.trim().is_empty() {
+                if ctx.settings().custom_instructions.trim().is_empty() {
                     println!("No custom instructions.");
                 } else {
-                    println!("{}", ctx.settings.custom_instructions);
+                    println!("{}", ctx.settings().custom_instructions);
                 }
             } else if rest.eq_ignore_ascii_case("clear") {
-                ctx.settings.custom_instructions.clear();
-                ctx.save()?;
+                ctx.apply_changes(vec![Change::Instructions(String::new())], save)?;
                 println!("Custom instructions cleared.");
+                scope_note(save, SESSION_ONLY);
             } else if let Some(path) = rest.strip_prefix("file ") {
                 let path = path.trim();
                 if path.is_empty() {
-                    return Err("Usage: /instructions file <path>".to_owned());
+                    return Err("Usage: /instructions file <path> [--save]".to_owned());
                 }
                 let text = std::fs::read_to_string(path)
                     .map_err(|error| format!("could not read {path}: {error}"))?;
-                ctx.settings.custom_instructions = text;
-                ctx.save()?;
+                ctx.apply_changes(vec![Change::Instructions(text)], save)?;
                 println!("Custom instructions loaded from {path}.");
+                scope_note(save, SESSION_ONLY);
             } else {
-                ctx.settings.custom_instructions = rest.to_owned();
-                ctx.save()?;
+                ctx.apply_changes(vec![Change::Instructions(rest.to_owned())], save)?;
                 println!("Custom instructions updated.");
+                scope_note(save, SESSION_ONLY);
             }
         }
         "approval" => {
             if rest.is_empty() {
-                println!("{}", ctx.settings.tool_approval.label());
+                println!("{}", ctx.settings().tool_approval.label());
             } else {
-                ctx.settings.tool_approval = commands::parse_approval(rest)?;
-                ctx.save()?;
-                println!("Tool approval: {}", ctx.settings.tool_approval.label());
+                let policy = commands::parse_approval(rest)?;
+                ctx.apply_changes(vec![Change::Approval(policy)], save)?;
+                println!("Tool approval: {}", ctx.settings().tool_approval.label());
+                scope_note(save, SESSION_ONLY);
             }
         }
         "approvals" => {
@@ -1488,9 +1618,9 @@ async fn run_slash(
                     _ => return Err("Usage: /thinking [on|off]".to_owned()),
                 };
                 session.show_thinking = show;
-                ctx.settings.show_thinking = show;
-                ctx.save()?;
+                ctx.apply_changes(vec![Change::ShowThinking(show)], save)?;
                 println!("Reasoning display: {}", if show { "on" } else { "off" });
+                scope_note(save, SESSION_ONLY);
             }
         }
         "rename" => {
@@ -1530,11 +1660,12 @@ async fn run_slash(
             *session = ChatSession {
                 conversation_id: None,
                 title: "New chat".to_owned(),
-                model_slug: ctx.settings.default_model.clone(),
+                model_slug: ctx.settings().default_model.clone(),
                 messages: Vec::new(),
                 yes: session.yes,
                 show_thinking: session.show_thinking,
                 pending_attachments: Vec::new(),
+                ephemeral: false,
             };
         }
         "delete" => {
@@ -1551,11 +1682,12 @@ async fn run_slash(
             *session = ChatSession {
                 conversation_id: None,
                 title: "New chat".to_owned(),
-                model_slug: ctx.settings.default_model.clone(),
+                model_slug: ctx.settings().default_model.clone(),
                 messages: Vec::new(),
                 yes: session.yes,
                 show_thinking: session.show_thinking,
                 pending_attachments: Vec::new(),
+                ephemeral: false,
             };
         }
         "export" => {
@@ -1611,7 +1743,7 @@ async fn run_slash(
                 .iter()
                 .map(|preset| {
                     vec![
-                        if preset.id == ctx.settings.active_preset_id {
+                        if preset.id == ctx.settings().active_preset_id {
                             "*".to_owned()
                         } else {
                             String::new()
@@ -1626,18 +1758,18 @@ async fn run_slash(
         }
         "preset" => {
             if rest.is_empty() {
-                println!("Active preset: {}", ctx.settings.active_preset_id);
+                println!("Active preset: {}", ctx.settings().active_preset_id);
                 return Ok(Flow::Continue);
             }
             let presets = ctx.store.presets().map_err(|error| error.to_string())?;
             let exists = presets.iter().any(|preset| preset.id == rest)
                 || relay_core::find_builtin_preset(rest).is_some();
             if !exists {
-                return Err(format!("Unknown preset: {rest}"));
+                return Err(CliError::unknown_preset(rest).message);
             }
-            ctx.settings.active_preset_id = rest.to_owned();
-            ctx.save()?;
+            ctx.apply_changes(vec![Change::Preset(rest.to_owned())], save)?;
             println!("Active preset: {rest}");
+            scope_note(save, SESSION_ONLY);
         }
         "memory" => {
             let (sub, argument) = match rest.split_once(char::is_whitespace) {
@@ -1702,7 +1834,7 @@ async fn run_slash(
             }
         }
         "tools" => {
-            let tools = agent::tools_for(&ctx.settings);
+            let tools = agent::tools_for(ctx.settings());
             if tools.is_empty() {
                 println!("No tools are available in this mode.");
             } else {
@@ -1750,9 +1882,22 @@ async fn run_slash(
     Ok(Flow::Continue)
 }
 
+/// Hint printed after a slash command changed a setting for this run only.
+const SESSION_ONLY: &str = "for this session; add --save to make it the default";
+
+/// Say where a slash-command change applies: a dim hint when it is only for
+/// this session, a confirmation when it was also saved.
+fn scope_note(saved: bool, session_only: &str) {
+    if saved {
+        println!("{}", output::dim("  saved as the default"));
+    } else {
+        println!("{}", output::dim(&format!("  {session_only}")));
+    }
+}
+
 fn print_settings(ctx: &CliContext, session: &ChatSession) {
     let model = agent::resolve_model(&session.model_slug);
-    let window = agent::context_window(&ctx.settings, &model);
+    let window = agent::context_window(ctx.settings(), &model);
     println!(
         "Model:            {} ({})",
         model.name,
@@ -1763,32 +1908,32 @@ fn print_settings(ctx: &CliContext, session: &ChatSession) {
         "Context window:   {}",
         format_tokens_exact(u64::from(window))
     );
-    println!("Interaction:      {}", ctx.settings.interaction_mode);
-    println!("Agent mode:       {}", ctx.settings.agent_mode.label());
-    println!("Tool approval:    {}", ctx.settings.tool_approval.label());
+    println!("Interaction:      {}", ctx.settings().interaction_mode);
+    println!("Agent mode:       {}", ctx.settings().agent_mode.label());
+    println!("Tool approval:    {}", ctx.settings().tool_approval.label());
     println!(
         "Reasoning:        {} · {}",
-        agent::effective_reasoning(&ctx.settings, &model).label(),
+        agent::effective_reasoning(ctx.settings(), &model).label(),
         commands::reasoning_kind_label(model.reasoning)
     );
-    println!("Show thinking:    {}", ctx.settings.show_thinking);
-    println!("Preset:           {}", ctx.settings.active_preset_id);
-    println!("Temperature:      {:.2}", ctx.settings.temperature);
+    println!("Show thinking:    {}", ctx.settings().show_thinking);
+    println!("Preset:           {}", ctx.settings().active_preset_id);
+    println!("Temperature:      {:.2}", ctx.settings().temperature);
     println!(
         "Max output:       {} (model allows up to {})",
-        output::token_limit(ctx.settings.max_output_tokens),
+        output::token_limit(ctx.settings().max_output_tokens),
         format_tokens_exact(u64::from(model.max_output))
     );
-    println!("Ollama:           {}", ctx.settings.ollama_base_url);
-    println!("Ollama model:     {}", ctx.settings.ollama_model);
-    println!("Local endpoint:   {}", ctx.settings.local_base_url);
-    println!("Local model:      {}", ctx.settings.local_model);
-    println!("Bundled variant:  {}", ctx.settings.bundled_model_variant);
-    println!("MCP servers:      {}", ctx.settings.mcp_servers.len());
-    if !ctx.settings.custom_instructions.trim().is_empty() {
+    println!("Ollama:           {}", ctx.settings().ollama_base_url);
+    println!("Ollama model:     {}", ctx.settings().ollama_model);
+    println!("Local endpoint:   {}", ctx.settings().local_base_url);
+    println!("Local model:      {}", ctx.settings().local_model);
+    println!("Bundled variant:  {}", ctx.settings().bundled_model_variant);
+    println!("MCP servers:      {}", ctx.settings().mcp_servers.len());
+    if !ctx.settings().custom_instructions.trim().is_empty() {
         println!(
             "Instructions:     {}",
-            output::truncate(&ctx.settings.custom_instructions, 120)
+            output::truncate(&ctx.settings().custom_instructions, 120)
         );
     }
 }
@@ -1969,7 +2114,7 @@ pub async fn ensure_model_ready(
     ctx: &mut CliContext,
     model: &ModelSelection,
     assume_yes: bool,
-) -> Result<(), String> {
+) -> Result<(), CliError> {
     if let Some(variant) = bundled::BundledVariant::from_model_slug(&model.slug) {
         let running = bundled::probe_running().await;
         let need_download = !bundled::downloaded(variant);
@@ -1986,17 +2131,17 @@ pub async fn ensure_model_ready(
                 "Download the bundled model now? This is a large network transfer.",
                 assume_yes,
             ) {
-                return Err(output::cancelled());
+                return Err(output::cancelled().into());
             }
         }
-        prepare_bundled(ctx, variant, ctx.settings.bundled_context_size).await?;
+        prepare_bundled(ctx, variant, ctx.settings().bundled_context_size).await?;
         return Ok(());
     }
 
     if model.provider == Provider::Ollama {
         commands::ensure_ollama(ctx).await?;
         let tag = model.api_id.as_str();
-        let installed = local::list_models_api(&ctx.settings.ollama_base_url)
+        let installed = local::list_models_api(&ctx.settings().ollama_base_url)
             .await
             .unwrap_or_else(|_| local::installed_ollama_models());
         if !installed.iter().any(|name| same_ollama_model(name, tag)) {
@@ -2007,32 +2152,38 @@ pub async fn ensure_model_ready(
                 &format!("Ollama model {label} is not installed. Download it now?"),
                 assume_yes,
             ) {
-                return Err(output::cancelled());
+                return Err(output::cancelled().into());
             }
             local::pull(tag)?;
         }
-        if ctx.settings.ollama_model != tag {
-            ctx.settings.ollama_model = tag.to_owned();
-            ctx.save()?;
+        // Remembering which local model is in use is runtime bookkeeping shared
+        // with the desktop app; it writes only this key.
+        if ctx.settings().ollama_model != tag {
+            ctx.persist(|settings| {
+                tag.clone_into(&mut settings.ollama_model);
+                Ok(())
+            })?;
         }
         return Ok(());
     }
 
     if model.provider == Provider::OpenAiCompatible {
-        if ctx.settings.local_model != model.api_id {
-            ctx.settings.local_model = model.api_id.clone();
-            ctx.save()?;
+        if ctx.settings().local_model != model.api_id {
+            ctx.persist(|settings| {
+                settings.local_model.clone_from(&model.api_id);
+                Ok(())
+            })?;
         }
         return Ok(());
     }
 
     if model.provider.requires_api_key() && keys::resolve(model.provider).is_none() {
-        return Err(format!(
+        return Err(CliError::auth(format!(
             "No {} API key is configured. Run `relay-cli keys set {}` or set {}.",
             model.provider.label(),
             model.provider.id(),
             model.provider.env_keys().join(" or ")
-        ));
+        )));
     }
     Ok(())
 }
@@ -2101,10 +2252,14 @@ fn apply_bundled_settings(
     ctx: &mut CliContext,
     variant: bundled::BundledVariant,
 ) -> Result<(), String> {
-    ctx.settings.local_base_url = bundled::endpoint();
-    ctx.settings.local_model = variant.id().to_owned();
-    ctx.settings.bundled_model_variant = variant.id().to_owned();
-    ctx.save()
+    // Points the local endpoint at the running llama-server; only these keys.
+    ctx.persist(|settings| {
+        settings.local_base_url = bundled::endpoint();
+        variant.id().clone_into(&mut settings.local_model);
+        variant.id().clone_into(&mut settings.bundled_model_variant);
+        Ok(())
+    })
+    .map_err(String::from)
 }
 
 // MARK: Memory summaries
@@ -2117,27 +2272,27 @@ pub async fn summarize_memory(ctx: &mut CliContext, force: bool) -> Result<(), S
         None
     };
 
-    let variant = bundled::BundledVariant::from_id(&ctx.settings.bundled_model_variant)
-        .or_else(|| bundled::BundledVariant::from_model_slug(&ctx.settings.local_model))
+    let variant = bundled::BundledVariant::from_id(&ctx.settings().bundled_model_variant)
+        .or_else(|| bundled::BundledVariant::from_model_slug(&ctx.settings().local_model))
         .unwrap_or(bundled::DEFAULT_VARIANT);
-    let wants_bundled = bundled::BundledVariant::from_model_slug(&ctx.settings.default_model)
+    let wants_bundled = bundled::BundledVariant::from_model_slug(&ctx.settings().default_model)
         .is_some()
-        || bundled::BundledVariant::from_id(&ctx.settings.local_model).is_some();
+        || bundled::BundledVariant::from_id(&ctx.settings().local_model).is_some();
 
     if bundled_endpoint.is_none() && wants_bundled && bundled::downloaded(variant) {
-        prepare_bundled(ctx, variant, ctx.settings.bundled_context_size).await?;
+        prepare_bundled(ctx, variant, ctx.settings().bundled_context_size).await?;
         bundled_endpoint = Some(bundled::endpoint());
     }
 
     if bundled_endpoint.is_none()
-        && ctx.settings.local_model.trim().is_empty()
-        && !ctx.settings.ollama_model.trim().is_empty()
+        && ctx.settings().local_model.trim().is_empty()
+        && !ctx.settings().ollama_model.trim().is_empty()
     {
         commands::ensure_ollama(ctx).await?;
     }
 
     let Some((endpoint, model)) =
-        memory::configured_endpoint(&ctx.settings, bundled_endpoint.as_deref())
+        memory::configured_endpoint(ctx.settings(), bundled_endpoint.as_deref())
     else {
         return Err(
             "No local model is configured for summaries. Select an Ollama model or run `relay-cli bundled prepare`."
@@ -2154,7 +2309,7 @@ pub async fn summarize_memory(ctx: &mut CliContext, force: bool) -> Result<(), S
 }
 
 fn spawn_auto_summary(ctx: &CliContext) {
-    if !memory::due(&ctx.settings) {
+    if !memory::due(ctx.settings()) {
         return;
     }
     let bundled_endpoint = ctx.bundled.lock().ok().and_then(|state| {
@@ -2162,7 +2317,7 @@ fn spawn_auto_summary(ctx: &CliContext) {
         status.ready.then_some(status.endpoint).flatten()
     });
     let Some((endpoint, model)) =
-        memory::configured_endpoint(&ctx.settings, bundled_endpoint.as_deref())
+        memory::configured_endpoint(ctx.settings(), bundled_endpoint.as_deref())
     else {
         return;
     };
@@ -2260,5 +2415,219 @@ mod json_error_tests {
         assert_eq!(value["text"], "");
         assert_eq!(value["cancelled"], false);
         assert!(value["usage"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod save_and_exit_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    use crate::commands::tests::test_context;
+
+    fn stored(ctx: &CliContext) -> AppSettings {
+        ctx.store.load_settings().expect("load")
+    }
+
+    fn options() -> ChatOptions {
+        ChatOptions {
+            approval: Some(ToolApproval::All),
+            temperature: Some(0.1),
+            agent_mode: Some(AgentMode::Build),
+            instructions: Some("terse".to_owned()),
+            show_thinking: Some(false),
+            ..ChatOptions::default()
+        }
+    }
+
+    #[test]
+    fn options_are_per_run_by_default() {
+        let (mut ctx, _runtime) = test_context();
+        apply_options(&mut ctx, &options()).expect("apply");
+        assert_eq!(ctx.settings().tool_approval, ToolApproval::All);
+        assert_eq!(ctx.settings().agent_mode, AgentMode::Build);
+        assert_eq!(ctx.settings().custom_instructions, "terse");
+        assert!(!ctx.settings().show_thinking);
+        assert_eq!(stored(&ctx), AppSettings::default());
+        // A later unrelated save does not bake them in either.
+        ctx.persist(|settings| {
+            settings.send_on_enter = false;
+            Ok(())
+        })
+        .expect("persist");
+        let saved = stored(&ctx);
+        assert_eq!(saved.tool_approval, AppSettings::default().tool_approval);
+        assert!(!saved.send_on_enter);
+    }
+
+    #[test]
+    fn save_flag_stores_the_options() {
+        let (mut ctx, _runtime) = test_context();
+        let options = ChatOptions {
+            save: true,
+            ..options()
+        };
+        apply_options(&mut ctx, &options).expect("apply");
+        let saved = stored(&ctx);
+        assert_eq!(saved.tool_approval, ToolApproval::All);
+        assert_eq!(saved.agent_mode, AgentMode::Build);
+        assert_eq!(saved.custom_instructions, "terse");
+        assert!(!saved.show_thinking);
+        assert!((saved.temperature - 0.1).abs() < 1e-9);
+    }
+
+    #[test]
+    fn unknown_model_and_preset_options_are_not_found() {
+        let (mut ctx, _runtime) = test_context();
+        let model = ChatOptions {
+            model: Some("no-such-model".to_owned()),
+            ..ChatOptions::default()
+        };
+        assert_eq!(
+            apply_options(&mut ctx, &model).expect_err("fails").kind,
+            ErrorKind::NotFound
+        );
+        let preset = ChatOptions {
+            preset: Some("no-such-preset".to_owned()),
+            ..ChatOptions::default()
+        };
+        assert_eq!(
+            apply_options(&mut ctx, &preset).expect_err("fails").kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(stored(&ctx), AppSettings::default());
+    }
+
+    #[test]
+    fn slash_session_scope_and_save_use_the_same_primitives() {
+        let (mut ctx, _runtime) = test_context();
+        let (rest, save) = crate::slash::split_save("all");
+        assert_eq!((rest, save), ("all", false));
+        ctx.apply_changes(
+            vec![Change::Approval(commands::parse_approval(rest).unwrap())],
+            save,
+        )
+        .expect("session");
+        assert_eq!(ctx.settings().tool_approval, ToolApproval::All);
+        assert_eq!(stored(&ctx), AppSettings::default());
+
+        let (rest, save) = crate::slash::split_save("non-destructive --save");
+        assert!(save);
+        ctx.apply_changes(
+            vec![Change::Approval(commands::parse_approval(rest).unwrap())],
+            save,
+        )
+        .expect("saved");
+        assert_eq!(stored(&ctx).tool_approval, ToolApproval::NonDestructive);
+        assert_eq!(ctx.settings().tool_approval, ToolApproval::NonDestructive);
+    }
+
+    fn ephemeral_session(ctx: &CliContext, ephemeral: bool) -> ChatSession {
+        let mut session = open_session(
+            ctx,
+            &ChatOptions {
+                no_save: ephemeral,
+                ..ChatOptions::default()
+            },
+            true,
+        )
+        .expect("session");
+        session.show_thinking = false;
+        session
+    }
+
+    #[test]
+    fn no_save_never_touches_the_store() {
+        let (mut ctx, _runtime) = test_context();
+        let mut session = ephemeral_session(&ctx, true);
+        assert!(session.ephemeral);
+        record_user_message(
+            &mut ctx,
+            &mut session,
+            ChatMessage::user_blocks(vec![ContentBlock::text("hello")]),
+        )
+        .expect("user");
+        let reply = ChatMessage::assistant("m".to_owned(), vec![ContentBlock::text("hi")], None);
+        record_assistant_message(&mut ctx, &mut session, reply).expect("assistant");
+        assert_eq!(session.messages.len(), 2);
+        assert!(session.conversation_id.is_none());
+        assert!(ctx.store.list_conversations().expect("list").is_empty());
+        assert_eq!(ctx.store.stats().expect("stats").messages, 0);
+    }
+
+    #[test]
+    fn saving_is_the_default_for_one_shots() {
+        let (mut ctx, _runtime) = test_context();
+        let mut session = ephemeral_session(&ctx, false);
+        assert!(!session.ephemeral);
+        record_user_message(
+            &mut ctx,
+            &mut session,
+            ChatMessage::user_blocks(vec![ContentBlock::text("hello")]),
+        )
+        .expect("user");
+        let reply = ChatMessage::assistant("m".to_owned(), vec![ContentBlock::text("hi")], None);
+        record_assistant_message(&mut ctx, &mut session, reply).expect("assistant");
+        assert!(session.conversation_id.is_some());
+        assert_eq!(ctx.store.list_conversations().expect("list").len(), 1);
+        assert_eq!(ctx.store.stats().expect("stats").messages, 2);
+    }
+
+    #[test]
+    fn no_save_option_rules() {
+        let base = ChatOptions {
+            no_save: true,
+            ..ChatOptions::default()
+        };
+        assert!(check_options(&base, false).is_ok());
+        let with_session = ChatOptions {
+            session: Some("last".to_owned()),
+            ..base.clone()
+        };
+        assert!(check_options(&with_session, false).is_err());
+        let with_save = ChatOptions {
+            save: true,
+            ..base.clone()
+        };
+        assert!(check_options(&with_save, false).is_err());
+        // The REPL always keeps its history.
+        assert!(check_options(&base, true).is_err());
+        assert!(check_options(&ChatOptions::default(), true).is_ok());
+        let (mut ctx, runtime) = test_context();
+        let error = runtime
+            .block_on(run_chat(&mut ctx, base))
+            .expect_err("repl rejects --no-save");
+        assert_eq!(error.kind, ErrorKind::Usage);
+    }
+
+    fn report(error: Option<&str>, cancelled: bool) -> TurnReport {
+        TurnReport {
+            text: String::new(),
+            thinking: String::new(),
+            usage: None,
+            cost: None,
+            error: error.map(str::to_owned),
+            cancelled,
+        }
+    }
+
+    #[test]
+    fn one_shot_outcomes_map_to_exit_codes() {
+        assert!(one_shot_outcome(&report(None, false)).is_none());
+        let cancelled = one_shot_outcome(&report(None, true)).expect("cancelled");
+        assert_eq!(cancelled.exit_code(), 130);
+        assert!(cancelled.message.is_empty());
+        let provider = one_shot_outcome(&report(
+            Some("Anthropic returned HTTP 529: overloaded"),
+            false,
+        ))
+        .expect("provider");
+        assert_eq!(provider.exit_code(), 4);
+        assert_eq!(provider.message, "Anthropic returned HTTP 529: overloaded");
+        let auth = one_shot_outcome(&report(Some("OpenAI returned HTTP 401: bad key"), false))
+            .expect("auth");
+        assert_eq!(auth.exit_code(), 3);
+        let other = one_shot_outcome(&report(Some("could not save the response: x"), false))
+            .expect("other");
+        assert_eq!(other.exit_code(), 1);
     }
 }

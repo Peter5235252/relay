@@ -97,65 +97,65 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd(
         "model",
         &[],
-        "[slug]",
-        "Show or switch the conversation's model",
+        "[slug] [--save]",
+        "Show or switch the model (this session; --save sets the default)",
         ArgKind::Model,
     ),
     cmd("models", &[], "", "List all models", ArgKind::None),
     cmd(
         "mode",
         &[],
-        "[chat|work]",
-        "Switch interaction mode",
+        "[chat|work] [--save]",
+        "Switch interaction mode (this session; --save sets the default)",
         ArgKind::Words(MODE_VALUES),
     ),
     cmd(
         "plan",
         &[],
-        "",
-        "Plan agent mode (read-only)",
+        "[--save]",
+        "Plan agent mode, read-only (this session; --save sets the default)",
         ArgKind::None,
     ),
     cmd(
         "build",
         &[],
-        "",
-        "Build agent mode (tools may write, subject to approval)",
+        "[--save]",
+        "Build agent mode, tools may write with approval (this session; --save sets the default)",
         ArgKind::None,
     ),
     cmd(
         "reasoning",
         &[],
-        "[level]",
-        "Show or set reasoning effort",
+        "[level] [--save]",
+        "Show or set reasoning effort (this session; --save sets the default)",
         ArgKind::Words(REASONING_VALUES),
     ),
     cmd(
         "temperature",
         &["temp"],
-        "[value]",
-        "Show or set sampling temperature (0.0-2.0)",
+        "[value] [--save]",
+        "Show or set sampling temperature 0.0-2.0 (this session; --save sets the default)",
         ArgKind::Free,
     ),
     cmd(
         "max-output",
         &["max_output", "max-tokens"],
-        "[tokens|default]",
-        "Show or set the output cap",
+        "[tokens|default] [--save]",
+        "Show or set the output cap (this session; --save sets the default)",
         ArgKind::Words(&["default"]),
     ),
     cmd(
         "instructions",
         &[],
-        "[text|clear|file <path>]",
-        "Show or set custom instructions",
+        "[text|clear|file <path>] [--save]",
+        "Show or set custom instructions (this session; --save sets the default)",
         ArgKind::Instructions,
     ),
     cmd(
         "approval",
         &[],
-        "[policy]",
-        "Show or set tool approval policy",
+        "[policy] [--save]",
+        "Show or set tool approval policy (this session; --save sets the default)",
         ArgKind::Words(APPROVAL_VALUES),
     ),
     cmd(
@@ -168,8 +168,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd(
         "thinking",
         &["t"],
-        "[on|off]",
-        "Show or hide reasoning",
+        "[on|off] [--save]",
+        "Show or hide reasoning (this session; --save sets the default)",
         ArgKind::Words(ON_OFF),
     ),
     cmd(
@@ -260,8 +260,8 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd(
         "preset",
         &[],
-        "<id>",
-        "Use a personality preset",
+        "<id> [--save]",
+        "Use a personality preset (this session; --save sets the default)",
         ArgKind::Preset,
     ),
     cmd(
@@ -309,6 +309,46 @@ pub const COMMANDS: &[SlashCommand] = &[
     ),
     cmd("quit", &["exit", "q"], "", "Exit", ArgKind::None),
 ];
+
+/// Commands that change a generation setting. They apply to the running
+/// session only, and take a trailing `--save` to also store the new default.
+const SAVEABLE: &[&str] = &[
+    "model",
+    "mode",
+    "plan",
+    "build",
+    "reasoning",
+    "temperature",
+    "max-output",
+    "instructions",
+    "approval",
+    "thinking",
+    "preset",
+];
+
+/// The flag that makes a session-scoped change the stored default.
+pub const SAVE_FLAG: &str = "--save";
+
+/// Whether `name` (or an alias of it) accepts a trailing `--save`.
+pub fn is_saveable(name: &str) -> bool {
+    find(name).is_some_and(|command| SAVEABLE.contains(&command.name))
+}
+
+/// Split a trailing `--save` token off a command's argument.
+///
+/// `"all --save"` gives `("all", true)`; `"--save"` gives `("", true)`. Only
+/// a whole final word counts, so `--saved` or a `--save` in the middle of
+/// free text is left alone.
+pub fn split_save(rest: &str) -> (&str, bool) {
+    let rest = rest.trim();
+    if rest == SAVE_FLAG {
+        return ("", true);
+    }
+    match rest.strip_suffix(SAVE_FLAG) {
+        Some(before) if before.ends_with(char::is_whitespace) => (before.trim_end(), true),
+        _ => (rest, false),
+    }
+}
 
 /// Find a command by primary name or alias.
 pub fn find(name: &str) -> Option<&'static SlashCommand> {
@@ -406,6 +446,20 @@ pub fn complete(
             .find(|ch: char| !ch.is_whitespace())
             .unwrap_or(before.len() - space);
     let arg = &before[arg_start..];
+    if is_saveable(command.name) {
+        // Typing `-` after a value (or alone) completes the flag.
+        let word_start = arg.rfind(char::is_whitespace).map_or(0, |i| i + 1);
+        let word = &arg[word_start..];
+        if word.starts_with('-') && SAVE_FLAG.starts_with(word) && (word_start > 0 || arg == word) {
+            return vec![Candidate {
+                value: SAVE_FLAG.to_owned(),
+                description: Some("also store as the default".to_owned()),
+                start: arg_start + word_start,
+                end: pos,
+                append_space: false,
+            }];
+        }
+    }
     match command.arg {
         ArgKind::None | ArgKind::Free => Vec::new(),
         ArgKind::Words(words) => complete_words(arg, arg_start, pos, words),
@@ -633,6 +687,71 @@ mod tests {
         );
         // Aliases resolve to their command.
         assert_eq!(values(&complete("/t o", 4, &data(), &no_fs)), ["on", "off"]);
+    }
+
+    #[test]
+    fn splits_a_trailing_save_flag() {
+        assert_eq!(split_save("all --save"), ("all", true));
+        assert_eq!(split_save("--save"), ("", true));
+        assert_eq!(split_save("  all   --save  "), ("all", true));
+        assert_eq!(split_save("all"), ("all", false));
+        assert_eq!(split_save(""), ("", false));
+        // Whole words only, and only at the end.
+        assert_eq!(split_save("all --saved"), ("all --saved", false));
+        assert_eq!(split_save("x--save"), ("x--save", false));
+        assert_eq!(split_save("--save all"), ("--save all", false));
+        assert_eq!(
+            split_save("be brief and kind --save"),
+            ("be brief and kind", true)
+        );
+    }
+
+    #[test]
+    fn generation_commands_are_saveable_and_documented() {
+        for name in [
+            "model",
+            "mode",
+            "plan",
+            "build",
+            "reasoning",
+            "temperature",
+            "temp",
+            "max-output",
+            "max-tokens",
+            "instructions",
+            "approval",
+            "thinking",
+            "t",
+            "preset",
+        ] {
+            assert!(is_saveable(name), "{name}");
+        }
+        for name in ["new", "open", "approvals", "presets", "memory", "nope"] {
+            assert!(!is_saveable(name), "{name}");
+        }
+        for name in SAVEABLE {
+            let command = find(name).expect("saveable command exists");
+            assert!(command.usage.contains(SAVE_FLAG), "{name} usage");
+            assert!(command.description.contains(SAVE_FLAG), "{name} help");
+        }
+    }
+
+    #[test]
+    fn completes_the_save_flag() {
+        let found = complete("/approval all --s", 17, &data(), &no_fs);
+        assert_eq!(values(&found), ["--save"]);
+        assert_eq!((found[0].start, found[0].end), (14, 17));
+        assert_eq!(values(&complete("/plan -", 7, &data(), &no_fs)), ["--save"]);
+        assert_eq!(
+            values(&complete("/model gpt-5 --", 15, &data(), &no_fs)),
+            ["--save"]
+        );
+        // Values still complete, and other commands never offer the flag.
+        assert_eq!(
+            values(&complete("/approval non-", 14, &data(), &no_fs)),
+            ["non-destructive"]
+        );
+        assert!(complete("/approvals -", 12, &data(), &no_fs).is_empty());
     }
 
     #[test]

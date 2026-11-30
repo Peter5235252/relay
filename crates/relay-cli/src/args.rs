@@ -281,9 +281,12 @@ fn known_commands(cmd: &clap::Command) -> Vec<String> {
 
 fn resolve(cli: Cli, cmd: &clap::Command, stdin_is_terminal: bool) -> Result<Parsed, clap::Error> {
     let (top_options, top_prompt) = cli.chat.into_parts();
+    let invalid = |message: String| cmd.clone().error(ErrorKind::ArgumentConflict, message);
     let run = |command: Command| Ok(Parsed::Command(Box::new(command)));
     let Some(sub) = cli.command else {
         let prompt = join_prompt(top_prompt);
+        let interactive = prompt.is_empty() && stdin_is_terminal;
+        crate::chat::check_options(&top_options, interactive).map_err(invalid)?;
         return if !prompt.is_empty() {
             run(Command::Prompt(top_options, prompt))
         } else if stdin_is_terminal {
@@ -300,6 +303,7 @@ fn resolve(cli: Cli, cmd: &clap::Command, stdin_is_terminal: bool) -> Result<Par
             words.extend(chat.words);
             let options = merge_options(top_options, options);
             let prompt = join_prompt(words);
+            crate::chat::check_options(&options, prompt.is_empty()).map_err(invalid)?;
             run(if prompt.is_empty() {
                 Command::Chat(options)
             } else {
@@ -311,15 +315,15 @@ fn resolve(cli: Cli, cmd: &clap::Command, stdin_is_terminal: bool) -> Result<Par
             let mut words = top_prompt;
             words.append(&mut prompt);
             words.extend(ask.words);
-            run(Command::Prompt(
-                merge_options(top_options, options),
-                join_prompt(words),
-            ))
+            let options = merge_options(top_options, options);
+            crate::chat::check_options(&options, false).map_err(invalid)?;
+            run(Command::Prompt(options, join_prompt(words)))
         }
         Sub::External(words) => match classify_bare_words(&words, &known_commands(cmd)) {
             BareWords::Prompt(text) => {
                 let mut all = top_prompt;
                 all.push(text);
+                crate::chat::check_options(&top_options, false).map_err(invalid)?;
                 run(Command::Prompt(top_options, join_prompt(all)))
             }
             BareWords::Typo { word, suggestion } => Err(cmd.clone().error(
@@ -366,6 +370,8 @@ fn merge_options(top: ChatOptions, sub: ChatOptions) -> ChatOptions {
         no_editor: sub.no_editor || top.no_editor,
         json: sub.json || top.json,
         show_thinking: sub.show_thinking.or(top.show_thinking),
+        save: sub.save || top.save,
+        no_save: sub.no_save || top.no_save,
         images,
         files,
     }
@@ -469,10 +475,27 @@ Examples:
 Type `relay-cli help <command>` (or `<command> --help`) for details, for example
 `relay-cli help sessions`.
 
-Options are saved to the same settings the desktop app uses, so the next run
-keeps them. Use `relay-cli settings set` for a persistent value without a chat.
-Some providers ignore temperature while reasoning is active, matching the
-desktop app.
+Chat options (--model, --reasoning, --temperature, --max-output, --preset,
+--instructions, --mode, --plan/--build, --approval, --thinking) apply to this
+run only. Add --save to also store them as the defaults, which are shared with
+the desktop app, or use `relay-cli settings set` / `relay-cli model <slug>`. In
+the interactive chat, /model, /approval, /reasoning and the other setting
+commands are per session too; end them with --save (for example
+`/approval all --save`) to keep the change.
+Use --no-save (alias --ephemeral) on a one-shot prompt to run it without storing
+the conversation. Some providers ignore temperature while reasoning is active,
+matching the desktop app.
+
+Exit codes:
+  0    Success (a tool call you deny is not a failure)
+  1    Other error
+  2    Usage error: bad arguments, flags or values
+  3    Authentication: missing or rejected API key, keyring/vault locked
+  4    Provider: network, HTTP or model API error
+  5    Not found: unknown conversation, model or preset
+  130  Interrupted: Ctrl-C ended a one-shot answer, or exited the chat prompt
+With --json, a failed one-shot still prints one JSON object (with `error`)
+before exiting with the matching code.
 
 Environment:
   RELAY_DATA_DIR       Override the data directory
@@ -566,12 +589,12 @@ struct Cli {
 
 /// Options accepted at the top level, by `chat`, and by `ask`.
 #[derive(Args, Debug, Clone)]
-#[command(next_help_heading = "Chat options")]
+#[command(next_help_heading = "Chat options (this run only unless --save)")]
 struct ChatArgs {
     /// Prompt to send (repeatable); same as trailing words
     #[arg(short = 'p', long = "prompt", value_name = "TEXT")]
     prompt: Vec<String>,
-    /// Model for this chat
+    /// Model for this run (add --save to make it the default)
     #[arg(short, long, value_name = "SLUG")]
     model: Option<String>,
     /// Resume a conversation (`new` starts a fresh one)
@@ -609,7 +632,7 @@ struct ChatArgs {
     /// Personality preset id
     #[arg(long, alias = "personality", value_name = "ID")]
     preset: Option<String>,
-    /// Custom instructions for every conversation
+    /// Custom instructions for this run
     #[arg(long, alias = "custom-instructions", value_name = "TEXT")]
     instructions: Option<String>,
     /// Read custom instructions from a file
@@ -647,6 +670,12 @@ struct ChatArgs {
     /// Plain line input instead of the line editor
     #[arg(long)]
     no_editor: bool,
+    /// Also store this run's options (model, reasoning, temperature, ...) as the defaults
+    #[arg(long)]
+    save: bool,
+    /// One-shot only: do not store the conversation or touch memory
+    #[arg(long, alias = "ephemeral")]
+    no_save: bool,
     /// Show reasoning summaries
     #[arg(long, alias = "show-thinking", overrides_with = "no_thinking")]
     thinking: bool,
@@ -692,6 +721,8 @@ impl ChatArgs {
             no_editor: self.no_editor,
             json: self.json,
             show_thinking,
+            save: self.save,
+            no_save: self.no_save,
             images: self.image,
             files: self.file,
         };
@@ -1698,6 +1729,64 @@ mod tests {
         assert!(parse_from(argv(&["chat", "--reasoning", "loud"]), true).is_err());
         assert!(parse_from(argv(&["chat", "--mode", "nope"]), true).is_err());
         assert!(parse_from(argv(&["chat", "--approval", "maybe"]), true).is_err());
+    }
+
+    #[test]
+    fn parses_save_and_no_save() {
+        let (options, _) = prompt_of(&["--save", "--approval", "all", "hi"]);
+        assert!(options.save && !options.no_save);
+        let (options, _) = prompt_of(&["ask", "--no-save", "hi"]);
+        assert!(options.no_save && !options.save);
+        let (options, _) = prompt_of(&["--ephemeral", "hi"]);
+        assert!(options.no_save);
+        let (options, _) = prompt_of(&["-p", "hi", "--no-save"]);
+        assert!(options.no_save);
+        let (options, _) = prompt_of(&["ask", "hi"]);
+        assert!(!options.save && !options.no_save);
+    }
+
+    #[test]
+    fn no_save_conflicts_are_usage_errors() {
+        for words in [
+            &["--no-save", "--session", "last", "hi"][..],
+            &["ask", "--no-save", "-s", "last", "hi"],
+            &["--session", "last", "ask", "--no-save", "hi"],
+            &["--no-save", "--save", "hi"],
+            // The interactive chat cannot be ephemeral.
+            &["chat", "--no-save"],
+        ] {
+            let error = parse_err(words);
+            assert_eq!(error.exit_code(), 2, "{words:?}");
+        }
+        // `--session new` is just a fresh conversation.
+        let (options, _) = prompt_of(&["--no-save", "--session", "new", "hi"]);
+        assert!(options.no_save && options.session.is_none());
+    }
+
+    #[test]
+    fn no_save_applies_with_piped_stdin_but_not_a_terminal() {
+        let piped = parse_from(argv(&["--no-save"]), false).expect("piped");
+        assert!(matches!(piped, Parsed::StdinPrompt(options) if options.no_save));
+        assert!(parse_from(argv(&["--no-save"]), true).is_err());
+    }
+
+    #[test]
+    fn help_documents_save_and_exit_codes() {
+        let main = help_for(&[]);
+        for needle in [
+            "Exit codes:",
+            "130",
+            "--no-save",
+            "--save",
+            "apply to this",
+            "run only",
+        ] {
+            assert!(main.contains(needle), "{needle}");
+        }
+        let chat = help_for(&["chat".to_owned()]);
+        assert!(chat.contains("this run only unless --save"));
+        assert!(chat.contains("/approval"));
+        assert!(chat.contains("--save"));
     }
 
     #[test]

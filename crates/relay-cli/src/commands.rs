@@ -22,14 +22,18 @@ use crate::args::{
     SessionsCommand, SettingsCommand,
 };
 use crate::chat;
+use crate::error::CliError;
 use crate::output;
+use crate::settings_state::{Change, SettingsState};
 
 /// Shared state for one CLI invocation.
 pub struct CliContext {
     /// Encrypted store opened with the same master key as the desktop app.
     pub store: Store,
-    /// Current preferences. Commands persist through [`Self::save`].
-    pub settings: AppSettings,
+    /// Saved settings, this run's overrides, and their combination. Private on
+    /// purpose: read through [`Self::settings`], change through the methods
+    /// below, so overrides cannot reach the database by accident.
+    settings: SettingsState,
     /// Tokio handle used by the provider/agent bridge.
     pub runtime: tokio::runtime::Handle,
     /// Bundled llama-server process, kept alive for the whole invocation.
@@ -43,31 +47,53 @@ pub struct CliContext {
 }
 
 impl CliContext {
-    /// Persist settings and reload the normalized copy.
-    pub fn save(&mut self) -> Result<(), String> {
-        self.store
-            .save_settings(&self.settings)
-            .map_err(|error| error.to_string())?;
-        self.settings = self
-            .store
-            .load_settings()
-            .map_err(|error| error.to_string())?;
-        Ok(())
+    pub fn new(store: Store, saved: AppSettings, runtime: tokio::runtime::Handle) -> Self {
+        Self {
+            store,
+            settings: SettingsState::new(saved),
+            runtime,
+            bundled: Arc::new(Mutex::new(bundled::BundledState::default())),
+            ollama_child: None,
+            exit_code: 0,
+            allowances: Default::default(),
+        }
     }
 
-    /// Reload settings changed by another Relay process.
-    #[allow(dead_code)]
-    pub fn reload(&mut self) -> Result<(), String> {
-        self.settings = self
-            .store
-            .load_settings()
-            .map_err(|error| error.to_string())?;
-        Ok(())
+    /// The settings behaviour should use: saved plus this run's overrides.
+    pub fn settings(&self) -> &AppSettings {
+        self.settings.effective()
+    }
+
+    /// Persist one explicit change to the stored settings (and apply it to
+    /// this run). Only what `change` assigns is written; overrides never are.
+    pub fn persist(
+        &mut self,
+        change: impl FnMut(&mut AppSettings) -> Result<(), CliError>,
+    ) -> Result<(), CliError> {
+        self.settings.persist(&self.store, change)
+    }
+
+    /// Apply generation settings for this run, and also store them as the new
+    /// defaults when `save` is set (`--save`).
+    pub fn apply_changes(&mut self, changes: Vec<Change>, save: bool) -> Result<(), CliError> {
+        if save {
+            self.settings.persist_changes(&self.store, &changes)
+        } else {
+            for change in changes {
+                self.settings.override_session(change);
+            }
+            Ok(())
+        }
+    }
+
+    /// `settings reset`.
+    pub fn reset_settings(&mut self) -> Result<(), CliError> {
+        self.settings.reset(&self.store)
     }
 
     /// Restart MCP servers from the current settings.
     pub fn reload_mcp(&self) {
-        mcp::init_global(&self.settings.mcp_servers);
+        mcp::init_global(&self.settings().mcp_servers);
     }
 
     /// Stop processes this CLI started. A server that was already running is
@@ -81,27 +107,56 @@ impl CliContext {
     }
 }
 
+/// Whether a command can use tools, so MCP servers must be running for it.
+///
+/// Spawning every configured stdio server is slow and prints failures, so
+/// management commands (`sessions`, `settings`, `keys`, `status`, ...) skip it.
+/// `status` only reports how many servers are configured.
+pub fn needs_mcp(command: &Command) -> bool {
+    match command {
+        Command::Chat(_) | Command::Prompt(..) | Command::Mcp(_) => true,
+        Command::Sessions(_)
+        | Command::Models { .. }
+        | Command::Model { .. }
+        | Command::Settings(_)
+        | Command::Keys(_)
+        | Command::Presets(_)
+        | Command::Memory(_)
+        | Command::Bundled(_)
+        | Command::Ollama(_)
+        | Command::Web { .. }
+        | Command::Fetch { .. }
+        | Command::Shell
+        | Command::Completions { .. }
+        | Command::Clear
+        | Command::Status { .. }
+        | Command::About { .. }
+        | Command::Help(_)
+        | Command::Version => false,
+    }
+}
+
 /// Dispatch one parsed command.
-pub async fn dispatch(command: Command, ctx: &mut CliContext) -> Result<(), String> {
+pub async fn dispatch(command: Command, ctx: &mut CliContext) -> Result<(), CliError> {
     match command {
         Command::Chat(options) => chat::run_chat(ctx, options).await,
         Command::Prompt(options, prompt) => chat::run_prompt(ctx, options, prompt).await,
         Command::Sessions(command) => sessions(ctx, command),
-        Command::Models { json } => list_models(&ctx.settings, json),
+        Command::Models { json } => list_models(ctx.settings(), json).map_err(CliError::from),
         Command::Model { slug } => model(ctx, slug),
         Command::Settings(command) => settings(ctx, command),
         Command::Keys(command) => provider_keys(command),
         Command::Presets(command) => presets(ctx, command),
-        Command::Memory(command) => memory_command(ctx, command).await,
-        Command::Mcp(command) => mcp_command(ctx, command),
-        Command::Bundled(command) => bundled_command(ctx, command).await,
-        Command::Ollama(command) => ollama_command(ctx, command).await,
-        Command::Web { query, json } => web(&query, json).await,
+        Command::Memory(command) => memory_command(ctx, command).await.map_err(CliError::from),
+        Command::Mcp(command) => mcp_command(ctx, command).map_err(CliError::from),
+        Command::Bundled(command) => bundled_command(ctx, command).await.map_err(CliError::from),
+        Command::Ollama(command) => ollama_command(ctx, command).await.map_err(CliError::from),
+        Command::Web { query, json } => web(&query, json).await.map_err(CliError::from),
         Command::Fetch { url } => {
             println!("{}", search::fetch_url(&url).await);
             Ok(())
         }
-        Command::Shell => shell(),
+        Command::Shell => shell().map_err(CliError::from),
         Command::Completions { shell } => {
             print!("{}", crate::args::completions(shell));
             Ok(())
@@ -110,8 +165,8 @@ pub async fn dispatch(command: Command, ctx: &mut CliContext) -> Result<(), Stri
             output::clear_screen();
             Ok(())
         }
-        Command::Status { json } => status(ctx, json).await,
-        Command::About { json } => about(json),
+        Command::Status { json } => status(ctx, json).await.map_err(CliError::from),
+        Command::About { json } => about(json).map_err(CliError::from),
         Command::Help(topic) => {
             print!("{}", crate::args::help_for(&topic));
             Ok(())
@@ -125,7 +180,7 @@ pub async fn dispatch(command: Command, ctx: &mut CliContext) -> Result<(), Stri
 
 // MARK: Sessions
 
-fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String> {
+fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), CliError> {
     match command {
         SessionsCommand::List {
             archived,
@@ -145,7 +200,7 @@ fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String
                 items.truncate(limit);
             }
             if json {
-                return output::json(&items);
+                return output::json(&items).map_err(CliError::from);
             }
             if items.is_empty() {
                 println!(
@@ -181,7 +236,7 @@ fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String
                 .search_conversations(&query)
                 .map_err(|error| error.to_string())?;
             if json {
-                return output::json(&items);
+                return output::json(&items).map_err(CliError::from);
             }
             if items.is_empty() {
                 println!("No conversations matched “{query}”.");
@@ -212,7 +267,8 @@ fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String
                 return output::json(&json!({
                     "conversation": summary,
                     "messages": messages,
-                }));
+                }))
+                .map_err(CliError::from);
             }
             println!("{}  [{}]", summary.title, output::short_id(&summary.id));
             println!(
@@ -224,21 +280,20 @@ fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String
             println!();
             print!(
                 "{}",
-                chat::render_messages(&messages, thinking, &ctx.settings)
+                chat::render_messages(&messages, thinking, ctx.settings())
             );
             Ok(())
         }
         SessionsCommand::New { model } => {
-            let slug = model.unwrap_or_else(|| ctx.settings.default_model.clone());
+            let slug = model.unwrap_or_else(|| ctx.settings().default_model.clone());
             if !agent::is_known_model(&slug) {
-                return Err(format!("Unknown model: {slug}"));
+                return Err(CliError::unknown_model(&slug));
             }
             let id = ctx
                 .store
                 .create_conversation(&slug)
                 .map_err(|error| error.to_string())?;
-            ctx.settings.default_model = slug.clone();
-            ctx.save()?;
+
             println!("{id}");
             eprintln!("New conversation · {slug}");
             Ok(())
@@ -281,14 +336,13 @@ fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String
         }
         SessionsCommand::Model { id, slug } => {
             if !agent::is_known_model(&slug) {
-                return Err(format!("Unknown model: {slug}"));
+                return Err(CliError::unknown_model(&slug));
             }
             let summary = resolve_session(&ctx.store, &id)?;
+            // Per-conversation state only: the default model is untouched.
             ctx.store
                 .set_conversation_model(&summary.id, &slug)
                 .map_err(|error| error.to_string())?;
-            ctx.settings.default_model = slug.clone();
-            ctx.save()?;
             println!("{} now uses {slug}.", output::short_id(&summary.id));
             Ok(())
         }
@@ -309,7 +363,7 @@ fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String
                     &format!("Delete all {total} conversations? This cannot be undone."),
                     yes,
                 ) {
-                    return Err(output::cancelled());
+                    return Err(output::cancelled().into());
                 }
                 ctx.store
                     .delete_all_conversations()
@@ -329,7 +383,7 @@ fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String
                 ),
                 yes,
             ) {
-                return Err(output::cancelled());
+                return Err(output::cancelled().into());
             }
             for summary in &resolved {
                 ctx.store
@@ -363,7 +417,7 @@ fn sessions(ctx: &mut CliContext, command: SessionsCommand) -> Result<(), String
                         .store
                         .latest_conversation()
                         .map_err(|error| error.to_string())?
-                        .ok_or_else(|| "No conversations to export.".to_owned())?,
+                        .ok_or_else(|| CliError::not_found("No conversations to export."))?,
                 };
                 (
                     summary.title.clone(),
@@ -409,7 +463,7 @@ fn write_export(path: &PathBuf, text: &str) -> Result<(), String> {
 }
 
 /// Resolve a full id, unique prefix, `last`, or a 1-based list index.
-pub fn resolve_session(store: &Store, input: &str) -> Result<ConversationSummary, String> {
+pub fn resolve_session(store: &Store, input: &str) -> Result<ConversationSummary, CliError> {
     let input = input.trim();
     if input.is_empty()
         || input.eq_ignore_ascii_case("last")
@@ -418,7 +472,7 @@ pub fn resolve_session(store: &Store, input: &str) -> Result<ConversationSummary
         return store
             .latest_conversation()
             .map_err(|error| error.to_string())?
-            .ok_or_else(|| "No conversations yet.".to_owned());
+            .ok_or_else(|| CliError::not_found("No conversations yet."));
     }
 
     if let Ok(summary) = store.conversation(input) {
@@ -449,10 +503,10 @@ pub fn resolve_session(store: &Store, input: &str) -> Result<ConversationSummary
                 .map(|summary| format!("{} ({})", output::short_id(&summary.id), summary.title))
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(format!(
+            return Err(CliError::usage(format!(
                 "“{input}” matches {} conversations: {choices}",
                 matches.len()
-            ));
+            )));
         }
     }
 
@@ -466,7 +520,9 @@ pub fn resolve_session(store: &Store, input: &str) -> Result<ConversationSummary
         return Ok(summary.clone());
     }
 
-    Err(format!("No conversation matches “{input}”."))
+    Err(CliError::not_found(format!(
+        "No conversation matches “{input}”."
+    )))
 }
 
 // MARK: Models
@@ -610,44 +666,47 @@ pub fn list_models(settings: &AppSettings, json: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn model(ctx: &mut CliContext, slug: Option<String>) -> Result<(), String> {
+fn model(ctx: &mut CliContext, slug: Option<String>) -> Result<(), CliError> {
     if let Some(slug) = slug {
         if !agent::is_known_model(&slug) {
-            return Err(format!("Unknown model: {slug}"));
+            return Err(CliError::unknown_model(&slug));
         }
-        ctx.settings.default_model = slug.clone();
-        ctx.save()?;
+        // The explicit, persistent way to change the default model.
+        ctx.persist(|settings| {
+            settings.default_model.clone_from(&slug);
+            Ok(())
+        })?;
         println!("Default model: {slug}");
         return Ok(());
     }
-    let current = agent::resolve_model(&ctx.settings.default_model);
+    let current = agent::resolve_model(&ctx.settings().default_model);
     println!("{}", current.slug);
     eprintln!(
         "{} · {} · {} context · model max output {}",
         current.name,
         current.provider.label(),
-        relay_core::format_tokens_exact(u64::from(agent::context_window(&ctx.settings, &current))),
+        relay_core::format_tokens_exact(u64::from(agent::context_window(ctx.settings(), &current))),
         format_tokens_exact(u64::from(current.max_output))
     );
     eprintln!(
         "reasoning {} ({}) · temperature {:.2} · output cap {} · preset {}",
-        agent::effective_reasoning(&ctx.settings, &current).label(),
+        agent::effective_reasoning(ctx.settings(), &current).label(),
         reasoning_kind_label(current.reasoning),
-        ctx.settings.temperature,
-        output::token_limit(ctx.settings.max_output_tokens),
-        ctx.settings.active_preset_id
+        ctx.settings().temperature,
+        output::token_limit(ctx.settings().max_output_tokens),
+        ctx.settings().active_preset_id
     );
     Ok(())
 }
 
 // MARK: Settings
 
-fn settings(ctx: &mut CliContext, command: SettingsCommand) -> Result<(), String> {
+fn settings(ctx: &mut CliContext, command: SettingsCommand) -> Result<(), CliError> {
     match command {
         SettingsCommand::Show { json } => {
-            let value = serde_json::to_value(&ctx.settings).map_err(|error| error.to_string())?;
+            let value = serde_json::to_value(ctx.settings()).map_err(|error| error.to_string())?;
             if json {
-                return output::json(&value);
+                return output::json(&value).map_err(CliError::from);
             }
             output::heading("Relay settings");
             if let Some(object) = value.as_object() {
@@ -661,10 +720,10 @@ fn settings(ctx: &mut CliContext, command: SettingsCommand) -> Result<(), String
         }
         SettingsCommand::Get { key } => {
             let key = canonical_setting_key(&key);
-            let value = serde_json::to_value(&ctx.settings).map_err(|error| error.to_string())?;
+            let value = serde_json::to_value(ctx.settings()).map_err(|error| error.to_string())?;
             let value = value
                 .get(key)
-                .ok_or_else(|| format!("Unknown setting: {key}"))?;
+                .ok_or_else(|| CliError::usage(format!("Unknown setting: {key}")))?;
             match value {
                 Value::String(text) => println!("{text}"),
                 other => println!("{}", output::json_compact(other)),
@@ -677,11 +736,9 @@ fn settings(ctx: &mut CliContext, command: SettingsCommand) -> Result<(), String
                 "Reset every preference to its default? Conversations, keys, and presets are kept.",
                 yes,
             ) {
-                return Err(output::cancelled());
+                return Err(output::cancelled().into());
             }
-            ctx.settings = AppSettings::default();
-            ctx.save()?;
-            ctx.reload_mcp();
+            ctx.reset_settings()?;
             println!("Settings reset to defaults.");
             Ok(())
         }
@@ -725,24 +782,45 @@ fn canonical_setting_key(key: &str) -> &str {
     }
 }
 
-fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), String> {
+fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), CliError> {
     let key = canonical_setting_key(key);
     let value = value.trim();
+    // Existence checks need the store, so they happen before the closure that
+    // is applied to the stored and the effective settings.
+    if key == "default_model" && !agent::is_known_model(value) {
+        return Err(CliError::unknown_model(value));
+    }
+    if key == "active_preset_id" && !preset_exists(ctx, value)? {
+        return Err(CliError::unknown_preset(value));
+    }
+    ctx.persist(|settings| apply_setting(settings, key, value).map_err(CliError::usage))?;
+    let settings = ctx.settings();
+    if key == "temperature" {
+        println!("temperature = {:.2}", settings.temperature);
+    } else {
+        let snapshot = serde_json::to_value(settings).map_err(|error| error.to_string())?;
+        let shown = snapshot
+            .get(key)
+            .map(format_setting)
+            .unwrap_or_else(|| format_setting(&Value::String(value.to_owned())));
+        println!("{key} = {shown}");
+    }
+    Ok(())
+}
+
+/// Assign one setting by name. Pure, so it can run on any copy of the
+/// settings; a failure means a bad key or value (the caller reports usage).
+fn apply_setting(settings: &mut AppSettings, key: &str, value: &str) -> Result<(), String> {
     match key {
-        "default_model" => {
-            if !agent::is_known_model(value) {
-                return Err(format!("Unknown model: {value}"));
-            }
-            ctx.settings.default_model = value.to_owned();
-        }
-        "appearance" => ctx.settings.appearance = parse_appearance(value)?,
-        "agent_mode" => ctx.settings.agent_mode = parse_agent_mode(value)?,
-        "tool_approval" => ctx.settings.tool_approval = parse_approval(value)?,
-        "interaction_mode" => ctx.settings.interaction_mode = parse_interaction(value)?,
-        "reasoning" => ctx.settings.reasoning = parse_reasoning(value)?,
-        "temperature" => ctx.settings.temperature = parse_temperature(value)?,
+        "default_model" => settings.default_model = value.to_owned(),
+        "appearance" => settings.appearance = parse_appearance(value)?,
+        "agent_mode" => settings.agent_mode = parse_agent_mode(value)?,
+        "tool_approval" => settings.tool_approval = parse_approval(value)?,
+        "interaction_mode" => settings.interaction_mode = parse_interaction(value)?,
+        "reasoning" => settings.reasoning = parse_reasoning(value)?,
+        "temperature" => settings.temperature = parse_temperature(value)?,
         "max_output_tokens" => {
-            ctx.settings.max_output_tokens = parse_max_output_tokens(value)?;
+            settings.max_output_tokens = parse_max_output_tokens(value)?;
         }
         "max_agent_iterations" => {
             let parsed: u32 = value
@@ -757,28 +835,23 @@ fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), Strin
                     relay_core::MAX_AGENT_ITERATIONS
                 ));
             }
-            ctx.settings.max_agent_iterations = parsed;
+            settings.max_agent_iterations = parsed;
         }
-        "custom_instructions" => ctx.settings.custom_instructions = value.to_owned(),
-        "active_preset_id" => {
-            if !preset_exists(ctx, value)? {
-                return Err(format!("Unknown preset: {value}"));
-            }
-            ctx.settings.active_preset_id = value.to_owned();
-        }
-        "show_thinking" => ctx.settings.show_thinking = parse_bool(value)?,
-        "send_on_enter" => ctx.settings.send_on_enter = parse_bool(value)?,
-        "ollama_base_url" => ctx.settings.ollama_base_url = value.to_owned(),
-        "ollama_model" => ctx.settings.ollama_model = value.to_owned(),
-        "local_base_url" => ctx.settings.local_base_url = value.to_owned(),
-        "local_model" => ctx.settings.local_model = value.to_owned(),
+        "custom_instructions" => settings.custom_instructions = value.to_owned(),
+        "active_preset_id" => settings.active_preset_id = value.to_owned(),
+        "show_thinking" => settings.show_thinking = parse_bool(value)?,
+        "send_on_enter" => settings.send_on_enter = parse_bool(value)?,
+        "ollama_base_url" => settings.ollama_base_url = value.to_owned(),
+        "ollama_model" => settings.ollama_model = value.to_owned(),
+        "local_base_url" => settings.local_base_url = value.to_owned(),
+        "local_model" => settings.local_model = value.to_owned(),
         "bundled_model_variant" => {
             let variant = bundled::BundledVariant::from_id(value)
                 .ok_or_else(|| "bundled_model_variant must be standard or uncensored".to_owned())?;
-            ctx.settings.bundled_model_variant = variant.id().to_owned();
+            settings.bundled_model_variant = variant.id().to_owned();
         }
         "bundled_context_size" => {
-            ctx.settings.bundled_context_size = value
+            settings.bundled_context_size = value
                 .parse()
                 .map_err(|_| "bundled_context_size must be an integer".to_owned())?;
         }
@@ -786,12 +859,12 @@ fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), Strin
             let configs: Vec<McpServerConfig> = serde_json::from_str(value)
                 .map_err(|error| format!("mcp_servers must be a JSON array: {error}"))?;
             validate_mcp_configs(&configs)?;
-            ctx.settings.mcp_servers = configs;
+            settings.mcp_servers = configs;
         }
-        "font_family" => ctx.settings.font_family = value.to_owned(),
-        "mono_font_family" => ctx.settings.mono_font_family = value.to_owned(),
+        "font_family" => settings.font_family = value.to_owned(),
+        "mono_font_family" => settings.mono_font_family = value.to_owned(),
         "font_size" => {
-            ctx.settings.font_size = value
+            settings.font_size = value
                 .parse()
                 .map_err(|_| "font_size must be a number".to_owned())?;
         }
@@ -805,11 +878,11 @@ fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), Strin
                     "Unknown color preset: {value} (default, ocean, forest, rose, amber, violet, graphite)"
                 ));
             }
-            ctx.settings.color_preset = parsed;
+            settings.color_preset = parsed;
         }
-        "onboarding_complete" => ctx.settings.onboarding_complete = parse_bool(value)?,
+        "onboarding_complete" => settings.onboarding_complete = parse_bool(value)?,
         "last_memory_summary_at" => {
-            ctx.settings.last_memory_summary_at = value
+            settings.last_memory_summary_at = value
                 .parse()
                 .map_err(|_| "last_memory_summary_at must be a timestamp".to_owned())?;
         }
@@ -819,20 +892,6 @@ fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), Strin
                 crate::args::settings_help()
             ));
         }
-    }
-    ctx.save()?;
-    if key == "mcp_servers" {
-        ctx.reload_mcp();
-    }
-    if key == "temperature" {
-        println!("temperature = {:.2}", ctx.settings.temperature);
-    } else {
-        let snapshot = serde_json::to_value(&ctx.settings).map_err(|error| error.to_string())?;
-        let shown = snapshot
-            .get(key)
-            .map(format_setting)
-            .unwrap_or_else(|| format_setting(&Value::String(value.to_owned())));
-        println!("{key} = {shown}");
     }
     Ok(())
 }
@@ -935,7 +994,7 @@ pub fn parse_reasoning(value: &str) -> Result<ReasoningEffort, String> {
 
 // MARK: Keys
 
-fn provider_keys(command: KeysCommand) -> Result<(), String> {
+fn provider_keys(command: KeysCommand) -> Result<(), CliError> {
     match command {
         KeysCommand::List => {
             let rows = Provider::ALL
@@ -962,7 +1021,7 @@ fn provider_keys(command: KeysCommand) -> Result<(), String> {
                     output::read_secret(&format!("{} API key (blank clears): ", provider.label()))?
                 }
             };
-            keys::save(provider, &value)?;
+            keys::save(provider, &value).map_err(CliError::auth)?;
             if value.trim().is_empty() {
                 println!("Cleared the {} key.", provider.label());
             } else {
@@ -980,16 +1039,16 @@ fn provider_keys(command: KeysCommand) -> Result<(), String> {
                 &format!("Remove the stored {} API key?", provider.label()),
                 yes,
             ) {
-                return Err(output::cancelled());
+                return Err(output::cancelled().into());
             }
-            keys::clear(provider)?;
+            keys::clear(provider).map_err(CliError::auth)?;
             println!("Cleared the {} key.", provider.label());
             Ok(())
         }
     }
 }
 
-fn parse_provider(value: &str) -> Result<Provider, String> {
+fn parse_provider(value: &str) -> Result<Provider, CliError> {
     match value.trim().to_ascii_lowercase().as_str() {
         "gemini" | "google" => Ok(Provider::Gemini),
         "anthropic" | "claude" => Ok(Provider::Anthropic),
@@ -997,21 +1056,21 @@ fn parse_provider(value: &str) -> Result<Provider, String> {
         "local" | "local-endpoint" | "openai-compatible" | "openai_compatible" => {
             Ok(Provider::OpenAiCompatible)
         }
-        "ollama" => Err("Ollama models do not need an API key".to_owned()),
-        other => Err(format!(
+        "ollama" => Err(CliError::usage("Ollama models do not need an API key")),
+        other => Err(CliError::usage(format!(
             "Unknown provider: {other} (gemini, anthropic, openai, local)"
-        )),
+        ))),
     }
 }
 
 // MARK: Presets
 
-fn presets(ctx: &mut CliContext, command: PresetsCommand) -> Result<(), String> {
+fn presets(ctx: &mut CliContext, command: PresetsCommand) -> Result<(), CliError> {
     match command {
         PresetsCommand::List { json } => {
             let presets = ctx.store.presets().map_err(|error| error.to_string())?;
             if json {
-                return output::json(&presets);
+                return output::json(&presets).map_err(CliError::from);
             }
             let rows = presets
                 .iter()
@@ -1034,7 +1093,7 @@ fn presets(ctx: &mut CliContext, command: PresetsCommand) -> Result<(), String> 
         PresetsCommand::Show { id, json } => {
             let preset = find_preset(ctx, &id)?;
             if json {
-                return output::json(&preset);
+                return output::json(&preset).map_err(CliError::from);
             }
             println!("{}  [{}]", preset.name, preset.id);
             println!(
@@ -1048,8 +1107,10 @@ fn presets(ctx: &mut CliContext, command: PresetsCommand) -> Result<(), String> 
         }
         PresetsCommand::Use { id } => {
             let preset = find_preset(ctx, &id)?;
-            ctx.settings.active_preset_id = preset.id.clone();
-            ctx.save()?;
+            ctx.persist(|settings| {
+                settings.active_preset_id.clone_from(&preset.id);
+                Ok(())
+            })?;
             println!("Active personality: {} ({})", preset.name, preset.id);
             Ok(())
         }
@@ -1066,7 +1127,7 @@ fn presets(ctx: &mut CliContext, command: PresetsCommand) -> Result<(), String> 
                 builtin: false,
             };
             if preset.name.is_empty() {
-                return Err("A preset needs a name.".to_owned());
+                return Err(CliError::usage("A preset needs a name."));
             }
             ctx.store
                 .save_preset(&preset)
@@ -1083,14 +1144,13 @@ fn presets(ctx: &mut CliContext, command: PresetsCommand) -> Result<(), String> 
         } => {
             let mut preset = find_preset(ctx, &id)?;
             if preset.builtin {
-                return Err(
-                    "Built-in presets are read-only; duplicate it first with `presets duplicate`."
-                        .to_owned(),
-                );
+                return Err(CliError::usage(
+                    "Built-in presets are read-only; duplicate it first with `presets duplicate`.",
+                ));
             }
             if let Some(name) = name {
                 if name.trim().is_empty() {
-                    return Err("A preset needs a name.".to_owned());
+                    return Err(CliError::usage("A preset needs a name."));
                 }
                 preset.name = name;
             }
@@ -1125,19 +1185,25 @@ fn presets(ctx: &mut CliContext, command: PresetsCommand) -> Result<(), String> 
         PresetsCommand::Delete { id, yes } => {
             let preset = find_preset(ctx, &id)?;
             if preset.builtin {
-                return Err(
-                    "Built-in presets cannot be deleted; duplicate it to customize.".to_owned(),
-                );
+                return Err(CliError::usage(
+                    "Built-in presets cannot be deleted; duplicate it to customize.",
+                ));
             }
             if !output::confirm(&format!("Delete preset “{}”?", preset.name), yes) {
-                return Err(output::cancelled());
+                return Err(output::cancelled().into());
             }
             ctx.store
                 .delete_preset(&preset.id)
                 .map_err(|error| error.to_string())?;
-            if ctx.settings.active_preset_id == preset.id {
-                ctx.settings.active_preset_id = "balanced".to_owned();
-                ctx.save()?;
+            // Only the stored default matters: a preset deleted while it is
+            // this run's override simply stops resolving.
+            if ctx.settings().active_preset_id == preset.id {
+                ctx.persist(|settings| {
+                    if settings.active_preset_id == preset.id {
+                        "balanced".clone_into(&mut settings.active_preset_id);
+                    }
+                    Ok(())
+                })?;
             }
             println!("Deleted preset “{}”.", preset.name);
             Ok(())
@@ -1145,14 +1211,14 @@ fn presets(ctx: &mut CliContext, command: PresetsCommand) -> Result<(), String> 
     }
 }
 
-fn find_preset(ctx: &CliContext, id: &str) -> Result<PersonalityPreset, String> {
+fn find_preset(ctx: &CliContext, id: &str) -> Result<PersonalityPreset, CliError> {
     let presets = ctx.store.presets().map_err(|error| error.to_string())?;
     presets
         .iter()
         .find(|preset| preset.id == id)
         .cloned()
         .or_else(|| relay_core::find_builtin_preset(id))
-        .ok_or_else(|| format!("Unknown preset: {id}"))
+        .ok_or_else(|| CliError::unknown_preset(id))
 }
 
 // MARK: Memory
@@ -1231,7 +1297,7 @@ async fn memory_command(ctx: &mut CliContext, command: MemoryCommand) -> Result<
 fn mcp_command(ctx: &mut CliContext, command: McpCommand) -> Result<(), String> {
     match command {
         McpCommand::List { json } => {
-            let servers = &ctx.settings.mcp_servers;
+            let servers = &ctx.settings().mcp_servers;
             if json {
                 return output::json(servers);
             }
@@ -1296,26 +1362,24 @@ fn mcp_command(ctx: &mut CliContext, command: McpCommand) -> Result<(), String> 
                 env,
             };
             validate_mcp_configs(std::slice::from_ref(&config))?;
-            ctx.settings
-                .mcp_servers
-                .retain(|server| server.name != config.name);
-            ctx.settings.mcp_servers.push(config);
-            ctx.save()?;
+            let added = config.name.clone();
+            ctx.persist(|settings| {
+                settings
+                    .mcp_servers
+                    .retain(|server| server.name != config.name);
+                settings.mcp_servers.push(config.clone());
+                Ok(())
+            })?;
             ctx.reload_mcp();
             println!(
-                "Added MCP server “{}”; {} tools available.",
-                ctx.settings
-                    .mcp_servers
-                    .last()
-                    .map(|server| server.name.as_str())
-                    .unwrap_or(""),
+                "Added MCP server “{added}”; {} tools available.",
                 mcp::global_tools().len()
             );
             Ok(())
         }
         McpCommand::Remove { name, yes } => {
             if !ctx
-                .settings
+                .settings()
                 .mcp_servers
                 .iter()
                 .any(|server| server.name == name)
@@ -1325,10 +1389,10 @@ fn mcp_command(ctx: &mut CliContext, command: McpCommand) -> Result<(), String> 
             if !output::confirm(&format!("Remove MCP server “{name}”?"), yes) {
                 return Err(output::cancelled());
             }
-            ctx.settings
-                .mcp_servers
-                .retain(|server| server.name != name);
-            ctx.save()?;
+            ctx.persist(|settings| {
+                settings.mcp_servers.retain(|server| server.name != name);
+                Ok(())
+            })?;
             ctx.reload_mcp();
             println!("Removed MCP server “{name}”.");
             Ok(())
@@ -1337,8 +1401,8 @@ fn mcp_command(ctx: &mut CliContext, command: McpCommand) -> Result<(), String> 
             ctx.reload_mcp();
             println!(
                 "Reloaded {} MCP server{}; {} tools available.",
-                ctx.settings.mcp_servers.len(),
-                if ctx.settings.mcp_servers.len() == 1 {
+                ctx.settings().mcp_servers.len(),
+                if ctx.settings().mcp_servers.len() == 1 {
                     ""
                 } else {
                     "s"
@@ -1379,7 +1443,7 @@ async fn bundled_command(ctx: &mut CliContext, command: BundledCommand) -> Resul
                 return output::json(&status);
             }
             output::heading("Bundled Nemotron");
-            println!("Selected variant: {}", ctx.settings.bundled_model_variant);
+            println!("Selected variant: {}", ctx.settings().bundled_model_variant);
             println!(
                 "Model downloaded: {}",
                 yes_no(status["downloaded"].as_bool())
@@ -1441,7 +1505,7 @@ async fn bundled_command(ctx: &mut CliContext, command: BundledCommand) -> Resul
                     return Err(output::cancelled());
                 }
             }
-            chat::prepare_bundled(ctx, variant, ctx.settings.bundled_context_size).await?;
+            chat::prepare_bundled(ctx, variant, ctx.settings().bundled_context_size).await?;
             println!("Bundled model ready at {}.", bundled::endpoint());
             println!("Press Ctrl+C to stop the server.");
             let _ = tokio::signal::ctrl_c().await;
@@ -1449,7 +1513,7 @@ async fn bundled_command(ctx: &mut CliContext, command: BundledCommand) -> Resul
             Ok(())
         }
         BundledCommand::Path => {
-            let variant = selected_bundled_variant(&ctx.settings);
+            let variant = selected_bundled_variant(ctx.settings());
             println!(
                 "model: {}",
                 bundled::model_path_for(variant)
@@ -1479,7 +1543,7 @@ fn selected_bundled_variant(settings: &AppSettings) -> bundled::BundledVariant {
 }
 
 async fn bundled_status(ctx: &CliContext) -> Value {
-    let variant = selected_bundled_variant(&ctx.settings);
+    let variant = selected_bundled_variant(ctx.settings());
     let status = ctx
         .bundled
         .lock()
@@ -1506,9 +1570,9 @@ async fn bundled_status(ctx: &CliContext) -> Value {
 async fn ollama_command(ctx: &mut CliContext, command: OllamaCommand) -> Result<(), String> {
     match command {
         OllamaCommand::Status { json } => {
-            let reachable = local::ollama_reachable(&ctx.settings.ollama_base_url).await;
+            let reachable = local::ollama_reachable(&ctx.settings().ollama_base_url).await;
             let installed = if reachable {
-                local::list_models_api(&ctx.settings.ollama_base_url)
+                local::list_models_api(&ctx.settings().ollama_base_url)
                     .await
                     .unwrap_or_default()
             } else {
@@ -1516,20 +1580,20 @@ async fn ollama_command(ctx: &mut CliContext, command: OllamaCommand) -> Result<
             };
             if json {
                 return output::json(&json!({
-                    "base_url": ctx.settings.ollama_base_url,
+                    "base_url": ctx.settings().ollama_base_url,
                     "reachable": reachable,
                     "installed": installed,
-                    "default_model": ctx.settings.ollama_model,
+                    "default_model": ctx.settings().ollama_model,
                 }));
             }
-            println!("Endpoint: {}", ctx.settings.ollama_base_url);
+            println!("Endpoint: {}", ctx.settings().ollama_base_url);
             println!("Reachable: {}", yes_no(Some(reachable)));
             println!(
                 "Default model: {}",
-                if ctx.settings.ollama_model.is_empty() {
+                if ctx.settings().ollama_model.is_empty() {
                     "(none)"
                 } else {
-                    &ctx.settings.ollama_model
+                    &ctx.settings().ollama_model
                 }
             );
             println!("Installed models: {}", installed.len());
@@ -1540,7 +1604,7 @@ async fn ollama_command(ctx: &mut CliContext, command: OllamaCommand) -> Result<
         }
         OllamaCommand::List { json } => {
             ensure_ollama(ctx).await?;
-            let installed = local::list_models_api(&ctx.settings.ollama_base_url)
+            let installed = local::list_models_api(&ctx.settings().ollama_base_url)
                 .await
                 .unwrap_or_else(|_| local::installed_ollama_models());
             if json {
@@ -1592,23 +1656,25 @@ async fn ollama_command(ctx: &mut CliContext, command: OllamaCommand) -> Result<
             }
             eprintln!("Pulling {tag}…");
             local::pull(&tag)?;
-            ctx.settings.ollama_model = tag.clone();
-            ctx.save()?;
+            ctx.persist(|settings| {
+                settings.ollama_model.clone_from(&tag);
+                Ok(())
+            })?;
             println!("Installed {tag}.");
             Ok(())
         }
         OllamaCommand::Serve => {
-            if local::ollama_reachable(&ctx.settings.ollama_base_url).await {
+            if local::ollama_reachable(&ctx.settings().ollama_base_url).await {
                 println!(
                     "Ollama is already running at {}.",
-                    ctx.settings.ollama_base_url
+                    ctx.settings().ollama_base_url
                 );
                 return Ok(());
             }
             ensure_ollama(ctx).await?;
             println!(
                 "Ollama running at {}. Press Ctrl+C to stop it.",
-                ctx.settings.ollama_base_url
+                ctx.settings().ollama_base_url
             );
             let _ = tokio::signal::ctrl_c().await;
             if let Some(mut child) = ctx.ollama_child.take() {
@@ -1622,10 +1688,10 @@ async fn ollama_command(ctx: &mut CliContext, command: OllamaCommand) -> Result<
 
 /// Make sure an Ollama daemon is answering, starting one if necessary.
 pub async fn ensure_ollama(ctx: &mut CliContext) -> Result<(), String> {
-    if local::ollama_reachable(&ctx.settings.ollama_base_url).await {
+    if local::ollama_reachable(&ctx.settings().ollama_base_url).await {
         return Ok(());
     }
-    if let Some(child) = local::ensure_ollama_running(&ctx.settings.ollama_base_url).await? {
+    if let Some(child) = local::ensure_ollama_running(&ctx.settings().ollama_base_url).await? {
         ctx.ollama_child = Some(child);
     }
     Ok(())
@@ -1670,7 +1736,7 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
         .list_archived_conversations()
         .map_err(|error| error.to_string())?
         .len();
-    let model = agent::resolve_model(&ctx.settings.default_model);
+    let model = agent::resolve_model(&ctx.settings().default_model);
     let key_sources = Provider::CLOUD
         .iter()
         .map(|provider| {
@@ -1680,10 +1746,9 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
             )
         })
         .collect::<Vec<_>>();
-    let ollama_reachable = local::ollama_reachable(&ctx.settings.ollama_base_url).await;
+    let ollama_reachable = local::ollama_reachable(&ctx.settings().ollama_base_url).await;
     let bundled_running = bundled::probe_running().await;
-    let variant = selected_bundled_variant(&ctx.settings);
-    let mcp_tools = mcp::global_tools().len();
+    let variant = selected_bundled_variant(ctx.settings());
 
     if json {
         return output::json(&json!({
@@ -1698,16 +1763,16 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
                 "slug": model.slug,
                 "name": model.name,
                 "provider": model.provider.id(),
-                "context_window": agent::context_window(&ctx.settings, &model),
+                "context_window": agent::context_window(ctx.settings(), &model),
                 "max_output": model.max_output,
                 "reasoning": model.reasoning,
-                "effective_reasoning": agent::effective_reasoning(&ctx.settings, &model),
+                "effective_reasoning": agent::effective_reasoning(ctx.settings(), &model),
             },
             "keys": key_sources,
             "ollama": {
-                "base_url": ctx.settings.ollama_base_url,
+                "base_url": ctx.settings().ollama_base_url,
                 "reachable": ollama_reachable,
-                "model": ctx.settings.ollama_model,
+                "model": ctx.settings().ollama_model,
             },
             "bundled": {
                 "variant": variant.id(),
@@ -1716,20 +1781,21 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
                 "endpoint": bundled::endpoint(),
             },
             "mcp": {
-                "servers": ctx.settings.mcp_servers.len(),
-                "tools": mcp_tools,
+                "servers": ctx.settings().mcp_servers.len(),
+                // Servers are not started for `status`; see `relay-cli mcp tools`.
+                "tools": null,
             },
             "settings": {
-                "interaction_mode": ctx.settings.interaction_mode,
-                "agent_mode": ctx.settings.agent_mode,
-                "tool_approval": ctx.settings.tool_approval,
-                "reasoning": ctx.settings.reasoning,
-                "temperature": ctx.settings.temperature,
-                "max_output_tokens": ctx.settings.max_output_tokens,
-                "max_agent_iterations": ctx.settings.max_agent_iterations,
-                "active_preset_id": ctx.settings.active_preset_id,
-                "custom_instructions": !ctx.settings.custom_instructions.trim().is_empty(),
-                "show_thinking": ctx.settings.show_thinking,
+                "interaction_mode": ctx.settings().interaction_mode,
+                "agent_mode": ctx.settings().agent_mode,
+                "tool_approval": ctx.settings().tool_approval,
+                "reasoning": ctx.settings().reasoning,
+                "temperature": ctx.settings().temperature,
+                "max_output_tokens": ctx.settings().max_output_tokens,
+                "max_agent_iterations": ctx.settings().max_agent_iterations,
+                "active_preset_id": ctx.settings().active_preset_id,
+                "custom_instructions": !ctx.settings().custom_instructions.trim().is_empty(),
+                "show_thinking": ctx.settings().show_thinking,
             },
         }));
     }
@@ -1749,27 +1815,27 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
         "Model:        {} ({}) · {} context",
         model.name,
         model.provider.label(),
-        relay_core::format_tokens_exact(u64::from(agent::context_window(&ctx.settings, &model)))
+        relay_core::format_tokens_exact(u64::from(agent::context_window(ctx.settings(), &model)))
     );
     println!(
         "Generation:   temp {:.2} · output {} · preset {}",
-        ctx.settings.temperature,
-        output::token_limit(ctx.settings.max_output_tokens),
-        ctx.settings.active_preset_id
+        ctx.settings().temperature,
+        output::token_limit(ctx.settings().max_output_tokens),
+        ctx.settings().active_preset_id
     );
     println!(
         "Mode:         {} · {} · approval {}",
-        if ctx.settings.interaction_mode == "chat" {
+        if ctx.settings().interaction_mode == "chat" {
             "Chat"
         } else {
             "Work"
         },
-        ctx.settings.agent_mode.label(),
-        ctx.settings.tool_approval.label()
+        ctx.settings().agent_mode.label(),
+        ctx.settings().tool_approval.label()
     );
     println!(
         "Reasoning:    {} · {}",
-        agent::effective_reasoning(&ctx.settings, &model).label(),
+        agent::effective_reasoning(ctx.settings(), &model).label(),
         reasoning_kind_label(model.reasoning)
     );
     println!();
@@ -1780,7 +1846,7 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
     println!();
     println!(
         "Ollama:       {} · {}",
-        ctx.settings.ollama_base_url,
+        ctx.settings().ollama_base_url,
         if ollama_reachable {
             "reachable"
         } else {
@@ -1802,9 +1868,8 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
         }
     );
     println!(
-        "MCP:          {} servers · {} tools",
-        ctx.settings.mcp_servers.len(),
-        mcp_tools
+        "MCP:          {} configured (not started; `relay-cli mcp tools` lists their tools)",
+        ctx.settings().mcp_servers.len(),
     );
     Ok(())
 }
@@ -1835,4 +1900,220 @@ fn about(json: bool) -> Result<(), String> {
     println!("  · Cloud requests go only to the provider you select.");
     println!("  · Local models and web tools run from your machine.");
     Ok(())
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    use crate::error::ErrorKind;
+    use crate::settings_state::Change;
+    use relay_store::DatabaseKey;
+
+    /// A context over an in-memory store. Keep the runtime alive with it.
+    pub(crate) fn test_context() -> (CliContext, tokio::runtime::Runtime) {
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let store = Store::open_in_memory(&DatabaseKey::new([9; 32])).expect("store");
+        let settings = store.load_settings().expect("settings");
+        let ctx = CliContext::new(store, settings, runtime.handle().clone());
+        (ctx, runtime)
+    }
+
+    fn stored(ctx: &CliContext) -> AppSettings {
+        ctx.store.load_settings().expect("load")
+    }
+
+    fn other_model() -> String {
+        let default = AppSettings::default().default_model;
+        models()
+            .iter()
+            .map(|spec| spec.slug.to_owned())
+            .find(|slug| *slug != default)
+            .expect("a second model")
+    }
+
+    #[test]
+    fn mcp_is_started_only_for_commands_that_can_use_tools() {
+        use crate::args::{McpCommand, SessionsCommand, SettingsCommand};
+        use crate::chat::ChatOptions;
+        let yes = [
+            Command::Chat(ChatOptions::default()),
+            Command::Prompt(ChatOptions::default(), "hi".to_owned()),
+            Command::Mcp(McpCommand::List { json: false }),
+            Command::Mcp(McpCommand::Reload),
+        ];
+        for command in &yes {
+            assert!(needs_mcp(command), "{command:?}");
+        }
+        let no = [
+            Command::Sessions(SessionsCommand::List {
+                archived: false,
+                json: false,
+                limit: None,
+            }),
+            Command::Settings(SettingsCommand::Path),
+            Command::Models { json: false },
+            Command::Model { slug: None },
+            Command::Status { json: false },
+            Command::About { json: false },
+            Command::Web {
+                query: "x".to_owned(),
+                json: false,
+            },
+            Command::Clear,
+            Command::Version,
+            Command::Help(Vec::new()),
+        ];
+        for command in &no {
+            assert!(!needs_mcp(command), "{command:?}");
+        }
+    }
+
+    #[test]
+    fn settings_set_during_an_overridden_run_persists_only_that_key() {
+        let (mut ctx, _runtime) = test_context();
+        ctx.apply_changes(
+            vec![
+                Change::Approval(ToolApproval::All),
+                Change::Reasoning(ReasoningEffort::Max),
+            ],
+            false,
+        )
+        .expect("override");
+        set_setting(&mut ctx, "max_agent_iterations", "9").expect("set");
+        let saved = stored(&ctx);
+        assert_eq!(saved.max_agent_iterations, 9);
+        assert_eq!(saved.tool_approval, AppSettings::default().tool_approval);
+        assert_eq!(saved.reasoning, AppSettings::default().reasoning);
+        assert_eq!(ctx.settings().tool_approval, ToolApproval::All);
+        assert_eq!(ctx.settings().max_agent_iterations, 9);
+    }
+
+    #[test]
+    fn explicit_setting_overrides_a_run_override_of_the_same_key() {
+        let (mut ctx, _runtime) = test_context();
+        ctx.apply_changes(vec![Change::Approval(ToolApproval::All)], false)
+            .expect("override");
+        set_setting(&mut ctx, "tool_approval", "non-destructive").expect("set");
+        assert_eq!(stored(&ctx).tool_approval, ToolApproval::NonDestructive);
+        assert_eq!(ctx.settings().tool_approval, ToolApproval::NonDestructive);
+    }
+
+    #[test]
+    fn save_flag_persists_options() {
+        let (mut ctx, _runtime) = test_context();
+        ctx.apply_changes(vec![Change::Approval(ToolApproval::All)], true)
+            .expect("save");
+        assert_eq!(stored(&ctx).tool_approval, ToolApproval::All);
+        ctx.apply_changes(vec![Change::Temperature(0.3)], false)
+            .expect("override");
+        assert!((stored(&ctx).temperature - 0.7).abs() < 1e-9);
+        assert!((ctx.settings().temperature - 0.3).abs() < 1e-9);
+    }
+
+    #[test]
+    fn sessions_model_changes_only_the_conversation() {
+        let (mut ctx, _runtime) = test_context();
+        let default = ctx.settings().default_model.clone();
+        let id = ctx.store.create_conversation(&default).expect("create");
+        let slug = other_model();
+        sessions(
+            &mut ctx,
+            SessionsCommand::Model {
+                id: id.clone(),
+                slug: slug.clone(),
+            },
+        )
+        .expect("sessions model");
+        assert_eq!(ctx.store.conversation(&id).expect("conv").model_slug, slug);
+        assert_eq!(stored(&ctx).default_model, default);
+        assert_eq!(ctx.settings().default_model, default);
+    }
+
+    #[test]
+    fn sessions_new_does_not_change_the_default_model() {
+        let (mut ctx, _runtime) = test_context();
+        let default = ctx.settings().default_model.clone();
+        sessions(
+            &mut ctx,
+            SessionsCommand::New {
+                model: Some(other_model()),
+            },
+        )
+        .expect("sessions new");
+        assert_eq!(stored(&ctx).default_model, default);
+    }
+
+    #[test]
+    fn model_command_is_the_persistent_way() {
+        let (mut ctx, _runtime) = test_context();
+        let slug = other_model();
+        model(&mut ctx, Some(slug.clone())).expect("model");
+        assert_eq!(stored(&ctx).default_model, slug);
+    }
+
+    #[test]
+    fn lookups_report_not_found() {
+        let (mut ctx, _runtime) = test_context();
+        let kind = |result: Result<(), CliError>| result.expect_err("fails").kind;
+        assert_eq!(
+            resolve_session(&ctx.store, "nope").expect_err("fails").kind,
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(sessions(
+                &mut ctx,
+                SessionsCommand::Show {
+                    id: "nope".to_owned(),
+                    json: false,
+                    thinking: false
+                }
+            )),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(model(&mut ctx, Some("no-such-model".to_owned()))),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(set_setting(&mut ctx, "default_model", "no-such-model")),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(set_setting(&mut ctx, "active_preset_id", "no-such-preset")),
+            ErrorKind::NotFound
+        );
+        assert_eq!(
+            kind(presets(
+                &mut ctx,
+                PresetsCommand::Use {
+                    id: "no-such-preset".to_owned()
+                }
+            )),
+            ErrorKind::NotFound
+        );
+    }
+
+    #[test]
+    fn bad_settings_are_usage_errors() {
+        let (mut ctx, _runtime) = test_context();
+        for (key, value) in [
+            ("temperature", "9"),
+            ("tool_approval", "sometimes"),
+            ("no_such_key", "1"),
+        ] {
+            let error = set_setting(&mut ctx, key, value).expect_err("fails");
+            assert_eq!(error.kind, ErrorKind::Usage, "{key}");
+        }
+        assert_eq!(stored(&ctx), AppSettings::default());
+    }
+
+    #[test]
+    fn reset_clears_overrides() {
+        let (mut ctx, _runtime) = test_context();
+        ctx.apply_changes(vec![Change::Approval(ToolApproval::All)], false)
+            .expect("override");
+        settings(&mut ctx, SettingsCommand::Reset { yes: true }).expect("reset");
+        assert_eq!(ctx.settings(), &AppSettings::default());
+    }
 }

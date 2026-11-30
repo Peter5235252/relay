@@ -150,7 +150,10 @@ Run an application from the checkout with `cargo run -p relay-ui` or
 
 The terminal client shares the same engine, settings store, history, keys, and
 personality presets as the desktop app. Generation controls match the desktop
-Settings panel and persist for later runs.
+Settings panel. Chat flags such as `--model`, `--approval` or `--temperature`
+apply to that run only and never change your saved settings; add `--save` to
+also store them as the defaults, or use `relay-cli settings set` and
+`relay-cli model <slug>`.
 
 ```sh
 cargo relay-build
@@ -160,6 +163,8 @@ relay-cli "explain this repository"
 relay-cli chat --reasoning high --temperature 0.3 --max-output 1024
 relay-cli -p "write a haiku" --preset concise --json
 relay-cli settings set temperature 0.7
+relay-cli --approval all --save "run the tests"   # also makes `all` the default
+relay-cli --no-save "one-off question"            # nothing is stored
 relay-cli models
 ```
 
@@ -176,6 +181,38 @@ no arguments, `relay-cli` opens the interactive chat on a terminal and answers
 once from piped stdin otherwise (`echo "hi" | relay-cli`); `relay-cli chat` always
 starts the interactive client. `relay-cli completions <bash|zsh|fish|powershell|elvish>`
 prints a completion script generated from the command tree.
+
+In the interactive client the setting commands (`/model`, `/plan`, `/build`,
+`/mode`, `/approval`, `/reasoning`, `/temperature`, `/max-output`,
+`/instructions`, `/thinking`, `/preset`) change the current session only. End one
+with `--save` (for example `/approval all --save`) to keep it as the default.
+`/model` always switches the current conversation's model; `sessions model <id>
+<slug>` changes only that conversation.
+
+`--no-save` (alias `--ephemeral`) runs a one-shot prompt (`relay-cli "..."`, `ask`,
+`-p`, or piped stdin) without creating a conversation or storing messages; with
+`--json` the `conversation_id` is `null`. It cannot be combined with `--session`
+or `--save`, and the interactive chat does not accept it.
+
+Only commands that can use tools (the chat, one-shot prompts, and `mcp ...`) start
+the configured MCP servers; `sessions`, `settings`, `keys`, `status` and the other
+management commands do not, and `status` only reports how many are configured.
+
+Exit codes:
+
+| Code | Meaning |
+| ---- | ------- |
+| 0 | Success (a tool call you deny is not a failure) |
+| 1 | Other error |
+| 2 | Usage error: bad arguments, flags or values |
+| 3 | Authentication: missing or rejected API key, keyring or vault locked |
+| 4 | Provider: network, HTTP or model API error |
+| 5 | Not found: unknown conversation, model or preset |
+| 130 | Interrupted: Ctrl-C ended a one-shot answer (or exited the chat prompt) |
+
+With `--json`, a failed one-shot still prints one JSON object (with `error` set)
+and then exits with the matching code; a cancelled one has `"cancelled": true`
+and exits 130.
 
 On a terminal the interactive client uses a line editor (history, tab
 completion, multi-line input). If the terminal cannot enter raw mode the client
