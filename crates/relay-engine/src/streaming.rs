@@ -11,6 +11,9 @@ use relay_core::{
 };
 use relay_providers::{ChatRequest, ProviderClient, StreamEvent};
 use smol::channel::{Receiver, unbounded};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt};
 use tokio::runtime::Handle;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -49,7 +52,205 @@ impl DelegateContext {
     }
 }
 
-async fn run_local_tool(call: &ToolCall, mode: AgentMode) -> String {
+/// Maximum bytes of any single tool result handed back to the model.
+pub const MAX_TOOL_OUTPUT_BYTES: usize = 64 * 1024;
+/// Default `run_command` timeout.
+pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+const MIN_COMMAND_TIMEOUT_SECS: u64 = 1;
+const MAX_COMMAND_TIMEOUT_SECS: u64 = 600;
+/// Bytes retained per stdout/stderr stream (split evenly head/tail).
+const COMMAND_STREAM_CAP: usize = 48 * 1024;
+
+/// Truncate `s` to roughly `max_bytes`, keeping the head and tail and
+/// inserting a note about the omitted bytes. Char-boundary safe.
+pub fn truncate_output(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let half = max_bytes / 2;
+    let mut head_end = half.min(s.len());
+    while !s.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = s.len().saturating_sub(half).max(head_end);
+    while !s.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    format!(
+        "{}\n\n[... truncated {} bytes ...]\n\n{}",
+        &s[..head_end],
+        tail_start - head_end,
+        &s[tail_start..]
+    )
+}
+
+/// Read lines `offset..offset+limit` (1-based) streaming, with a total-lines header.
+fn read_file_range(path: &str, offset: u64, limit: Option<u64>) -> std::io::Result<String> {
+    use std::io::BufRead;
+    let mut reader = std::io::BufReader::new(std::fs::File::open(path)?);
+    let end = limit.map(|l| offset.saturating_add(l)); // exclusive
+    let mut out = String::new();
+    let mut buf = Vec::new();
+    let mut total = 0u64;
+    let mut collected = 0u64;
+    loop {
+        buf.clear();
+        if reader.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        total += 1;
+        if total >= offset && end.is_none_or(|e| total < e) {
+            // Stop retaining once clearly past the output budget; keep counting lines.
+            if out.len() <= MAX_TOOL_OUTPUT_BYTES * 2 {
+                out.push_str(&String::from_utf8_lossy(&buf));
+            }
+            collected += 1;
+        }
+    }
+    let header = if collected == 0 {
+        format!("[no lines in range; file has {total} lines]\n")
+    } else {
+        format!("[lines {}-{} of {total}]\n", offset, offset + collected - 1)
+    };
+    Ok(header + &out)
+}
+
+/// Head+tail byte capture that never holds more than `cap` bytes.
+struct Capture {
+    head: Vec<u8>,
+    tail: Vec<u8>,
+    total: usize,
+    cap: usize,
+}
+
+impl Capture {
+    fn new(cap: usize) -> Self {
+        Self {
+            head: Vec::new(),
+            tail: Vec::new(),
+            total: 0,
+            cap,
+        }
+    }
+
+    fn push(&mut self, mut data: &[u8]) {
+        self.total += data.len();
+        let head_cap = self.cap / 2;
+        if self.head.len() < head_cap {
+            let n = (head_cap - self.head.len()).min(data.len());
+            self.head.extend_from_slice(&data[..n]);
+            data = &data[n..];
+        }
+        if data.is_empty() {
+            return;
+        }
+        let tail_cap = self.cap - head_cap;
+        self.tail.extend_from_slice(data);
+        if self.tail.len() > tail_cap * 2 {
+            let cut = self.tail.len() - tail_cap;
+            self.tail.drain(..cut);
+        }
+    }
+
+    fn render(&self) -> String {
+        let tail_cap = self.cap - self.cap / 2;
+        let tail = if self.tail.len() > tail_cap {
+            &self.tail[self.tail.len() - tail_cap..]
+        } else {
+            &self.tail[..]
+        };
+        let omitted = self.total - self.head.len() - tail.len();
+        if omitted == 0 {
+            let mut all = self.head.clone();
+            all.extend_from_slice(tail);
+            return String::from_utf8_lossy(&all).into_owned();
+        }
+        format!(
+            "{}\n\n[... truncated {omitted} bytes ...]\n\n{}",
+            String::from_utf8_lossy(&self.head),
+            String::from_utf8_lossy(tail)
+        )
+    }
+}
+
+async fn pump<R: AsyncRead + Unpin>(mut r: R, cap: Arc<Mutex<Capture>>) {
+    let mut buf = [0u8; 8192];
+    loop {
+        match r.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => cap
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(&buf[..n]),
+        }
+    }
+}
+
+/// Run a shell command with timeout, cancellation and bounded output capture.
+async fn run_shell_command(cmd: &str, timeout: Duration, cancel: &CancellationToken) -> String {
+    let mut command =
+        tokio::process::Command::from(relay_core::shell_command(&relay_core::default_shell(), cmd));
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = match command.spawn() {
+        Ok(c) => c,
+        Err(e) => return format!("error: {e}"),
+    };
+    let out_cap = Arc::new(Mutex::new(Capture::new(COMMAND_STREAM_CAP)));
+    let err_cap = Arc::new(Mutex::new(Capture::new(COMMAND_STREAM_CAP)));
+    let mut readers = Vec::new();
+    if let Some(o) = child.stdout.take() {
+        readers.push(tokio::spawn(pump(o, out_cap.clone())));
+    }
+    if let Some(e) = child.stderr.take() {
+        readers.push(tokio::spawn(pump(e, err_cap.clone())));
+    }
+
+    enum End {
+        Done(std::io::Result<std::process::ExitStatus>),
+        Timeout,
+        Cancelled,
+    }
+    let end = tokio::select! {
+        r = child.wait() => End::Done(r),
+        _ = tokio::time::sleep(timeout) => End::Timeout,
+        _ = cancel.cancelled() => End::Cancelled,
+    };
+    if !matches!(end, End::Done(_)) {
+        let _ = child.kill().await;
+    }
+    // Let readers drain; bounded in case a grandchild keeps the pipe open.
+    let drain = async {
+        for r in &mut readers {
+            let _ = r.await;
+        }
+    };
+    if tokio::time::timeout(Duration::from_millis(500), drain)
+        .await
+        .is_err()
+    {
+        for r in &readers {
+            r.abort();
+        }
+    }
+    let stdout = out_cap.lock().unwrap_or_else(|e| e.into_inner()).render();
+    let stderr = err_cap.lock().unwrap_or_else(|e| e.into_inner()).render();
+    let body = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
+    match end {
+        End::Done(Ok(status)) => format!("exit={status}\n{body}"),
+        End::Done(Err(e)) => format!("error: {e}"),
+        End::Timeout => format!(
+            "error: command timed out after {}s (killed)\npartial output:\n{body}",
+            timeout.as_secs()
+        ),
+        End::Cancelled => format!("error: command cancelled\npartial output:\n{body}"),
+    }
+}
+
+async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationToken) -> String {
     // Strict Plan mode: read-only for local fs/commands.
     if mode == AgentMode::Plan
         && !matches!(
@@ -70,7 +271,13 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode) -> String {
             if path.is_empty() {
                 return "error: missing path".to_owned();
             }
-            std::fs::read_to_string(path).unwrap_or_else(|e| format!("error: {e}"))
+            let offset = call.arguments.get("offset").and_then(|v| v.as_u64());
+            let limit = call.arguments.get("limit").and_then(|v| v.as_u64());
+            if offset.is_none() && limit.is_none() {
+                return std::fs::read_to_string(path).unwrap_or_else(|e| format!("error: {e}"));
+            }
+            read_file_range(path, offset.unwrap_or(1).max(1), limit)
+                .unwrap_or_else(|e| format!("error: {e}"))
         }
         "list_dir" => {
             let path = call
@@ -102,16 +309,14 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode) -> String {
             if cmd.is_empty() {
                 return "error: missing command".to_owned();
             }
-            let out = relay_core::shell_command(&relay_core::default_shell(), cmd).output();
-            match out {
-                Ok(o) => format!(
-                    "exit={}\nstdout:\n{}\nstderr:\n{}",
-                    o.status,
-                    String::from_utf8_lossy(&o.stdout),
-                    String::from_utf8_lossy(&o.stderr)
-                ),
-                Err(e) => format!("error: {e}"),
-            }
+            let timeout = call
+                .arguments
+                .get("timeout_secs")
+                .and_then(|v| v.as_u64())
+                .map(|n| n.clamp(MIN_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS))
+                .map(Duration::from_secs)
+                .unwrap_or(DEFAULT_COMMAND_TIMEOUT);
+            run_shell_command(cmd, timeout, cancel).await
         }
         "write_file" => {
             if mode == AgentMode::Plan {
@@ -328,6 +533,19 @@ async fn run_tool(
     delegate_ctx: &DelegateContext,
     cancel: &CancellationToken,
 ) -> String {
+    truncate_output(
+        &run_tool_inner(client, call, mode, delegate_ctx, cancel).await,
+        MAX_TOOL_OUTPUT_BYTES,
+    )
+}
+
+async fn run_tool_inner(
+    client: &ProviderClient,
+    call: &ToolCall,
+    mode: AgentMode,
+    delegate_ctx: &DelegateContext,
+    cancel: &CancellationToken,
+) -> String {
     if call.name.starts_with("mcp__") {
         if let Some(out) = crate::mcp::global_call(&call.name, call.arguments.clone()) {
             return out;
@@ -340,7 +558,7 @@ async fn run_tool(
         }
         return run_delegate(client, call, delegate_ctx, cancel).await;
     }
-    run_local_tool(call, mode).await
+    run_local_tool(call, mode, cancel).await
 }
 
 pub fn start(
@@ -493,4 +711,159 @@ pub fn start(
         approvals: approval_rx,
         cancel,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn call(name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: "1".into(),
+            name: name.into(),
+            arguments: args,
+        }
+    }
+
+    #[test]
+    fn truncate_short_passthrough() {
+        assert_eq!(truncate_output("hello", 100), "hello");
+    }
+
+    #[test]
+    fn truncate_keeps_head_and_tail() {
+        let s = format!("{}{}{}", "a".repeat(100), "m".repeat(1000), "z".repeat(100));
+        let t = truncate_output(&s, 200);
+        assert!(t.starts_with(&"a".repeat(100)));
+        assert!(t.ends_with(&"z".repeat(100)));
+        assert!(t.contains("[... truncated 1000 bytes ...]"));
+        assert!(t.len() < 300);
+    }
+
+    #[test]
+    fn truncate_multibyte_boundary() {
+        let s = "é".repeat(500); // 1000 bytes, 2 bytes per char
+        for max in [1, 3, 11, 101, 200] {
+            let t = truncate_output(&s, max);
+            assert!(t.contains("truncated"));
+        }
+        let s = "日本語".repeat(100);
+        let _ = truncate_output(&s, 50);
+    }
+
+    #[tokio::test]
+    async fn read_file_ranges() {
+        let dir = std::env::temp_dir().join(format!("relay-rf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.txt");
+        std::fs::write(&p, "l1\nl2\nl3\nl4\nl5\n").unwrap();
+        let path = p.to_str().unwrap();
+        let tok = CancellationToken::new();
+        let full = run_local_tool(
+            &call("read_file", serde_json::json!({"path": path})),
+            AgentMode::Plan,
+            &tok,
+        )
+        .await;
+        assert_eq!(full, "l1\nl2\nl3\nl4\nl5\n");
+        let r = run_local_tool(
+            &call(
+                "read_file",
+                serde_json::json!({"path": path, "offset": 2, "limit": 2}),
+            ),
+            AgentMode::Plan,
+            &tok,
+        )
+        .await;
+        assert_eq!(r, "[lines 2-3 of 5]\nl2\nl3\n");
+        let r = run_local_tool(
+            &call("read_file", serde_json::json!({"path": path, "offset": 4})),
+            AgentMode::Plan,
+            &tok,
+        )
+        .await;
+        assert_eq!(r, "[lines 4-5 of 5]\nl4\nl5\n");
+        let r = run_local_tool(
+            &call("read_file", serde_json::json!({"path": path, "offset": 99})),
+            AgentMode::Plan,
+            &tok,
+        )
+        .await;
+        assert!(r.contains("no lines in range") && r.contains("5 lines"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_mode_blocks_run_command() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let r = rt.block_on(run_local_tool(
+            &call("run_command", serde_json::json!({"command": "echo hi"})),
+            AgentMode::Plan,
+            &CancellationToken::new(),
+        ));
+        assert!(r.starts_with("error:"));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_ok() {
+        let r = run_shell_command(
+            "echo hi",
+            Duration::from_secs(10),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(r.contains("stdout:\nhi"), "{r}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_times_out() {
+        let start = std::time::Instant::now();
+        let r = run_local_tool(
+            &call(
+                "run_command",
+                serde_json::json!({"command": "echo before; sleep 5", "timeout_secs": 1}),
+            ),
+            AgentMode::Build,
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(r.contains("timed out after 1s"), "{r}");
+        assert!(r.contains("before"), "{r}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_cancelled() {
+        let tok = CancellationToken::new();
+        let t2 = tok.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            t2.cancel();
+        });
+        let start = std::time::Instant::now();
+        let r = run_shell_command("sleep 5", Duration::from_secs(60), &tok).await;
+        assert!(r.contains("command cancelled"), "{r}");
+        assert!(start.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_output_capped() {
+        let r = run_shell_command(
+            "head -c 5000000 /dev/zero | tr '\\0' 'x'",
+            Duration::from_secs(30),
+            &CancellationToken::new(),
+        )
+        .await;
+        assert!(r.contains("truncated"), "{}", &r[..200.min(r.len())]);
+        assert!(r.len() < COMMAND_STREAM_CAP * 2 + 1024);
+        assert!(truncate_output(&r, MAX_TOOL_OUTPUT_BYTES).len() < MAX_TOOL_OUTPUT_BYTES + 100);
+    }
 }

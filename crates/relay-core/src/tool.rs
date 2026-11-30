@@ -551,10 +551,14 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec {
             name: "read_file".into(),
-            description: "Read the contents of a file on the user's machine (read-only).".into(),
+            description: "Read the contents of a file on the user's machine (read-only). Optionally pass `offset` (1-based start line) and/or `limit` (max number of lines) to read only a slice of a large file; a header with the total line count is then included. Very large outputs are truncated.".into(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": { "path": {"type":"string","description":"Absolute or relative file path"} },
+                "properties": {
+                    "path": {"type":"string","description":"Absolute or relative file path"},
+                    "offset": {"type":"integer","minimum":1,"description":"Optional 1-based line number to start reading from"},
+                    "limit": {"type":"integer","minimum":1,"description":"Optional maximum number of lines to return"}
+                },
                 "required": ["path"]
             }),
         },
@@ -573,10 +577,13 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
     if mode.allows_writes() {
         specs.push(ToolSpec {
             name: "run_command".into(),
-            description: "Run a shell command and return its output. Uses PowerShell on Windows and zsh/bash on macOS/Linux. Requires user approval unless auto-approved.".into(),
+            description: "Run a shell command and return its output. Uses PowerShell on Windows and zsh/bash on macOS/Linux. Times out after 120 seconds by default (override with `timeout_secs`, 1-600) and output is truncated if very large. Requires user approval unless auto-approved.".into(),
             parameters: serde_json::json!({
                 "type": "object",
-                "properties": { "command": {"type":"string","description":"Shell command to execute (PowerShell syntax on Windows)"} },
+                "properties": {
+                    "command": {"type":"string","description":"Shell command to execute (PowerShell syntax on Windows)"},
+                    "timeout_secs": {"type":"integer","minimum":1,"maximum":600,"description":"Optional timeout in seconds (default 120, max 600)"}
+                },
                 "required": ["command"]
             }),
         });
