@@ -420,9 +420,7 @@ async fn stream_assistant(
     let started = streaming::start(
         &ctx.runtime,
         request,
-        ctx.settings.agent_mode,
-        ctx.settings.tool_approval,
-        streaming::DelegateContext::from_settings(&ctx.settings),
+        streaming::AgentOptions::from_settings(&ctx.settings),
     )
     .map_err(|error| format!("could not start the request: {error}"))?;
 
@@ -531,6 +529,10 @@ async fn stream_assistant(
                             output,
                             is_error: false,
                         });
+                    }
+                    StreamEvent::Notice(message) => {
+                        // Shown even in silent mode: the answer is incomplete.
+                        eprintln!("\n  {}", output::red(&message));
                     }
                     StreamEvent::Done { .. } => {}
                 }

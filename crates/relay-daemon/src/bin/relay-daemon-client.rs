@@ -261,6 +261,16 @@ async fn run() -> Result<(), String> {
                                 ),
                             );
                         }
+                        "turn.notice" => {
+                            eprintln!(
+                                "\n[notice] {}",
+                                event
+                                    .params
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or(""),
+                            );
+                        }
                         "approval.requested" => {
                             let call = event.params.get("call");
                             eprintln!(

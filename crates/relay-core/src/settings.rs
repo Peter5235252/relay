@@ -237,6 +237,10 @@ pub struct AppSettings {
     pub max_output_tokens: u32,
     /// Requested reasoning effort.
     pub reasoning: ReasoningEffort,
+    /// Maximum model turns (tool iterations) per request before the agent
+    /// loop stops. Clamped to [`MIN_AGENT_ITERATIONS`]..=[`MAX_AGENT_ITERATIONS`].
+    #[serde(default = "default_max_agent_iterations")]
+    pub max_agent_iterations: u32,
     /// Ollama endpoint.
     pub ollama_base_url: String,
     /// Preferred Ollama model.
@@ -281,6 +285,7 @@ impl Default for AppSettings {
             temperature: 0.7,
             max_output_tokens: 0,
             reasoning: ReasoningEffort::Medium,
+            max_agent_iterations: DEFAULT_MAX_AGENT_ITERATIONS,
             ollama_base_url: "http://localhost:11434".to_owned(),
             ollama_model: String::new(),
             local_base_url: "http://localhost:8000/v1".to_owned(),
@@ -308,6 +313,9 @@ impl AppSettings {
         self.temperature = self.temperature.clamp(0.0, 2.0);
         self.max_output_tokens = self.max_output_tokens.min(1_000_000);
         self.font_size = self.font_size.clamp(11.0, 24.0);
+        self.max_agent_iterations = self
+            .max_agent_iterations
+            .clamp(MIN_AGENT_ITERATIONS, MAX_AGENT_ITERATIONS);
         if self.font_family.trim().is_empty() {
             self.font_family = "Fira Sans".to_owned();
         }
@@ -330,6 +338,17 @@ impl AppSettings {
             self.active_preset_id = "balanced".to_owned();
         }
     }
+}
+
+/// Default cap on model turns per request in the agent loop.
+pub const DEFAULT_MAX_AGENT_ITERATIONS: u32 = 25;
+/// Smallest accepted agent iteration cap.
+pub const MIN_AGENT_ITERATIONS: u32 = 1;
+/// Largest accepted agent iteration cap.
+pub const MAX_AGENT_ITERATIONS: u32 = 200;
+
+fn default_max_agent_iterations() -> u32 {
+    DEFAULT_MAX_AGENT_ITERATIONS
 }
 
 fn default_bundled_context_size() -> u32 {
@@ -396,6 +415,21 @@ impl ProviderKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn max_agent_iterations_defaults_and_clamps() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.max_agent_iterations, DEFAULT_MAX_AGENT_ITERATIONS);
+        let mut s = AppSettings {
+            max_agent_iterations: 0,
+            ..AppSettings::default()
+        };
+        s.normalize();
+        assert_eq!(s.max_agent_iterations, MIN_AGENT_ITERATIONS);
+        s.max_agent_iterations = 10_000;
+        s.normalize();
+        assert_eq!(s.max_agent_iterations, MAX_AGENT_ITERATIONS);
+    }
 
     #[test]
     fn settings_defaults_are_valid() {

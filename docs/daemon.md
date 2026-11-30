@@ -160,6 +160,7 @@ not only their own turns. Clients should filter by `conversation_id` or
 | `turn.usage` | `turn_id`, `conversation_id`, `usage` |
 | `turn.tool_call` | `turn_id`, `conversation_id`, `call` |
 | `turn.tool_result` | `turn_id`, `conversation_id`, `id`, `name`, `output` |
+| `turn.notice` | `turn_id`, `conversation_id`, `message` (e.g. agent iteration limit reached; not persisted) |
 | `turn.completed` | the full `TurnResult` |
 | `approval.requested` | `turn_id`, `conversation_id`, `approval_id`, `call` |
 | `approval.expired` | `approval_id` |

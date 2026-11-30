@@ -740,6 +740,21 @@ fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), Strin
         "max_output_tokens" => {
             ctx.settings.max_output_tokens = parse_max_output_tokens(value)?;
         }
+        "max_agent_iterations" => {
+            let parsed: u32 = value
+                .parse()
+                .map_err(|_| "max_agent_iterations must be an integer".to_owned())?;
+            if !(relay_core::MIN_AGENT_ITERATIONS..=relay_core::MAX_AGENT_ITERATIONS)
+                .contains(&parsed)
+            {
+                return Err(format!(
+                    "max_agent_iterations must be between {} and {}",
+                    relay_core::MIN_AGENT_ITERATIONS,
+                    relay_core::MAX_AGENT_ITERATIONS
+                ));
+            }
+            ctx.settings.max_agent_iterations = parsed;
+        }
         "custom_instructions" => ctx.settings.custom_instructions = value.to_owned(),
         "active_preset_id" => {
             if !preset_exists(ctx, value)? {
@@ -1707,6 +1722,7 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
                 "reasoning": ctx.settings.reasoning,
                 "temperature": ctx.settings.temperature,
                 "max_output_tokens": ctx.settings.max_output_tokens,
+                "max_agent_iterations": ctx.settings.max_agent_iterations,
                 "active_preset_id": ctx.settings.active_preset_id,
                 "custom_instructions": !ctx.settings.custom_instructions.trim().is_empty(),
                 "show_thinking": ctx.settings.show_thinking,

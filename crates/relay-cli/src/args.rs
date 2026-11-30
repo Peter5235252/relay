@@ -1098,7 +1098,8 @@ Usage: relay-cli settings [show|get|set|reset|path]
   path
 
 Keys: default_model, appearance, agent_mode, tool_approval, interaction_mode,
-reasoning, temperature, max_output_tokens, custom_instructions, active_preset_id,
+reasoning, temperature, max_output_tokens, max_agent_iterations (1-200),
+custom_instructions, active_preset_id,
 show_thinking, send_on_enter, ollama_base_url, ollama_model, local_base_url,
 local_model, bundled_model_variant, bundled_context_size, mcp_servers (JSON),
 font_family, mono_font_family, font_size, color_preset.

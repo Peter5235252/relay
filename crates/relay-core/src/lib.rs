@@ -48,7 +48,10 @@ pub use prompt::{
     RequestMessage, conversation_markdown, estimate_tokens, fit_history, request_history,
     title_from_prompt,
 };
-pub use settings::{AppSettings, Appearance, ColorPreset, ProviderKeys, ReasoningEffort};
+pub use settings::{
+    AppSettings, Appearance, ColorPreset, DEFAULT_MAX_AGENT_ITERATIONS, MAX_AGENT_ITERATIONS,
+    MIN_AGENT_ITERATIONS, ProviderKeys, ReasoningEffort,
+};
 pub use tool::{
     AgentMode, McpServerConfig, Tool, ToolApproval, ToolCall, ToolResult, ToolSpec,
     chat_tool_specs, is_command_nondestructive, should_auto_approve, tool_specs,

@@ -11,6 +11,8 @@ use relay_core::{
 };
 use relay_providers::{ChatRequest, ProviderClient, StreamEvent};
 use smol::channel::{Receiver, unbounded};
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt};
@@ -561,19 +563,84 @@ async fn run_tool_inner(
     run_local_tool(call, mode, cancel).await
 }
 
+/// Everything the agent loop needs besides the request itself.
+#[derive(Clone, Debug)]
+pub struct AgentOptions {
+    pub mode: AgentMode,
+    pub approval: ToolApproval,
+    pub delegate_ctx: DelegateContext,
+    /// Maximum model turns per request. Clamped to the settings range.
+    pub max_iterations: u32,
+}
+
+impl AgentOptions {
+    pub fn from_settings(settings: &relay_core::AppSettings) -> Self {
+        Self {
+            mode: settings.agent_mode,
+            approval: settings.tool_approval,
+            delegate_ctx: DelegateContext::from_settings(settings),
+            max_iterations: settings.max_agent_iterations,
+        }
+    }
+}
+
+/// A boxed future returned by [`TurnProvider::stream_turn`].
+pub type TurnFuture<'a> = Pin<
+    Box<dyn Future<Output = Result<Option<String>, relay_providers::ProviderError>> + Send + 'a>,
+>;
+
+/// Streams one model turn. This is the seam between the agent loop and the
+/// network: [`ProviderClient`] is the real implementation, tests script one.
+pub trait TurnProvider: Clone + Send + Sync + 'static {
+    fn stream_turn<'a>(
+        &'a self,
+        request: &'a mut ChatRequest,
+        events: &'a smol::channel::Sender<StreamEvent>,
+        cancel: &'a CancellationToken,
+    ) -> TurnFuture<'a>;
+}
+
+impl TurnProvider for ProviderClient {
+    fn stream_turn<'a>(
+        &'a self,
+        request: &'a mut ChatRequest,
+        events: &'a smol::channel::Sender<StreamEvent>,
+        cancel: &'a CancellationToken,
+    ) -> TurnFuture<'a> {
+        Box::pin(self.stream(request, events, cancel))
+    }
+}
+
 pub fn start(
     handle: &Handle,
     request: ChatRequest,
-    mode: AgentMode,
-    approval: ToolApproval,
-    delegate_ctx: DelegateContext,
+    options: AgentOptions,
 ) -> Result<StartedStream, String> {
+    let client = ProviderClient::new().map_err(|e| e.to_string())?;
+    Ok(spawn_agent(
+        handle,
+        client.clone(),
+        client,
+        request,
+        options,
+    ))
+}
+
+/// Spawn the agent loop on `handle`. `provider` streams model turns;
+/// `tool_client` is only used by tools that call a model (`delegate`).
+fn spawn_agent<P: TurnProvider>(
+    handle: &Handle,
+    provider: P,
+    tool_client: ProviderClient,
+    request: ChatRequest,
+    options: AgentOptions,
+) -> StartedStream {
     tracing::debug!(
-        mode = ?mode,
+        mode = ?options.mode,
         tools = request.tools.len(),
+        max_iterations = options.max_iterations,
         "starting agent stream"
     );
-    let client = ProviderClient::new().map_err(|e| e.to_string())?;
     let (events_tx, events_rx) = unbounded::<StreamEvent>();
     let (error_tx, error_rx) = unbounded::<String>();
     let (approval_tx, approval_rx) = unbounded::<ApprovalRequest>();
@@ -581,88 +648,159 @@ pub fn start(
     let token = cancel.clone();
 
     handle.spawn(async move {
-        let mut request = request;
-        let max_iters = 8;
-        for _ in 0..max_iters {
-            let (prov_tx, prov_rx) = unbounded::<StreamEvent>();
-            let client2 = client.clone();
-            let req = request.clone();
-            let tok = token.clone();
-            let jh =
-                tokio::spawn(async move { client2.stream(&mut req.clone(), &prov_tx, &tok).await });
+        run_agent_loop(
+            provider,
+            tool_client,
+            request,
+            options,
+            events_tx,
+            error_tx,
+            approval_tx,
+            token,
+        )
+        .await;
+    });
 
-            let mut tool_calls: Vec<ToolCall> = Vec::new();
-            let mut pending_tool_events: Vec<ToolCall> = Vec::new();
-            let mut assistant_text = String::new();
-            while let Ok(ev) = prov_rx.recv().await {
-                match &ev {
-                    StreamEvent::ToolCall(c) => {
-                        pending_tool_events.push(c.clone());
-                    }
-                    StreamEvent::Text(t) => {
-                        assistant_text.push_str(t);
-                        let _ = events_tx.send(ev).await;
-                    }
-                    _ => {
-                        let _ = events_tx.send(ev).await;
-                    }
+    StartedStream {
+        events: events_rx,
+        error: error_rx,
+        approvals: approval_rx,
+        cancel,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_agent_loop<P: TurnProvider>(
+    provider: P,
+    tool_client: ProviderClient,
+    mut request: ChatRequest,
+    options: AgentOptions,
+    events_tx: smol::channel::Sender<StreamEvent>,
+    error_tx: smol::channel::Sender<String>,
+    approval_tx: smol::channel::Sender<ApprovalRequest>,
+    token: CancellationToken,
+) {
+    let AgentOptions {
+        mode,
+        approval,
+        delegate_ctx,
+        max_iterations,
+    } = options;
+    let max_iters = max_iterations.clamp(
+        relay_core::MIN_AGENT_ITERATIONS,
+        relay_core::MAX_AGENT_ITERATIONS,
+    );
+    for iteration in 1..=max_iters {
+        if token.is_cancelled() {
+            return;
+        }
+        let (prov_tx, prov_rx) = unbounded::<StreamEvent>();
+        let provider2 = provider.clone();
+        let req = request.clone();
+        let tok = token.clone();
+        let jh = tokio::spawn(async move {
+            let mut req = req;
+            provider2.stream_turn(&mut req, &prov_tx, &tok).await
+        });
+
+        let mut tool_calls: Vec<ToolCall> = Vec::new();
+        let mut pending_tool_events: Vec<ToolCall> = Vec::new();
+        let mut assistant_text = String::new();
+        while let Ok(ev) = prov_rx.recv().await {
+            match &ev {
+                StreamEvent::ToolCall(c) => {
+                    pending_tool_events.push(c.clone());
+                }
+                StreamEvent::Text(t) => {
+                    assistant_text.push_str(t);
+                    let _ = events_tx.send(ev).await;
+                }
+                _ => {
+                    let _ = events_tx.send(ev).await;
                 }
             }
-            // Filter and dedupe tool calls.
-            let mut seen = std::collections::HashSet::new();
-            for c in pending_tool_events {
-                if c.name.trim().is_empty() {
-                    continue;
-                }
-                let key = if c.id.is_empty() {
-                    format!("{}:{:?}", c.name, c.arguments)
-                } else {
-                    c.id.clone()
-                };
-                if seen.insert(key) {
-                    tool_calls.push(c);
-                }
+        }
+        // Filter and dedupe tool calls.
+        let mut seen = std::collections::HashSet::new();
+        for c in pending_tool_events {
+            if c.name.trim().is_empty() {
+                continue;
             }
-            // Enforce mode: drop disallowed tools in Plan.
-            if mode == AgentMode::Plan {
-                tool_calls.retain(|c| {
-                    matches!(
-                        c.name.as_str(),
-                        "read_file" | "list_dir" | "delegate" | "web_search" | "fetch_url"
-                    ) || c.name.starts_with("mcp__")
-                });
+            let key = if c.id.is_empty() {
+                format!("{}:{:?}", c.name, c.arguments)
+            } else {
+                c.id.clone()
+            };
+            if seen.insert(key) {
+                tool_calls.push(c);
             }
-            for c in &tool_calls {
-                tracing::debug!(tool = %c.name, "agent requested a tool");
-                let _ = events_tx.send(StreamEvent::ToolCall(c.clone())).await;
-            }
-            let stream_result = jh
-                .await
-                .unwrap_or(Err(relay_providers::ProviderError::Cancelled));
-            match stream_result {
-                Ok(Some(id)) => {
-                    request.previous_interaction_id = Some(id);
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    let _ = events_tx.close();
-                    let _ = error_tx.send(e.to_string()).await;
-                    return;
-                }
-            }
-            if tool_calls.is_empty() {
-                break;
-            }
-            // Append assistant turn with tool calls.
-            request.messages.push(RequestMessage {
-                role: Role::Assistant,
-                text: assistant_text.clone(),
-                images: Vec::new(),
-                tool_calls: tool_calls.clone(),
-                tool_call_id: None,
+        }
+        // Enforce mode: drop disallowed tools in Plan.
+        if mode == AgentMode::Plan {
+            tool_calls.retain(|c| {
+                matches!(
+                    c.name.as_str(),
+                    "read_file" | "list_dir" | "delegate" | "web_search" | "fetch_url"
+                ) || c.name.starts_with("mcp__")
             });
-            // Execute tools (with approval in Build mode).
-            for call in &tool_calls {
+        }
+        let stream_result = jh
+            .await
+            .unwrap_or(Err(relay_providers::ProviderError::Cancelled));
+        match stream_result {
+            Ok(Some(id)) => {
+                request.previous_interaction_id = Some(id);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                let _ = events_tx.close();
+                let _ = error_tx.send(e.to_string()).await;
+                return;
+            }
+        }
+        if tool_calls.is_empty() || token.is_cancelled() {
+            return;
+        }
+        // Iteration limit. On the last allowed turn the model asked for tools
+        // whose results it would never get to see (there is no next turn).
+        // Running them would only have side effects nobody reads and leave an
+        // assistant tool-use turn without results in the transcript, so they
+        // are neither announced nor executed; the user gets a notice instead.
+        if iteration == max_iters {
+            tracing::debug!(max_iters, "agent iteration limit reached");
+            let _ = events_tx
+                .send(StreamEvent::Notice(format!(
+                    "Agent stopped after {max_iters} model turns (the `max_agent_iterations` \
+                     limit); it still wanted to call tools ({}), which were not run. Raise \
+                     the limit with `relay config set max_agent_iterations 50` (1-200).",
+                    tool_calls
+                        .iter()
+                        .map(|c| c.name.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )))
+                .await;
+            return;
+        }
+        for c in &tool_calls {
+            tracing::debug!(tool = %c.name, "agent requested a tool");
+            let _ = events_tx.send(StreamEvent::ToolCall(c.clone())).await;
+        }
+        // Append assistant turn with tool calls.
+        request.messages.push(RequestMessage {
+            role: Role::Assistant,
+            text: assistant_text.clone(),
+            images: Vec::new(),
+            tool_calls: tool_calls.clone(),
+            tool_call_id: None,
+        });
+        // Execute tools (with approval in Build mode).
+        let mut cancelled = false;
+        for call in &tool_calls {
+            let output = if cancelled || token.is_cancelled() {
+                cancelled = true;
+                "error: cancelled".to_owned()
+            } else {
                 let mut allowed = should_auto_approve(mode, approval, &call.name, &call.arguments);
                 if !allowed {
                     let (tx, rx) = oneshot::channel();
@@ -672,11 +810,20 @@ pub fn start(
                             respond: tx,
                         })
                         .await;
-                    // If UI doesn't respond, default deny.
-                    allowed = rx.await.unwrap_or(false);
+                    // If UI doesn't respond, default deny; cancellation wins
+                    // over a pending prompt.
+                    tokio::select! {
+                        answer = rx => allowed = answer.unwrap_or(false),
+                        () = token.cancelled() => {
+                            cancelled = true;
+                            allowed = false;
+                        }
+                    }
                 }
-                let output = if allowed {
-                    let o = run_tool(&client, call, mode, &delegate_ctx, &token).await;
+                if cancelled {
+                    "error: cancelled".to_owned()
+                } else if allowed {
+                    let o = run_tool(&tool_client, call, mode, &delegate_ctx, &token).await;
                     tracing::debug!(
                         tool = %call.name,
                         preview = %o.chars().take(120).collect::<String>(),
@@ -685,32 +832,29 @@ pub fn start(
                     o
                 } else {
                     "error: denied by user".to_owned()
-                };
-                let _ = events_tx
-                    .send(StreamEvent::ToolResult {
-                        id: call.id.clone(),
-                        name: call.name.clone(),
-                        output: output.clone(),
-                    })
-                    .await;
-                request.messages.push(RequestMessage {
-                    role: Role::Tool,
-                    text: output,
-                    images: Vec::new(),
-                    tool_calls: Vec::new(),
-                    tool_call_id: Some(call.id.clone()),
-                });
-            }
+                }
+            };
+            // Every announced tool call gets a result (even when cancelled)
+            // so the persisted transcript never holds an orphan tool-use.
+            let _ = events_tx
+                .send(StreamEvent::ToolResult {
+                    id: call.id.clone(),
+                    name: call.name.clone(),
+                    output: output.clone(),
+                })
+                .await;
+            request.messages.push(RequestMessage {
+                role: Role::Tool,
+                text: output,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: Some(call.id.clone()),
+            });
         }
-        drop(events_tx);
-    });
-
-    Ok(StartedStream {
-        events: events_rx,
-        error: error_rx,
-        approvals: approval_rx,
-        cancel,
-    })
+        if cancelled {
+            return;
+        }
+    }
 }
 
 #[cfg(test)]
@@ -865,5 +1009,428 @@ mod tests {
         assert!(r.contains("truncated"), "{}", &r[..200.min(r.len())]);
         assert!(r.len() < COMMAND_STREAM_CAP * 2 + 1024);
         assert!(truncate_output(&r, MAX_TOOL_OUTPUT_BYTES).len() < MAX_TOOL_OUTPUT_BYTES + 100);
+    }
+
+    // ---- agent loop tests with a scripted provider ----
+
+    use std::collections::VecDeque;
+
+    #[derive(Clone, Default)]
+    struct Scripted {
+        script: Arc<Mutex<VecDeque<Vec<StreamEvent>>>>,
+        /// Used once the script runs out; text "done" when unset.
+        fallback: Option<Vec<StreamEvent>>,
+        requests: Arc<Mutex<Vec<ChatRequest>>>,
+    }
+
+    impl Scripted {
+        fn new(turns: Vec<Vec<StreamEvent>>) -> Self {
+            Self {
+                script: Arc::new(Mutex::new(turns.into())),
+                ..Self::default()
+            }
+        }
+
+        fn always(events: Vec<StreamEvent>) -> Self {
+            Self {
+                fallback: Some(events),
+                ..Self::default()
+            }
+        }
+
+        fn requests(&self) -> Vec<ChatRequest> {
+            self.requests.lock().unwrap().clone()
+        }
+    }
+
+    impl TurnProvider for Scripted {
+        fn stream_turn<'a>(
+            &'a self,
+            request: &'a mut ChatRequest,
+            events: &'a smol::channel::Sender<StreamEvent>,
+            cancel: &'a CancellationToken,
+        ) -> TurnFuture<'a> {
+            Box::pin(async move {
+                self.requests.lock().unwrap().push(request.clone());
+                if cancel.is_cancelled() {
+                    return Err(relay_providers::ProviderError::Cancelled);
+                }
+                let turn = self.script.lock().unwrap().pop_front();
+                let turn = turn
+                    .or_else(|| self.fallback.clone())
+                    .unwrap_or_else(|| vec![StreamEvent::Text("done".into())]);
+                for ev in turn {
+                    let _ = events.send(ev).await;
+                }
+                let _ = events.send(StreamEvent::Done { stop_reason: None }).await;
+                Ok(None)
+            })
+        }
+    }
+
+    fn tool_turn(id: &str, name: &str, args: serde_json::Value) -> Vec<StreamEvent> {
+        vec![StreamEvent::ToolCall(call_with_id(id, name, args))]
+    }
+
+    fn call_with_id(id: &str, name: &str, args: serde_json::Value) -> ToolCall {
+        ToolCall {
+            id: id.into(),
+            name: name.into(),
+            arguments: args,
+        }
+    }
+
+    fn opts(mode: AgentMode, approval: ToolApproval, max: u32) -> AgentOptions {
+        AgentOptions {
+            mode,
+            approval,
+            delegate_ctx: DelegateContext {
+                ollama_base_url: String::new(),
+                ollama_model: String::new(),
+                local_base_url: String::new(),
+                local_model: String::new(),
+            },
+            max_iterations: max,
+        }
+    }
+
+    fn base_request() -> ChatRequest {
+        let spec = find_model(relay_core::DEFAULT_MODEL_SLUG).unwrap();
+        ChatRequest::new(
+            ModelSelection::from_spec(spec),
+            vec![RequestMessage {
+                role: Role::User,
+                text: "go".into(),
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+        )
+    }
+
+    fn launch(provider: &Scripted, options: AgentOptions) -> StartedStream {
+        spawn_agent(
+            &Handle::current(),
+            provider.clone(),
+            ProviderClient::new().unwrap(),
+            base_request(),
+            options,
+        )
+    }
+
+    /// Plays the UI: collects events until the stream ends, handing each
+    /// approval request to `on_approval`. Returns events and provider errors.
+    async fn drive(
+        started: StartedStream,
+        mut on_approval: impl FnMut(ApprovalRequest, &CancellationToken),
+    ) -> (Vec<StreamEvent>, Vec<String>) {
+        let StartedStream {
+            events,
+            error,
+            approvals,
+            cancel,
+        } = started;
+        let mut out = Vec::new();
+        let mut approvals_open = true;
+        let run = async {
+            loop {
+                tokio::select! {
+                    ev = events.recv() => match ev {
+                        Ok(ev) => out.push(ev),
+                        Err(_) => break,
+                    },
+                    req = approvals.recv(), if approvals_open => match req {
+                        Ok(req) => on_approval(req, &cancel),
+                        Err(_) => approvals_open = false,
+                    },
+                }
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), run)
+            .await
+            .unwrap();
+        let mut errors = Vec::new();
+        while let Ok(e) = error.try_recv() {
+            errors.push(e);
+        }
+        (out, errors)
+    }
+
+    fn temp_file(name: &str, content: &str) -> (std::path::PathBuf, String) {
+        let dir = std::env::temp_dir().join(format!("relay-agent-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("f.txt");
+        std::fs::write(&p, content).unwrap();
+        let path = p.to_str().unwrap().to_owned();
+        (dir, path)
+    }
+
+    fn results(events: &[StreamEvent]) -> Vec<(String, String)> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolResult { name, output, .. } => {
+                    Some((name.clone(), output.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn notices(events: &[StreamEvent]) -> Vec<String> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::Notice(n) => Some(n.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn agent_approved_tool_runs_and_model_sees_result() {
+        let (dir, path) = temp_file("approve", "secret-content");
+        let provider = Scripted::new(vec![
+            tool_turn("c1", "read_file", serde_json::json!({"path": path})),
+            vec![StreamEvent::Text("all good".into())],
+        ]);
+        let started = launch(&provider, opts(AgentMode::Build, ToolApproval::None, 8));
+        let mut asked = 0;
+        let (events, errors) = drive(started, |req, _| {
+            asked += 1;
+            assert_eq!(req.call.name, "read_file");
+            let _ = req.respond.send(true);
+        })
+        .await;
+        assert_eq!(asked, 1);
+        assert!(errors.is_empty());
+        assert_eq!(
+            results(&events),
+            vec![("read_file".to_owned(), "secret-content".to_owned())]
+        );
+        assert!(events.contains(&StreamEvent::Text("all good".into())));
+        assert!(notices(&events).is_empty());
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 2);
+        let last = reqs[1].messages.last().unwrap();
+        assert_eq!(last.role, Role::Tool);
+        assert_eq!(last.text, "secret-content");
+        assert_eq!(last.tool_call_id.as_deref(), Some("c1"));
+        let assistant = &reqs[1].messages[reqs[1].messages.len() - 2];
+        assert_eq!(assistant.role, Role::Assistant);
+        assert_eq!(assistant.tool_calls.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_denied_tool_reports_error_and_continues() {
+        let (dir, path) = temp_file("deny", "secret-content");
+        let provider = Scripted::new(vec![
+            tool_turn("c1", "read_file", serde_json::json!({"path": path})),
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let started = launch(&provider, opts(AgentMode::Build, ToolApproval::None, 8));
+        let (events, errors) = drive(started, |req, _| {
+            let _ = req.respond.send(false);
+        })
+        .await;
+        assert!(errors.is_empty());
+        assert_eq!(
+            results(&events),
+            vec![("read_file".to_owned(), "error: denied by user".to_owned())]
+        );
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 2);
+        assert_eq!(
+            reqs[1].messages.last().unwrap().text,
+            "error: denied by user"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_cancel_during_pending_approval_exits_without_running_tool() {
+        let (dir, path) = temp_file("cancel", "secret-content");
+        let provider = Scripted::new(vec![
+            vec![
+                StreamEvent::ToolCall(call_with_id(
+                    "c1",
+                    "read_file",
+                    serde_json::json!({"path": path}),
+                )),
+                StreamEvent::ToolCall(call_with_id(
+                    "c2",
+                    "read_file",
+                    serde_json::json!({"path": path}),
+                )),
+            ],
+            vec![StreamEvent::Text("never".into())],
+        ]);
+        let started = launch(&provider, opts(AgentMode::Build, ToolApproval::None, 8));
+        let mut held = Vec::new();
+        let mut asked = 0;
+        let (events, errors) = drive(started, |req, cancel| {
+            asked += 1;
+            // Keep the responder alive and unanswered, then cancel.
+            held.push(req.respond);
+            cancel.cancel();
+        })
+        .await;
+        assert_eq!(asked, 1, "no further approvals after cancel");
+        assert!(errors.is_empty());
+        assert_eq!(provider.requests().len(), 1, "no further provider turns");
+        let res = results(&events);
+        assert_eq!(res.len(), 2);
+        assert!(res.iter().all(|(_, out)| out == "error: cancelled"));
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            StreamEvent::ToolResult { output, .. } if output.contains("secret-content")
+        )));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_stops_before_provider_call_when_already_cancelled() {
+        let provider = Scripted::new(vec![vec![StreamEvent::Text("never".into())]]);
+        let started = launch(&provider, opts(AgentMode::Plan, ToolApproval::None, 8));
+        started.cancel.cancel();
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(events.is_empty());
+        assert!(errors.is_empty());
+        assert!(provider.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_iteration_limit_emits_notice_and_skips_last_tools() {
+        let (dir, path) = temp_file("limit", "x");
+        let provider = Scripted::always(tool_turn(
+            "c",
+            "read_file",
+            serde_json::json!({"path": path}),
+        ));
+        let started = launch(&provider, opts(AgentMode::Plan, ToolApproval::None, 3));
+        let (events, errors) = drive(started, |_, _| panic!("plan read_file auto-approves")).await;
+        assert!(errors.is_empty());
+        assert_eq!(provider.requests().len(), 3);
+        // Tools of the final turn are neither announced nor executed.
+        assert_eq!(results(&events).len(), 2);
+        let calls = events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::ToolCall(_)))
+            .count();
+        assert_eq!(calls, 2);
+        let n = notices(&events);
+        assert_eq!(n.len(), 1);
+        assert!(n[0].contains("3 model turns") && n[0].contains("max_agent_iterations"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_iteration_limit_is_clamped_to_at_least_one() {
+        let provider =
+            Scripted::always(tool_turn("c", "list_dir", serde_json::json!({"path": "."})));
+        let started = launch(&provider, opts(AgentMode::Plan, ToolApproval::None, 0));
+        let (events, _) = drive(started, |_, _| panic!("no approvals")).await;
+        assert_eq!(provider.requests().len(), 1);
+        assert!(results(&events).is_empty());
+        assert_eq!(notices(&events).len(), 1);
+    }
+
+    #[tokio::test]
+    async fn agent_no_notice_when_model_finishes_on_last_iteration() {
+        let (dir, path) = temp_file("exact", "x");
+        let provider = Scripted::new(vec![
+            tool_turn("c1", "read_file", serde_json::json!({"path": path})),
+            vec![StreamEvent::Text("fin".into())],
+        ]);
+        let started = launch(&provider, opts(AgentMode::Plan, ToolApproval::None, 2));
+        let (events, _) = drive(started, |_, _| panic!("no approvals")).await;
+        assert_eq!(provider.requests().len(), 2);
+        assert!(notices(&events).is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_auto_approves_and_plan_mode_drops_disallowed_tools() {
+        let (dir, path) = temp_file("auto", "plan-ok");
+        // Plan mode: run_command is dropped, read_file auto-approved.
+        let provider = Scripted::new(vec![
+            vec![
+                StreamEvent::ToolCall(call_with_id(
+                    "a",
+                    "run_command",
+                    serde_json::json!({"command": "echo hi"}),
+                )),
+                StreamEvent::ToolCall(call_with_id(
+                    "b",
+                    "read_file",
+                    serde_json::json!({"path": path}),
+                )),
+                // Duplicate id is deduped.
+                StreamEvent::ToolCall(call_with_id(
+                    "b",
+                    "read_file",
+                    serde_json::json!({"path": path}),
+                )),
+            ],
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let started = launch(&provider, opts(AgentMode::Plan, ToolApproval::None, 8));
+        let (events, _) = drive(started, |_, _| panic!("no approvals")).await;
+        assert_eq!(
+            results(&events),
+            vec![("read_file".to_owned(), "plan-ok".to_owned())]
+        );
+        let calls: Vec<_> = events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::ToolCall(c) => Some(c.name.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(calls, vec!["read_file".to_owned()]);
+
+        // Build + NonDestructive auto-approves read_file too.
+        let provider = Scripted::new(vec![
+            tool_turn("c", "read_file", serde_json::json!({"path": path})),
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let started = launch(
+            &provider,
+            opts(AgentMode::Build, ToolApproval::NonDestructive, 8),
+        );
+        let (events, _) = drive(started, |_, _| panic!("no approvals")).await;
+        assert_eq!(
+            results(&events),
+            vec![("read_file".to_owned(), "plan-ok".to_owned())]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_provider_error_goes_to_error_channel() {
+        #[derive(Clone)]
+        struct Failing;
+        impl TurnProvider for Failing {
+            fn stream_turn<'a>(
+                &'a self,
+                _: &'a mut ChatRequest,
+                _: &'a smol::channel::Sender<StreamEvent>,
+                _: &'a CancellationToken,
+            ) -> TurnFuture<'a> {
+                Box::pin(async { Err(relay_providers::ProviderError::Client("boom".into())) })
+            }
+        }
+        let started = spawn_agent(
+            &Handle::current(),
+            Failing,
+            ProviderClient::new().unwrap(),
+            base_request(),
+            opts(AgentMode::Plan, ToolApproval::None, 3),
+        );
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(events.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("boom"));
     }
 }

@@ -62,6 +62,9 @@ pub enum StreamEvent {
         name: String,
         output: String,
     },
+    /// A user-facing notice from the agent loop (for example, that it stopped
+    /// after reaching the iteration limit). Not part of the model's output.
+    Notice(String),
     /// The response finished normally.
     Done {
         /// Provider-specific finish reason, when reported.

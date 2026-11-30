@@ -1027,9 +1027,7 @@ impl Daemon {
         let started = streaming::start(
             &self.runtime,
             request,
-            settings.agent_mode,
-            settings.tool_approval,
-            streaming::DelegateContext::from_settings(settings),
+            streaming::AgentOptions::from_settings(settings),
         )
         .map_err(|error| RpcError::internal(format!("could not start the request: {error}")))?;
 
@@ -1140,6 +1138,15 @@ impl Daemon {
                                 "id": id,
                                 "name": name,
                                 "output": output,
+                            }));
+                        }
+                        Ok(StreamEvent::Notice(notice)) => {
+                            // Transient: broadcast only, never stored in the
+                            // conversation (it must not reach the model).
+                            self.broadcast("turn.notice", json!({
+                                "turn_id": turn.id,
+                                "conversation_id": turn.conversation_id,
+                                "message": notice,
                             }));
                         }
                         Ok(StreamEvent::Done { .. }) => {}

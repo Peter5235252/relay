@@ -1196,9 +1196,7 @@ impl RelayApp {
         let started = match streaming::start(
             &self.runtime,
             request,
-            self.settings.agent_mode,
-            self.settings.tool_approval,
-            streaming::DelegateContext::from_settings(&self.settings),
+            streaming::AgentOptions::from_settings(&self.settings),
         ) {
             Ok(started) => started,
             Err(error) => {
@@ -1302,6 +1300,10 @@ impl RelayApp {
                 cx.notify();
             }
             StreamEvent::Done { .. } => {}
+            StreamEvent::Notice(message) => {
+                self.notice = Some(message);
+                cx.notify();
+            }
             StreamEvent::ToolCall(call) => {
                 self.messages[index].blocks.push(ContentBlock::ToolUse {
                     id: call.id,
