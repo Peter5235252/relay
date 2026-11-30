@@ -260,9 +260,10 @@ pub struct AppSettings {
     pub bundled_context_size: u32,
     /// Whether the welcome panel has been dismissed.
     pub onboarding_complete: bool,
-    /// Interaction mode: "chat" (no tools) or "work" (tools enabled).
-    #[serde(default = "default_interaction_mode")]
-    pub interaction_mode: String,
+    /// Legacy Chat/Work mode, read only to migrate old settings (a saved
+    /// `"chat"` becomes Plan mode in `normalize`). Never written back.
+    #[serde(default, rename = "interaction_mode", skip_serializing)]
+    pub legacy_interaction_mode: Option<String>,
     /// Configured external MCP (Model Context Protocol) servers (stdio).
     #[serde(default)]
     pub mcp_servers: Vec<McpServerConfig>,
@@ -297,7 +298,7 @@ impl Default for AppSettings {
             bundled_model_variant: "Nemotron-3.5-Bolt-E4B-Q4_K_M".to_owned(),
             bundled_context_size: 4096,
             onboarding_complete: false,
-            interaction_mode: "work".to_owned(),
+            legacy_interaction_mode: None,
             mcp_servers: Vec::new(),
             last_memory_summary_at: 0,
         }
@@ -335,8 +336,12 @@ impl AppSettings {
             self.bundled_model_variant = "Nemotron-3.5-Bolt-E4B-Q4_K_M".to_owned();
         }
         self.bundled_context_size = self.bundled_context_size.clamp(512, 32768);
-        if self.interaction_mode != "chat" && self.interaction_mode != "work" {
-            self.interaction_mode = "work".to_owned();
+        // One-time migration: Chat mode is gone, the closest agentic
+        // equivalent is read-only Plan mode. "work"/unknown values change nothing.
+        if let Some(legacy) = self.legacy_interaction_mode.take()
+            && legacy.trim().eq_ignore_ascii_case("chat")
+        {
+            self.agent_mode = AgentMode::Plan;
         }
         if self.active_preset_id.trim().is_empty() {
             self.active_preset_id = "balanced".to_owned();
@@ -357,10 +362,6 @@ fn default_max_agent_iterations() -> u32 {
 
 fn default_bundled_context_size() -> u32 {
     4096
-}
-
-fn default_interaction_mode() -> String {
-    "work".to_owned()
 }
 
 fn normalize_url(url: &str) -> String {
@@ -419,6 +420,41 @@ impl ProviderKeys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn load(json: &str) -> AppSettings {
+        let mut s: AppSettings = serde_json::from_str(json).unwrap();
+        s.normalize();
+        s
+    }
+
+    #[test]
+    fn legacy_chat_mode_migrates_to_plan_and_is_not_written_back() {
+        let build = serde_json::to_value(AgentMode::Build).unwrap();
+        let blob = format!(r#"{{"agent_mode":{build},"interaction_mode":"chat"}}"#);
+        let s = load(&blob);
+        assert_eq!(s.agent_mode, AgentMode::Plan);
+        let saved = serde_json::to_string(&s).unwrap();
+        assert!(!saved.contains("interaction_mode"));
+        assert_eq!(load(&saved).agent_mode, AgentMode::Plan);
+    }
+
+    #[test]
+    fn legacy_work_missing_or_unknown_mode_keeps_agent_mode() {
+        let build = serde_json::to_value(AgentMode::Build).unwrap();
+        for extra in [
+            r#","interaction_mode":"work""#,
+            "",
+            r#","interaction_mode":"bogus""#,
+        ] {
+            let s = load(&format!(r#"{{"agent_mode":{build}{extra}}}"#));
+            assert_eq!(s.agent_mode, AgentMode::Build, "extra={extra}");
+            assert!(
+                !serde_json::to_string(&s)
+                    .unwrap()
+                    .contains("interaction_mode")
+            );
+        }
+    }
 
     #[test]
     fn max_agent_iterations_defaults_and_clamps() {

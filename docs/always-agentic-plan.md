@@ -1,6 +1,6 @@
 # Plan: make Relay always agentic
 
-Status: **locked in, not started** (decided 2026-11-30). This runs next, before CLI
+Status: **implemented (pending release)** (decided 2026-11-30). This ran before CLI
 phase 4 (the shared turn runner).
 
 ## Decision

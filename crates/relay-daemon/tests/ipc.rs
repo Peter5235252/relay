@@ -262,7 +262,6 @@ async fn fake_openai(delay: Duration) -> String {
 
 fn local_settings(endpoint: &str) -> AppSettings {
     AppSettings {
-        interaction_mode: "chat".to_owned(),
         local_base_url: endpoint.to_owned(),
         local_model: "test-model".to_owned(),
         ..AppSettings::default()

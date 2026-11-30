@@ -30,8 +30,6 @@ pub enum Change {
     MaxOutput(u32),
     Preset(String),
     Instructions(String),
-    /// `chat` or `work`.
-    InteractionMode(String),
     Agent(AgentMode),
     Approval(ToolApproval),
     ShowThinking(bool),
@@ -47,7 +45,6 @@ impl Change {
             Self::MaxOutput(tokens) => settings.max_output_tokens = *tokens,
             Self::Preset(id) => settings.active_preset_id.clone_from(id),
             Self::Instructions(text) => settings.custom_instructions.clone_from(text),
-            Self::InteractionMode(mode) => settings.interaction_mode.clone_from(mode),
             Self::Agent(mode) => settings.agent_mode = *mode,
             Self::Approval(policy) => settings.tool_approval = *policy,
             Self::ShowThinking(show) => settings.show_thinking = *show,

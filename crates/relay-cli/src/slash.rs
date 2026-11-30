@@ -56,7 +56,11 @@ const fn cmd(
 
 const APPROVAL_VALUES: &[&str] = &["none", "non-destructive", "all"];
 const REASONING_VALUES: &[&str] = &["off", "low", "medium", "high", "max"];
-const MODE_VALUES: &[&str] = &["chat", "work"];
+/// Slash commands that still have a `run_slash` arm but only print a removal
+/// notice (one-release deprecation shims). Kept out of [`COMMANDS`] so help
+/// and completion never offer them; the drift test allows exactly these.
+#[cfg(test)]
+const REMOVED_COMMANDS: &[&str] = &["mode"];
 const ON_OFF: &[&str] = &["on", "off"];
 const MEMORY_VALUES: &[&str] = &["list", "add", "delete", "summarize"];
 const APPROVALS_VALUES: &[&str] = &["reset"];
@@ -102,13 +106,6 @@ pub const COMMANDS: &[SlashCommand] = &[
         ArgKind::Model,
     ),
     cmd("models", &[], "", "List all models", ArgKind::None),
-    cmd(
-        "mode",
-        &[],
-        "[chat|work] [--save]",
-        "Switch interaction mode (this session; --save sets the default)",
-        ArgKind::Words(MODE_VALUES),
-    ),
     cmd(
         "plan",
         &[],
@@ -314,7 +311,6 @@ pub const COMMANDS: &[SlashCommand] = &[
 /// session only, and take a trailing `--save` to also store the new default.
 const SAVEABLE: &[&str] = &[
     "model",
-    "mode",
     "plan",
     "build",
     "reasoning",
@@ -633,7 +629,7 @@ mod tests {
     #[test]
     fn completes_command_names() {
         let found = complete("/mo", 3, &data(), &no_fs);
-        assert_eq!(values(&found), ["/model", "/models", "/mode"]);
+        assert_eq!(values(&found), ["/model", "/models"]);
         assert!(found.iter().all(|c| c.start == 0 && c.end == 3));
         let model = &found[0];
         assert!(model.append_space);
@@ -650,7 +646,7 @@ mod tests {
         assert!(complete("/model x\nfoo", 12, &data(), &no_fs).is_empty());
         // Cursor in the middle: only the text before it counts.
         let found = complete("/modxyz", 4, &data(), &no_fs);
-        assert_eq!(values(&found), ["/model", "/models", "/mode"]);
+        assert_eq!(values(&found), ["/model", "/models"]);
         assert_eq!((found[0].start, found[0].end), (0, 4));
         assert!(complete("/nope ", 6, &data(), &no_fs).is_empty());
     }
@@ -680,7 +676,6 @@ mod tests {
             values(&complete("/reasoning ", 11, &data(), &no_fs)),
             ["off", "low", "medium", "high", "max"]
         );
-        assert_eq!(values(&complete("/mode w", 7, &data(), &no_fs)), ["work"]);
         assert_eq!(
             values(&complete("/approvals r", 12, &data(), &no_fs)),
             ["reset"]
@@ -710,7 +705,6 @@ mod tests {
     fn generation_commands_are_saveable_and_documented() {
         for name in [
             "model",
-            "mode",
             "plan",
             "build",
             "reasoning",
@@ -881,7 +875,7 @@ mod tests {
         }
         for name in &handled {
             assert!(
-                known.contains(name),
+                known.contains(name) || REMOVED_COMMANDS.contains(&name.as_str()),
                 "/{name} is handled but not in COMMANDS"
             );
         }

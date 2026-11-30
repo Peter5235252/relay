@@ -257,11 +257,126 @@ pub fn parse() -> Result<Command, ExitCode> {
 /// Pure parse: no stdin reads, no process exit. `stdin_is_terminal` decides
 /// what bare `relay-cli` (no prompt, no subcommand) means.
 pub fn parse_from(args: Vec<String>, stdin_is_terminal: bool) -> Result<Parsed, clap::Error> {
+    let (args, legacy) = take_legacy_mode(args);
     let mut cmd = command();
+    if let Some(value) = &legacy
+        && let Err(message) = parse_interaction(value)
+    {
+        return Err(cmd.error(ErrorKind::ValueValidation, message));
+    }
+    let parsed = parse_clap(&mut cmd, args, stdin_is_terminal)?;
+    let Some(value) = legacy else {
+        return Ok(parsed);
+    };
+    let value = value.trim().to_ascii_lowercase();
+    match parsed {
+        Parsed::Command(command) => match *command {
+            Command::Chat(mut options) => {
+                options.deprecated_mode = Some(value);
+                Ok(Parsed::Command(Box::new(Command::Chat(options))))
+            }
+            Command::Prompt(mut options, prompt) => {
+                options.deprecated_mode = Some(value);
+                Ok(Parsed::Command(Box::new(Command::Prompt(options, prompt))))
+            }
+            _ => Err(cmd.error(
+                ErrorKind::UnknownArgument,
+                "unexpected argument '--mode' for this command",
+            )),
+        },
+        Parsed::StdinPrompt(mut options) => {
+            options.deprecated_mode = Some(value);
+            Ok(Parsed::StdinPrompt(options))
+        }
+    }
+}
+
+/// Pull the deprecated `--mode <chat|work>` / `--mode=<..>` flag out of the
+/// arguments before clap sees them. It is handled outside the clap tree so it
+/// never shows up in `--help` or in generated shell completions. One-release
+/// shim; delete with the other `--mode` handling.
+///
+/// Only option position counts: before the first bare word at the top level,
+/// and after `chat`/`ask` (or an alias) before their first prompt word.
+/// Everything after that is prompt text, and values of value-taking options
+/// (`--instructions "--mode chat"`) are skipped, so neither is touched.
+fn take_legacy_mode(args: Vec<String>) -> (Vec<String>, Option<String>) {
+    let cmd = command();
+    let takes_value_long = |name: &str| {
+        cmd.find_subcommand("chat").is_some_and(|chat| {
+            chat.get_arguments().any(|arg| {
+                arg.get_action().takes_values()
+                    && (arg.get_long() == Some(name)
+                        || arg.get_all_aliases().is_some_and(|a| a.contains(&name)))
+            })
+        })
+    };
+    let takes_value_short = |c: char| {
+        cmd.find_subcommand("chat").is_some_and(|chat| {
+            chat.get_arguments()
+                .any(|arg| arg.get_action().takes_values() && arg.get_short() == Some(c))
+        })
+    };
+    let mut kept = Vec::with_capacity(args.len());
+    let mut value = None;
+    let mut iter = args.into_iter();
+    let mut seen_command = false;
+    while let Some(arg) = iter.next() {
+        if arg == "--mode" {
+            value = Some(iter.next().unwrap_or_default());
+            continue;
+        }
+        if let Some(rest) = arg.strip_prefix("--mode=") {
+            value = Some(rest.to_owned());
+            continue;
+        }
+        let consumes_next = if arg == "--" {
+            kept.push(arg);
+            kept.extend(iter.by_ref());
+            break;
+        } else if let Some(long) = arg.strip_prefix("--") {
+            !long.contains('=') && takes_value_long(long)
+        } else if let Some(shorts) = arg.strip_prefix('-').filter(|s| !s.is_empty()) {
+            let mut consumes = false;
+            for (index, c) in shorts.char_indices() {
+                if takes_value_short(c) {
+                    consumes = index + c.len_utf8() == shorts.len();
+                    break;
+                }
+            }
+            consumes
+        } else {
+            // First bare word: a prompt, another subcommand, or chat/ask.
+            let is_prompt_command = !seen_command
+                && cmd
+                    .find_subcommand(&arg)
+                    .is_some_and(|sub| matches!(sub.get_name(), "chat" | "ask"));
+            if is_prompt_command {
+                seen_command = true;
+                kept.push(arg);
+                continue;
+            }
+            kept.push(arg);
+            kept.extend(iter.by_ref());
+            break;
+        };
+        kept.push(arg);
+        if consumes_next && let Some(next) = iter.next() {
+            kept.push(next);
+        }
+    }
+    (kept, value)
+}
+
+fn parse_clap(
+    cmd: &mut clap::Command,
+    args: Vec<String>,
+    stdin_is_terminal: bool,
+) -> Result<Parsed, clap::Error> {
     let matches =
         cmd.try_get_matches_from_mut(std::iter::once("relay-cli".to_owned()).chain(args))?;
     let cli = Cli::from_arg_matches(&matches)?;
-    resolve(cli, &cmd, stdin_is_terminal)
+    resolve(cli, cmd, stdin_is_terminal)
 }
 
 /// The clap command tree, with the runtime-generated chat help attached.
@@ -363,7 +478,7 @@ fn merge_options(top: ChatOptions, sub: ChatOptions) -> ChatOptions {
         max_output_tokens: sub.max_output_tokens.or(top.max_output_tokens),
         preset: sub.preset.or(top.preset),
         instructions: sub.instructions.or(top.instructions),
-        interaction_mode: sub.interaction_mode.or(top.interaction_mode),
+        deprecated_mode: sub.deprecated_mode.or(top.deprecated_mode),
         agent_mode: sub.agent_mode.or(top.agent_mode),
         approval: sub.approval.or(top.approval),
         yes: sub.yes || top.yes,
@@ -476,12 +591,14 @@ Type `relay-cli help <command>` (or `<command> --help`) for details, for example
 `relay-cli help sessions`.
 
 Chat options (--model, --reasoning, --temperature, --max-output, --preset,
---instructions, --mode, --plan/--build, --approval, --thinking) apply to this
+--instructions, --plan/--build, --approval, --thinking) apply to this
 run only. Add --save to also store them as the defaults, which are shared with
 the desktop app, or use `relay-cli settings set` / `relay-cli model <slug>`. In
 the interactive chat, /model, /approval, /reasoning and the other setting
 commands are per session too; end them with --save (for example
 `/approval all --save`) to keep the change.
+The old --mode chat|work flag is deprecated (Relay is always agentic): `chat`
+acts as --plan for this run and `work` does nothing; both print a warning.
 Use --no-save (alias --ephemeral) on a one-shot prompt to run it without storing
 the conversation. Some providers ignore temperature while reasoning is active,
 matching the desktop app.
@@ -508,7 +625,7 @@ Environment:
   RUST_LOG             Optional tracing filter (default: warn)";
 
 const SETTINGS_KEYS: &str = "\
-Keys: default_model, appearance, agent_mode, tool_approval, interaction_mode,
+Keys: default_model, appearance, agent_mode, tool_approval,
 reasoning, temperature, max_output_tokens, max_agent_iterations (1-200),
 custom_instructions, active_preset_id,
 show_thinking, send_on_enter, ollama_base_url, ollama_model, local_base_url,
@@ -649,13 +766,10 @@ struct ChatArgs {
     /// Attach a file (repeatable)
     #[arg(long, value_name = "PATH")]
     file: Vec<PathBuf>,
-    /// `chat` is web-only; `work` enables file/command/MCP tools
-    #[arg(long, value_name = "chat|work", value_parser = parse_interaction)]
-    mode: Option<String>,
-    /// Read-only Plan mode (Work)
+    /// Read-only Plan mode
     #[arg(long, overrides_with = "build")]
     plan: bool,
-    /// Writable Build mode (Work)
+    /// Writable Build mode
     #[arg(long, overrides_with = "plan")]
     build: bool,
     /// Tool approval: none | non-destructive | all
@@ -714,7 +828,7 @@ impl ChatArgs {
             max_output_tokens: self.max_output,
             preset: self.preset,
             instructions: self.instructions_file.or(self.instructions),
-            interaction_mode: self.mode,
+            deprecated_mode: None,
             agent_mode,
             approval: self.approval,
             yes: self.yes,
@@ -1661,6 +1775,32 @@ mod tests {
         }
     }
 
+    #[test]
+    fn legacy_mode_only_counts_in_option_position() {
+        // Bare prompt: everything after the first word is prompt text.
+        let (options, prompt) = prompt_of(&["how", "does", "git", "--mode", "work"]);
+        assert_eq!(prompt, "how does git --mode work");
+        assert_eq!(options.deprecated_mode, None);
+        let (options, prompt) = prompt_of(&["ask", "how", "--mode", "chat", "works"]);
+        assert_eq!(prompt, "how --mode chat works");
+        assert_eq!(options.deprecated_mode, None);
+        // Option position, before or after chat/ask.
+        let (options, prompt) = prompt_of(&["--mode", "chat", "ask", "hi"]);
+        assert_eq!(prompt, "hi");
+        assert_eq!(options.deprecated_mode.as_deref(), Some("chat"));
+        let (options, prompt) = prompt_of(&["ask", "--mode=chat", "hi"]);
+        assert_eq!(prompt, "hi");
+        assert_eq!(options.deprecated_mode.as_deref(), Some("chat"));
+        // Values of other options are left alone.
+        let (options, prompt) = prompt_of(&["--instructions=--mode chat", "-p", "hi"]);
+        assert_eq!(prompt, "hi");
+        assert_eq!(options.instructions.as_deref(), Some("--mode chat"));
+        assert_eq!(options.deprecated_mode, None);
+        let (options, _) = prompt_of(&["--instructions=--mode", "--mode", "work", "-p", "hi"]);
+        assert_eq!(options.instructions.as_deref(), Some("--mode"));
+        assert_eq!(options.deprecated_mode.as_deref(), Some("work"));
+    }
+
     // MARK: ported tests
 
     #[test]
@@ -1673,7 +1813,7 @@ mod tests {
     fn parses_chat_flags() {
         match parse_tty(&["chat", "--mode", "chat", "--reasoning=high", "--new"]) {
             Command::Chat(options) => {
-                assert_eq!(options.interaction_mode.as_deref(), Some("chat"));
+                assert_eq!(options.deprecated_mode.as_deref(), Some("chat"));
                 assert_eq!(options.reasoning, Some(ReasoningEffort::High));
                 assert!(options.new);
             }

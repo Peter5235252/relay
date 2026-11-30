@@ -86,47 +86,6 @@ impl RelayApp {
                             .child(SharedString::from(transcript_title)),
                     )
                     .child(
-                        h_flex()
-                            .gap_2()
-                            .items_center()
-                            .child(
-                                Button::new("mode-chat")
-                                    .label("Chat")
-                                    .px_4()
-                                    .py_1p5()
-                                    .when(self.settings.interaction_mode == "chat", |b| b.primary())
-                                    .when(self.settings.interaction_mode != "chat", |b| b.outline())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.interaction_mode = "chat".to_owned();
-                                        this.persist_settings();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("mode-work")
-                                    .label("Work")
-                                    .px_4()
-                                    .py_1p5()
-                                    .when(self.settings.interaction_mode == "work", |b| b.primary())
-                                    .when(self.settings.interaction_mode != "work", |b| b.outline())
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.settings.interaction_mode = "work".to_owned();
-                                        this.persist_settings();
-                                        cx.notify();
-                                    })),
-                            )
-                            .child(
-                                Button::new("mode-info")
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(IconName::Info))
-                                    .tooltip(
-                                        "Chat: daily chatting and brainstorming, no tools, no terminal — like ChatGPT. \
-                                         Work: agentic mode with terminal tools, MCP servers, and file operations.",
-                                    ),
-                            ),
-                    )
-                    .child(
                         div()
                             .flex_1()
                             .flex()
@@ -956,7 +915,6 @@ impl RelayApp {
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let bundled_progress = self.bundled_status().progress;
-        let is_chat = self.settings.interaction_mode == "chat";
         let mode = self.settings.agent_mode;
         let approval = self.settings.tool_approval;
         let outline = match mode {
@@ -1134,9 +1092,8 @@ impl RelayApp {
                                 this.attach_files(paths.0.to_vec(), cx);
                             }))
                             .rounded(theme.radius_lg)
-                            .border_1()
-                            .border_color(theme.border)
-                            .when(!is_chat, |this| this.border_2().border_color(outline))
+                            .border_2()
+                            .border_color(outline)
                             .bg(theme.input)
                             .overflow_hidden()
                             .when(self.chat.terminal_open, |this| {
@@ -1323,8 +1280,7 @@ impl RelayApp {
                                             }
                                         },
                                     ))
-                                    .when(!is_chat, |this| {
-                                        this.child(
+                                    .child(
                                             h_flex()
                                                 .gap_2()
                                                 .items_center()
@@ -1387,7 +1343,6 @@ impl RelayApp {
                                                 },
                                             ),
                                     )
-                                    })
                                     .when(!self.pending_attachments.is_empty(), |this| {
                                         let staged: Vec<(usize, relay_core::ContentBlock)> = self
                                             .pending_attachments
@@ -1485,8 +1440,7 @@ impl RelayApp {
                                                     .border_1()
                                                     .border_color(theme.border)
                                                     .bg(theme.background)
-                                                    .when(!is_chat, |this| {
-                                                        this.child(
+                                                    .child(
                                                             Toggle::new("shell-toggle")
                                                                 .icon(
                                                                     Icon::new(IconName::Terminal)
@@ -1508,7 +1462,6 @@ impl RelayApp {
                                                                 .mx_0p5()
                                                                 .bg(theme.border),
                                                         )
-                                                    })
                                                     .child(
                                                         Button::new("attach-image")
                                                             .ghost()

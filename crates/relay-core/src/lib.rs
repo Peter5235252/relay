@@ -54,7 +54,7 @@ pub use settings::{
 };
 pub use tool::{
     AgentMode, McpServerConfig, Tool, ToolApproval, ToolCall, ToolResult, ToolSpec,
-    chat_tool_specs, is_command_nondestructive, is_sensitive_path, should_auto_approve, tool_specs,
+    is_command_nondestructive, is_sensitive_path, should_auto_approve, tool_specs,
 };
 pub use usage::{
     CostEstimate, LongContextPricing, Pricing, TokenRates, Usage, format_tokens,

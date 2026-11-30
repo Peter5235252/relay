@@ -203,8 +203,9 @@ pub struct ChatOptions {
     pub preset: Option<String>,
     /// Custom instructions override.
     pub instructions: Option<String>,
-    /// Interaction mode override (`chat` or `work`).
-    pub interaction_mode: Option<String>,
+    /// Deprecated `--mode chat|work` value (one-release shim): `chat` acts as
+    /// `--plan` for this run, `work` does nothing.
+    pub deprecated_mode: Option<String>,
     /// Plan/Build override.
     pub agent_mode: Option<AgentMode>,
     /// Tool approval policy override.
@@ -527,10 +528,21 @@ fn option_changes(ctx: &CliContext, options: &ChatOptions) -> Result<Vec<Change>
     if let Some(instructions) = &options.instructions {
         changes.push(Change::Instructions(instructions.clone()));
     }
-    if let Some(mode) = &options.interaction_mode {
-        changes.push(Change::InteractionMode(
-            commands::parse_interaction(mode).map_err(CliError::usage)?,
-        ));
+    if let Some(mode) = &options.deprecated_mode {
+        eprintln!(
+            "{}",
+            output::err::dim(&format!(
+                "warning: --mode {mode} is deprecated and will be removed: Relay is always agentic. {}",
+                if mode == "chat" {
+                    "Treating it as --plan for this run; use --plan or --build."
+                } else {
+                    "It has no effect; use --plan or --build."
+                }
+            ))
+        );
+        if mode == "chat" && options.agent_mode.is_none() {
+            changes.push(Change::Agent(AgentMode::Plan));
+        }
     }
     if let Some(mode) = options.agent_mode {
         changes.push(Change::Agent(mode));
@@ -1249,12 +1261,7 @@ async fn run_slash(
                 format_tokens_exact(u64::from(window))
             );
             println!(
-                "Mode: {} · {} · reasoning {} · approval {}",
-                if ctx.settings().interaction_mode == "chat" {
-                    "Chat"
-                } else {
-                    "Work"
-                },
+                "Mode: {} · reasoning {} · approval {}",
                 ctx.settings().agent_mode.label(),
                 if model.reasoning == ReasoningKind::None {
                     "not supported".to_owned()
@@ -1492,16 +1499,8 @@ async fn run_slash(
             }
         }
         "models" => commands::list_models(ctx.settings(), false)?,
-        "mode" => {
-            if rest.is_empty() {
-                println!("{}", ctx.settings().interaction_mode);
-            } else {
-                let mode = commands::parse_interaction(rest)?;
-                ctx.apply_changes(vec![Change::InteractionMode(mode)], save)?;
-                println!("Mode: {}", ctx.settings().interaction_mode);
-                scope_note(save, SESSION_ONLY);
-            }
-        }
+        // Deprecated shim, not in the slash table (see slash::REMOVED_COMMANDS).
+        "mode" => println!("/mode {}", commands::MODE_REMOVED),
         "plan" => {
             ctx.apply_changes(vec![Change::Agent(AgentMode::Plan)], save)?;
             println!("Agent mode: Plan (read-only)");
@@ -1908,7 +1907,6 @@ fn print_settings(ctx: &CliContext, session: &ChatSession) {
         "Context window:   {}",
         format_tokens_exact(u64::from(window))
     );
-    println!("Interaction:      {}", ctx.settings().interaction_mode);
     println!("Agent mode:       {}", ctx.settings().agent_mode.label());
     println!("Tool approval:    {}", ctx.settings().tool_approval.label());
     println!(
@@ -2437,6 +2435,64 @@ mod save_and_exit_tests {
             show_thinking: Some(false),
             ..ChatOptions::default()
         }
+    }
+
+    #[test]
+    fn deprecated_mode_chat_acts_as_plan_for_this_run_only() {
+        let (mut ctx, _runtime) = test_context();
+        ctx.persist(|settings| {
+            settings.agent_mode = AgentMode::Build;
+            Ok(())
+        })
+        .expect("build");
+        let chat = ChatOptions {
+            deprecated_mode: Some("chat".to_owned()),
+            ..ChatOptions::default()
+        };
+        apply_options(&mut ctx, &chat).expect("apply");
+        assert_eq!(ctx.settings().agent_mode, AgentMode::Plan);
+        assert_eq!(stored(&ctx).agent_mode, AgentMode::Build);
+    }
+
+    #[test]
+    fn deprecated_mode_chat_with_save_persists_plan() {
+        let (mut ctx, _runtime) = test_context();
+        ctx.persist(|settings| {
+            settings.agent_mode = AgentMode::Build;
+            Ok(())
+        })
+        .expect("build");
+        let chat = ChatOptions {
+            deprecated_mode: Some("chat".to_owned()),
+            save: true,
+            ..ChatOptions::default()
+        };
+        apply_options(&mut ctx, &chat).expect("apply");
+        assert_eq!(stored(&ctx).agent_mode, AgentMode::Plan);
+    }
+
+    #[test]
+    fn deprecated_mode_work_and_explicit_flags() {
+        let (mut ctx, _runtime) = test_context();
+        ctx.persist(|settings| {
+            settings.agent_mode = AgentMode::Build;
+            Ok(())
+        })
+        .expect("build");
+        let work = ChatOptions {
+            deprecated_mode: Some("work".to_owned()),
+            ..ChatOptions::default()
+        };
+        apply_options(&mut ctx, &work).expect("apply");
+        assert_eq!(ctx.settings().agent_mode, AgentMode::Build);
+        // An explicit --build wins over the deprecated --mode chat.
+        let both = ChatOptions {
+            deprecated_mode: Some("chat".to_owned()),
+            agent_mode: Some(AgentMode::Build),
+            ..ChatOptions::default()
+        };
+        apply_options(&mut ctx, &both).expect("apply");
+        assert_eq!(ctx.settings().agent_mode, AgentMode::Build);
     }
 
     #[test]

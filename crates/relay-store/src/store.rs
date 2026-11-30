@@ -1116,3 +1116,56 @@ fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
 fn timestamp() -> String {
     Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true)
 }
+
+#[cfg(test)]
+mod legacy_settings_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    use relay_core::AgentMode;
+
+    fn put_raw(store: &Store, json: &str) {
+        store
+            .conn()
+            .expect("conn")
+            .execute(
+                "INSERT INTO settings (key, value) VALUES ('app', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![json],
+            )
+            .expect("write raw settings");
+    }
+
+    fn raw(store: &Store) -> String {
+        store
+            .conn()
+            .expect("conn")
+            .query_row("SELECT value FROM settings WHERE key = 'app'", [], |row| {
+                row.get(0)
+            })
+            .expect("read raw settings")
+    }
+
+    #[test]
+    fn saved_chat_mode_loads_as_plan_and_key_disappears_on_save() {
+        let store = Store::open_in_memory(&DatabaseKey::new([0x5a; 32])).expect("store");
+        put_raw(
+            &store,
+            r#"{"agent_mode":"build","interaction_mode":"chat"}"#,
+        );
+        let settings = store.load_settings().expect("load");
+        assert_eq!(settings.agent_mode, AgentMode::Plan);
+        store.save_settings(&settings).expect("save");
+        assert!(!raw(&store).contains("interaction_mode"));
+    }
+
+    #[test]
+    fn saved_work_mode_keeps_agent_mode() {
+        let store = Store::open_in_memory(&DatabaseKey::new([0x5a; 32])).expect("store");
+        put_raw(
+            &store,
+            r#"{"agent_mode":"build","interaction_mode":"work"}"#,
+        );
+        let settings = store.load_settings().expect("load");
+        assert_eq!(settings.agent_mode, AgentMode::Build);
+    }
+}

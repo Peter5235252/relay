@@ -1173,7 +1173,7 @@ impl RelayApp {
             &memories,
         );
         tracing::debug!(
-            mode = %self.settings.interaction_mode,
+            mode = ?self.settings.agent_mode,
             tools = request.tools.len(),
             "generating reply"
         );

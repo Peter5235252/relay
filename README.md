@@ -11,10 +11,10 @@ behind a single interface. The desktop app is built with
   OpenAI-compatible endpoints.
 - Conversation history with full-text search, grouped sidebar.
 - Per-conversation model selection and app-global reasoning effort.
-- Plan/Build agent modes with tool approval policies.
-- Chat and Work modes (being removed in the next release: every conversation
-  becomes agentic, and Plan/Build alone decides what tools can do; see
-  [the plan](docs/always-agentic-plan.md)).
+- Plan/Build agent modes with tool approval policies. Every conversation is
+  agentic; Plan/Build alone decides what tools can do. The old Chat/Work toggle
+  is gone: former Chat mode users start in Plan mode (read-only tools) and can
+  switch to Build.
 - Settings, cross-session memory, custom instructions, and personality presets.
 - Markdown transcript, usage and cost tracking, Markdown export.
 - SQLCipher-encrypted conversation history, local full-text search.
@@ -186,7 +186,7 @@ starts the interactive client. `relay-cli completions <bash|zsh|fish|powershell|
 prints a completion script generated from the command tree.
 
 In the interactive client the setting commands (`/model`, `/plan`, `/build`,
-`/mode`, `/approval`, `/reasoning`, `/temperature`, `/max-output`,
+`/approval`, `/reasoning`, `/temperature`, `/max-output`,
 `/instructions`, `/thinking`, `/preset`) change the current session only. End one
 with `--save` (for example `/approval all --save`) to keep it as the default.
 `/model` always switches the current conversation's model; `sessions model <id>

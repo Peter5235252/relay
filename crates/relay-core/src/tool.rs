@@ -665,12 +665,7 @@ pub struct ToolSpec {
     pub parameters: serde_json::Value,
 }
 
-/// Build the minimal tool specs available in Chat mode (web search only).
-pub fn chat_tool_specs() -> Vec<ToolSpec> {
-    vec![web_search_spec(), fetch_url_spec()]
-}
-
-/// Build the list of tool specs for the given agent mode (Work mode).
+/// Build the list of tool specs for the given agent mode.
 pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec {

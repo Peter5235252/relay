@@ -5,8 +5,8 @@
 
 use relay_core::{
     AppSettings, ChatMessage, ModelSelection, PersonalityPreset, Provider, ReasoningEffort,
-    ReasoningKind, ToolSpec, chat_tool_specs, compose_system_prompt, find_builtin_preset,
-    find_model, fit_history, request_history, tool_specs,
+    ReasoningKind, ToolSpec, compose_system_prompt, find_builtin_preset, find_model, fit_history,
+    request_history, tool_specs,
 };
 use relay_providers::ChatRequest;
 
@@ -43,18 +43,12 @@ pub fn effective_reasoning(settings: &AppSettings, model: &ModelSelection) -> Re
     }
 }
 
-/// Tools exposed for the currently selected interaction mode.
-///
-/// Chat mode is deliberately limited to web access. Work mode adds files,
-/// commands, delegation, and any configured MCP tools.
+/// Tools exposed for the current agent mode (Plan is read-only, Build adds
+/// writes and commands), plus any configured MCP tools.
 pub fn tools_for(settings: &AppSettings) -> Vec<ToolSpec> {
-    if settings.interaction_mode == "chat" {
-        chat_tool_specs()
-    } else {
-        let mut specs = tool_specs(settings.agent_mode);
-        specs.extend(mcp::global_tools());
-        specs
-    }
+    let mut specs = tool_specs(settings.agent_mode);
+    specs.extend(mcp::global_tools());
+    specs
 }
 
 /// Local endpoint used by a selected Ollama or OpenAI-compatible model.
@@ -128,11 +122,7 @@ pub fn prepare_request(
     if model.is_local() {
         system.push_str("\n\nLocal model tool-use rules: Use the provided function/tool calls exactly as specified—do not invent tool call syntax in plain text. Before claiming a file was created/changed, ensure a write tool call succeeded; before claiming contents, ensure read/list tool results show them. For Desktop on localized systems (e.g. Hungarian 'Asztal'), locate it via the home directory reported by the platform (run `echo $HOME` in a POSIX shell or `echo $env:USERPROFILE` in PowerShell, then list_dir) rather than guessing paths. If unsure, inspect first, then act, then verify with a tool.");
     }
-    if settings.interaction_mode == "chat" {
-        system.push_str("\n\nYou have access to web_search and fetch_url tools. Use web_search to find current information on the internet; use fetch_url to read a specific page. Never say you cannot access the internet or live data—use these tools instead.");
-    } else {
-        system.push_str("\n\nYou have access to tools including web_search, fetch_url, file, and terminal operations (when enabled). Use them when needed to obtain current information or perform actions. Never say you cannot access the internet or live data—use web_search instead.");
-    }
+    system.push_str("\n\nYou have access to tools including web_search, fetch_url, file, and terminal operations (when enabled). Use them when needed to obtain current information or perform actions. Never say you cannot access the internet or live data—use web_search instead.");
 
     let system_opt = if system.trim().is_empty() {
         None
@@ -166,20 +156,22 @@ mod tests {
     }
 
     #[test]
-    fn chat_mode_only_exposes_web_tools() {
+    fn build_mode_includes_file_tools() {
         let settings = AppSettings {
-            interaction_mode: "chat".to_owned(),
+            agent_mode: relay_core::AgentMode::Build,
             ..Default::default()
         };
         let names: Vec<_> = tools_for(&settings)
             .into_iter()
             .map(|tool| tool.name)
             .collect();
-        assert_eq!(names, vec!["web_search", "fetch_url"]);
+        for expected in ["web_search", "fetch_url", "read_file", "write_file"] {
+            assert!(names.contains(&expected.to_owned()), "missing {expected}");
+        }
     }
 
     #[test]
-    fn work_plan_mode_omits_write_tools() {
+    fn plan_mode_omits_write_tools() {
         let settings = AppSettings::default();
         let names: Vec<_> = tools_for(&settings)
             .into_iter()
@@ -203,10 +195,7 @@ mod tests {
 
     #[test]
     fn prompt_mentions_web_and_memory() {
-        let settings = AppSettings {
-            interaction_mode: "chat".to_owned(),
-            ..Default::default()
-        };
+        let settings = AppSettings::default();
         let request = prepare_request(
             &settings,
             &model(),

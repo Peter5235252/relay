@@ -720,6 +720,9 @@ fn settings(ctx: &mut CliContext, command: SettingsCommand) -> Result<(), CliErr
         }
         SettingsCommand::Get { key } => {
             let key = canonical_setting_key(&key);
+            if key == "interaction_mode" {
+                return Err(CliError::usage(format!("interaction_mode {MODE_REMOVED}")));
+            }
             let value = serde_json::to_value(ctx.settings()).map_err(|error| error.to_string())?;
             let value = value
                 .get(key)
@@ -784,6 +787,9 @@ fn canonical_setting_key(key: &str) -> &str {
 
 fn set_setting(ctx: &mut CliContext, key: &str, value: &str) -> Result<(), CliError> {
     let key = canonical_setting_key(key);
+    if key == "interaction_mode" {
+        return Err(CliError::usage(format!("interaction_mode {MODE_REMOVED}")));
+    }
     let value = value.trim();
     // Existence checks need the store, so they happen before the closure that
     // is applied to the stored and the effective settings.
@@ -816,7 +822,6 @@ fn apply_setting(settings: &mut AppSettings, key: &str, value: &str) -> Result<(
         "appearance" => settings.appearance = parse_appearance(value)?,
         "agent_mode" => settings.agent_mode = parse_agent_mode(value)?,
         "tool_approval" => settings.tool_approval = parse_approval(value)?,
-        "interaction_mode" => settings.interaction_mode = parse_interaction(value)?,
         "reasoning" => settings.reasoning = parse_reasoning(value)?,
         "temperature" => settings.temperature = parse_temperature(value)?,
         "max_output_tokens" => {
@@ -976,13 +981,10 @@ pub fn parse_approval(value: &str) -> Result<ToolApproval, String> {
     }
 }
 
-pub fn parse_interaction(value: &str) -> Result<String, String> {
-    match value.trim().to_ascii_lowercase().as_str() {
-        "chat" => Ok("chat".to_owned()),
-        "work" => Ok("work".to_owned()),
-        _ => Err("interaction_mode must be chat or work".to_owned()),
-    }
-}
+/// Shown for the removed Chat/Work mode (`/mode`, `settings get/set
+/// interaction_mode`). One-release deprecation shim; delete with the others.
+pub const MODE_REMOVED: &str =
+    "removed: Relay is always agentic; use /plan or /build (or --plan/--build)";
 
 pub fn parse_reasoning(value: &str) -> Result<ReasoningEffort, String> {
     ReasoningEffort::ALL
@@ -1786,7 +1788,6 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
                 "tools": null,
             },
             "settings": {
-                "interaction_mode": ctx.settings().interaction_mode,
                 "agent_mode": ctx.settings().agent_mode,
                 "tool_approval": ctx.settings().tool_approval,
                 "reasoning": ctx.settings().reasoning,
@@ -1824,12 +1825,7 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
         ctx.settings().active_preset_id
     );
     println!(
-        "Mode:         {} · {} · approval {}",
-        if ctx.settings().interaction_mode == "chat" {
-            "Chat"
-        } else {
-            "Work"
-        },
+        "Mode:         {} · approval {}",
         ctx.settings().agent_mode.label(),
         ctx.settings().tool_approval.label()
     );
@@ -1987,6 +1983,15 @@ pub(crate) mod tests {
         assert_eq!(saved.reasoning, AppSettings::default().reasoning);
         assert_eq!(ctx.settings().tool_approval, ToolApproval::All);
         assert_eq!(ctx.settings().max_agent_iterations, 9);
+    }
+
+    #[test]
+    fn interaction_mode_setting_is_removed() {
+        let (mut ctx, _runtime) = test_context();
+        let error = set_setting(&mut ctx, "interaction_mode", "chat").expect_err("removed");
+        assert_eq!(error.kind, ErrorKind::Usage);
+        assert!(error.message.contains("use /plan or /build"), "{error:?}");
+        assert_eq!(stored(&ctx), AppSettings::default());
     }
 
     #[test]
