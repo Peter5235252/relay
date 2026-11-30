@@ -9,11 +9,12 @@ use std::io::{IsTerminal as _, Read as _, Write};
 
 use relay_core::{
     AgentMode, AppSettings, ChatMessage, ContentBlock, ConversationSummary, ModelSelection,
-    Provider, ReasoningEffort, ReasoningKind, Role, ToolApproval, Usage, estimate_tokens,
-    format_tokens_exact,
+    Provider, ReasoningEffort, ReasoningKind, Role, ToolApproval, Usage, format_tokens_exact,
 };
+use relay_engine::turn::attachments::{self, MAX_ATTACHMENTS, PendingAttachments};
+use relay_engine::turn::context::{context_usage, estimate_message_tokens, session_tokens};
+use relay_engine::turn::{self, FinishedTurn, TurnAccumulator, TurnOutcome, TurnUpdate};
 use relay_engine::{agent, bundled, keys, local, mcp, memory, search, streaming};
-use relay_providers::StreamEvent;
 
 use crate::commands::{self, CliContext};
 use crate::error::{CliError, ErrorKind, classify_stream_error};
@@ -252,7 +253,8 @@ struct ChatSession {
     messages: Vec<ChatMessage>,
     yes: bool,
     show_thinking: bool,
-    pending_attachments: Vec<relay_core::ContentBlock>,
+    /// Files waiting to go on the next message.
+    pending_attachments: PendingAttachments,
     /// `--no-save`: nothing about this conversation reaches the store.
     ephemeral: bool,
 }
@@ -356,6 +358,13 @@ pub const NO_SAVE_REPL: &str = "--no-save only applies to one-shot prompts (`rel
 /// Check option combinations that cannot work. Pure, so `args` and `chat`
 /// share it. `interactive` is true when no prompt was given on a terminal.
 pub fn check_options(options: &ChatOptions, interactive: bool) -> Result<(), String> {
+    let attached = options.images.len() + options.files.len();
+    if attached > MAX_ATTACHMENTS {
+        return Err(format!(
+            "too many attachments: {attached} given (--image and --file together allow at most \
+             {MAX_ATTACHMENTS})"
+        ));
+    }
     if options.no_save {
         if options.session.is_some() {
             return Err(
@@ -569,11 +578,16 @@ fn open_session(
     options: &ChatOptions,
     one_shot: bool,
 ) -> Result<ChatSession, CliError> {
+    // `--image` / `--file` ride along on the first message, whether this
+    // starts a conversation or resumes one.
+    let pending_attachments = load_option_attachments(options);
     if !options.new
         && let Some(selector) = &options.session
     {
         let summary = commands::resolve_session(&ctx.store, selector)?;
-        return session_from_summary(ctx, summary, options.model.as_deref());
+        let mut session = session_from_summary(ctx, summary, options.model.as_deref())?;
+        session.pending_attachments = pending_attachments;
+        return Ok(session);
     }
     if !options.new
         && !one_shot
@@ -582,20 +596,15 @@ fn open_session(
             .latest_conversation()
             .map_err(|error| error.to_string())?
     {
-        return session_from_summary(ctx, summary, options.model.as_deref());
+        let mut session = session_from_summary(ctx, summary, options.model.as_deref())?;
+        session.pending_attachments = pending_attachments;
+        return Ok(session);
     }
 
     let slug = options
         .model
         .clone()
         .unwrap_or_else(|| ctx.settings().default_model.clone());
-    let mut pending_attachments = Vec::new();
-    for path in options.images.iter().chain(options.files.iter()) {
-        match read_file_attachment(path) {
-            Ok(block) => pending_attachments.push(block),
-            Err(error) => eprintln!("attachment: {path:?}: {error}"),
-        }
-    }
     Ok(ChatSession {
         conversation_id: None,
         title: "New chat".to_owned(),
@@ -606,6 +615,18 @@ fn open_session(
         pending_attachments,
         ephemeral: one_shot && options.no_save,
     })
+}
+
+/// Read the `--image` / `--file` options. A file that cannot be read is
+/// reported and skipped; the count itself is validated by [`check_options`].
+fn load_option_attachments(options: &ChatOptions) -> PendingAttachments {
+    let mut pending = PendingAttachments::new();
+    for path in options.images.iter().chain(options.files.iter()) {
+        if let Err(error) = pending.add_path(path) {
+            eprintln!("attachment: {path:?}: {error}");
+        }
+    }
+    pending
 }
 
 fn session_from_summary(
@@ -633,7 +654,7 @@ fn session_from_summary(
         messages,
         yes: false,
         show_thinking: ctx.settings().show_thinking,
-        pending_attachments: Vec::new(),
+        pending_attachments: PendingAttachments::new(),
         ephemeral: false,
     })
 }
@@ -756,13 +777,8 @@ async fn send_prompt(
 ) -> Result<TurnReport, CliError> {
     let model = agent::resolve_model(&session.model_slug);
     ensure_model_ready(ctx, &model, session.yes).await?;
-    let pending_attachments = std::mem::take(&mut session.pending_attachments);
-    let mut blocks = Vec::new();
-    if !prompt.trim().is_empty() {
-        blocks.push(relay_core::ContentBlock::text(prompt));
-    }
-    blocks.extend(pending_attachments);
-    record_user_message(ctx, session, relay_core::ChatMessage::user_blocks(blocks))?;
+    let blocks = attachments::user_blocks(prompt, session.pending_attachments.take());
+    record_user_message(ctx, session, ChatMessage::user_blocks(blocks))?;
     Ok(stream_assistant(ctx, session, &model, silent).await?)
 }
 
@@ -792,24 +808,26 @@ fn record_user_message(
 }
 
 /// Add the assistant's reply to the session, and to the store unless the
-/// session is ephemeral.
-fn record_assistant_message(
+/// session is ephemeral. Turns with nothing worth keeping are dropped.
+fn record_finished_turn(
     ctx: &mut CliContext,
     session: &mut ChatSession,
-    message: ChatMessage,
+    finished: FinishedTurn,
 ) -> Result<(), String> {
+    if !finished.should_persist() {
+        return Ok(());
+    }
     if !session.ephemeral
         && let Some(id) = session.conversation_id.clone()
     {
-        ctx.store
-            .append_message(&id, &message)
+        turn::persist_finished_turn(&ctx.store, &id, &finished)
             .map_err(|error| format!("could not save the response: {error}"))?;
-        session.messages.push(message);
+        session.messages.push(finished.message);
         if let Ok(summary) = ctx.store.conversation(&id) {
             session.title = summary.title;
         }
     } else {
-        session.messages.push(message);
+        session.messages.push(finished.message);
     }
     Ok(())
 }
@@ -862,7 +880,8 @@ async fn stream_assistant(
     } = started;
     let mut approvals_open = true;
 
-    let mut message = ChatMessage::assistant(model.slug.clone(), Vec::new(), None);
+    let mut acc = TurnAccumulator::for_model(model);
+    let mut cancelled = false;
     if !silent {
         // Chrome goes to stderr so a piped stdout carries only the answer.
         eprintln!();
@@ -872,14 +891,6 @@ async fn stream_assistant(
             output::err::bold(&format!("Relay · {}", model.name))
         );
     }
-    let mut report = TurnReport {
-        text: String::new(),
-        thinking: String::new(),
-        usage: None,
-        cost: None,
-        error: None,
-        cancelled: false,
-    };
 
     let mut live = Live::new(silent, session.show_thinking);
     // Dropping the spinner clears its line on every exit path, including
@@ -898,28 +909,16 @@ async fn stream_assistant(
                     Ok(event) => event,
                     Err(_) => break,
                 };
-                match event {
-                    StreamEvent::Text(chunk) => {
+                match acc.apply(&event) {
+                    TurnUpdate::Text(chunk) => {
                         spinner.pause();
-                        message.append_text(&chunk);
-                        report.text.push_str(&chunk);
-                        live.text(&chunk);
+                        live.text(chunk);
                     }
-                    StreamEvent::Thinking(chunk) => {
+                    TurnUpdate::Thinking(chunk) => {
                         spinner.pause();
-                        message.append_thinking(&chunk, model.provider.id());
-                        report.thinking.push_str(&chunk);
-                        live.thinking(&chunk);
+                        live.thinking(chunk);
                     }
-                    StreamEvent::Usage(usage) => {
-                        if let Some(existing) = &mut report.usage {
-                            existing.merge_max(usage);
-                        } else {
-                            report.usage = Some(usage);
-                        }
-                        message.usage = report.usage;
-                    }
-                    StreamEvent::ToolCall(call) => {
+                    TurnUpdate::ToolCall(call) => {
                         spinner.pause();
                         live.break_line();
                         if !silent {
@@ -934,37 +933,27 @@ async fn stream_assistant(
                             );
                             spinner.show(&format!("Running {}…", call.name));
                         }
-                        message.blocks.push(ContentBlock::ToolUse {
-                            id: call.id,
-                            name: call.name,
-                            arguments: call.arguments,
-                        });
                     }
-                    StreamEvent::ToolResult { id, name, output } => {
+                    TurnUpdate::ToolResult { name, output, .. } => {
                         spinner.pause();
                         live.break_line();
                         if !silent {
                             eprintln!(
                                 "  {} {}: {}",
                                 output::err::green("✓"),
-                                output::err::cyan(&name),
-                                output::err::dim(&output::truncate(&output, 300))
+                                output::err::cyan(name),
+                                output::err::dim(&output::truncate(output, 300))
                             );
                             spinner.show("Thinking…");
                         }
-                        message.blocks.push(ContentBlock::ToolResult {
-                            id,
-                            output,
-                            is_error: false,
-                        });
                     }
-                    StreamEvent::Notice(message) => {
+                    TurnUpdate::Notice(notice) => {
                         // Shown even in silent mode: the answer is incomplete.
                         spinner.pause();
                         live.break_line();
-                        eprintln!("\n  {}", output::err::red(&message));
+                        eprintln!("\n  {}", output::err::red(notice));
                     }
-                    StreamEvent::Done { .. } => {}
+                    TurnUpdate::Usage(_) | TurnUpdate::Done { .. } => {}
                 }
             }
             approval = approvals.recv(), if approvals_open => {
@@ -973,7 +962,7 @@ async fn stream_assistant(
                         // Never draw while the prompt waits for input.
                         spinner.pause();
                         live.break_line();
-                        let verdict = if report.cancelled {
+                        let verdict = if cancelled {
                             Verdict::Deny
                         } else if ctx.allowances.allows(&request.call) {
                             eprintln!(
@@ -1003,7 +992,7 @@ async fn stream_assistant(
                             Verdict::Deny => spinner.show("Thinking…"),
                             Verdict::Interrupted => {
                                 cancel.cancel();
-                                report.cancelled = true;
+                                cancelled = true;
                                 deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
                                 eprintln!("{}", output::err::dim("cancelled"));
                             }
@@ -1014,12 +1003,12 @@ async fn stream_assistant(
             }
             _ = tick.tick(), if spinner.wanted() => spinner.draw(),
             _ = tokio::signal::ctrl_c() => {
-                if report.cancelled {
+                if cancelled {
                     // Second Ctrl-C: stop waiting for the stream.
                     break;
                 }
                 cancel.cancel();
-                report.cancelled = true;
+                cancelled = true;
                 deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
                 spinner.pause();
                 live.break_line();
@@ -1036,67 +1025,41 @@ async fn stream_assistant(
     }
     spinner.pause();
 
-    if let Some(usage) = report.usage {
-        report.cost = model.estimate_cost(&usage);
-    }
+    let cost = acc.usage().and_then(|usage| model.estimate_cost(&usage));
 
     if !silent {
         live.finish();
 
-        let estimated = session
-            .messages
-            .iter()
-            .map(estimate_message_tokens)
-            .sum::<u64>()
-            + estimate_message_tokens(&message);
-        let used = report
-            .usage
-            .map(|usage| usage.total_tokens())
-            .unwrap_or(estimated);
-        let window = agent::context_window(ctx.settings(), model);
-        let percent = if window > 0 {
-            used as f64 / f64::from(window) * 100.0
-        } else {
-            0.0
+        // The turn is not in `session.messages` yet; chain it on so the meter
+        // and totals include it.
+        let history = || {
+            session
+                .messages
+                .iter()
+                .chain(std::iter::once(acc.message()))
         };
-        let percent_label = format!("{percent:.2}%");
-        let mut total_in = 0u64;
-        let mut total_out = 0u64;
-        for previous in &session.messages {
-            if let Some(usage) = previous.usage {
-                total_in += u64::from(usage.input_tokens);
-                total_out += u64::from(usage.output_tokens);
-            }
-        }
-        if let Some(usage) = report.usage {
-            total_in += u64::from(usage.input_tokens);
-            total_out += u64::from(usage.output_tokens);
-        }
-        let session_tokens = if total_in + total_out > 0 {
-            total_in + total_out
-        } else {
-            estimated
-        };
-        let session_label = if total_in + total_out > 0 {
+        let meter = context_usage(history(), agent::context_window(ctx.settings(), model));
+        let tokens = session_tokens(history());
+        let session_label = if tokens.has_reported() {
             format!(
                 "session {} tokens · {} in / {} out",
-                format_tokens_exact(session_tokens),
-                format_tokens_exact(total_in),
-                format_tokens_exact(total_out)
+                format_tokens_exact(tokens.total()),
+                format_tokens_exact(tokens.input),
+                format_tokens_exact(tokens.output)
             )
         } else {
-            format!("session {} tokens", format_tokens_exact(session_tokens))
+            format!("session {} tokens", format_tokens_exact(tokens.total()))
         };
-        let cost = report
-            .cost
+        let cost_label = cost
             .map(|cost| format!(" · ${cost:.4}"))
             .unwrap_or_default();
         eprintln!(
             "{}",
             output::dim(&format!(
-                "  {} / {} context ({percent_label}) · {session_label}{cost}",
-                format_tokens_exact(used),
-                format_tokens_exact(u64::from(window)),
+                "  {} / {} context ({:.2}%) · {session_label}{cost_label}",
+                format_tokens_exact(meter.used),
+                format_tokens_exact(u64::from(meter.window)),
+                meter.percent,
             ))
         );
         eprintln!();
@@ -1104,7 +1067,7 @@ async fn stream_assistant(
 
     // The caller reports `report.error` once, so errors are not printed twice
     // by the REPL and the top-level dispatcher.
-    let error = if report.cancelled {
+    let error = if cancelled {
         // The stream may never close after a cancel; do not hang on it.
         tokio::time::timeout(CANCEL_GRACE, error_rx.recv())
             .await
@@ -1113,19 +1076,16 @@ async fn stream_assistant(
     } else {
         error_rx.recv().await.ok()
     };
-    if let Some(error) = error
-        && !report.cancelled
-    {
-        message.error = Some(error.clone());
-        report.error = Some(error);
-    }
-
-    let has_content = !message.text().trim().is_empty()
-        || !message.thinking().trim().is_empty()
-        || message.error.is_some();
-    if has_content {
-        record_assistant_message(ctx, session, message)?;
-    }
+    let finished = acc.finish(TurnOutcome { error, cancelled });
+    let report = TurnReport {
+        text: finished.text.clone(),
+        thinking: finished.thinking.clone(),
+        usage: finished.usage,
+        cost,
+        error: finished.error.clone(),
+        cancelled,
+    };
+    record_finished_turn(ctx, session, finished)?;
     Ok(report)
 }
 
@@ -1243,13 +1203,14 @@ async fn run_slash(
             if rest.is_empty() {
                 return Err("Usage: /image <path>".to_owned());
             }
-            match read_file_attachment(std::path::Path::new(rest)) {
-                Ok(block) => {
-                    session.pending_attachments.push(block);
-                    println!("Attached file.");
-                }
-                Err(error) => return Err(error),
-            }
+            session
+                .pending_attachments
+                .add_path(std::path::Path::new(rest))
+                .map_err(|error| error.to_string())?;
+            println!(
+                "Attached file ({} of {MAX_ATTACHMENTS}).",
+                session.pending_attachments.len()
+            );
         }
         "info" | "details" => {
             let model = agent::resolve_model(&session.model_slug);
@@ -1297,7 +1258,7 @@ async fn run_slash(
                 messages: Vec::new(),
                 yes: session.yes,
                 show_thinking: session.show_thinking,
-                pending_attachments: Vec::new(),
+                pending_attachments: PendingAttachments::new(),
                 ephemeral: false,
             };
             println!("New conversation · {}", session.model_slug);
@@ -1663,7 +1624,7 @@ async fn run_slash(
                 messages: Vec::new(),
                 yes: session.yes,
                 show_thinking: session.show_thinking,
-                pending_attachments: Vec::new(),
+                pending_attachments: PendingAttachments::new(),
                 ephemeral: false,
             };
         }
@@ -1685,7 +1646,7 @@ async fn run_slash(
                 messages: Vec::new(),
                 yes: session.yes,
                 show_thinking: session.show_thinking,
-                pending_attachments: Vec::new(),
+                pending_attachments: PendingAttachments::new(),
                 ephemeral: false,
             };
         }
@@ -2087,22 +2048,6 @@ fn render_messages_from(
     out
 }
 
-fn estimate_message_tokens(message: &ChatMessage) -> u64 {
-    let mut tokens = u64::from(estimate_tokens(&message.text())) + 4;
-    for block in &message.blocks {
-        match block {
-            ContentBlock::ToolUse { arguments, .. } => {
-                tokens += u64::from(estimate_tokens(&arguments.to_string()));
-            }
-            ContentBlock::ToolResult { output, .. } => {
-                tokens += u64::from(estimate_tokens(output));
-            }
-            _ => {}
-        }
-    }
-    tokens
-}
-
 // MARK: Local model readiness
 
 /// Ensure a selected model can actually serve a request.
@@ -2326,59 +2271,6 @@ fn spawn_auto_summary(ctx: &CliContext) {
     });
 }
 
-fn read_file_attachment(path: &std::path::Path) -> Result<relay_core::ContentBlock, String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    if bytes.is_empty() {
-        return Err("empty file".to_owned());
-    }
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err("file too large (max 2 MB)".to_owned());
-    }
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "attachment".to_owned());
-    if let Some(media_type) = detect_image_media_type(&bytes, path) {
-        return Ok(relay_core::ContentBlock::image(
-            relay_core::ImageAttachment::from_bytes(media_type, &bytes, Some(name)),
-        ));
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(relay_core::ContentBlock::text(format!(
-            "--- {name} ---\n{text}"
-        ))),
-        Err(_) => Err("unsupported binary file".to_owned()),
-    }
-}
-
-fn detect_image_media_type(bytes: &[u8], path: &std::path::Path) -> Option<String> {
-    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        return Some("image/png".to_owned());
-    }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg".to_owned());
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif".to_owned());
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp".to_owned());
-    }
-    match path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => Some("image/png".to_owned()),
-        Some("jpg") | Some("jpeg") => Some("image/jpeg".to_owned()),
-        Some("gif") => Some("image/gif".to_owned()),
-        Some("webp") => Some("image/webp".to_owned()),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod json_error_tests {
     use super::*;
@@ -2592,6 +2484,23 @@ mod save_and_exit_tests {
         session
     }
 
+    fn finished_reply(text: &str) -> FinishedTurn {
+        let mut acc = TurnAccumulator::new("m", Provider::Anthropic);
+        acc.apply(&relay_providers::StreamEvent::Text(text.to_owned()));
+        acc.finish(TurnOutcome::default())
+    }
+
+    #[test]
+    fn empty_turns_are_not_recorded() {
+        let (mut ctx, _runtime) = test_context();
+        let mut session = ephemeral_session(&ctx, false);
+        record_user_message(&mut ctx, &mut session, ChatMessage::user("hello")).expect("user");
+        let nothing = TurnAccumulator::new("m", Provider::Anthropic).finish(TurnOutcome::default());
+        record_finished_turn(&mut ctx, &mut session, nothing).expect("record");
+        assert_eq!(session.messages.len(), 1);
+        assert_eq!(ctx.store.stats().expect("stats").messages, 1);
+    }
+
     #[test]
     fn no_save_never_touches_the_store() {
         let (mut ctx, _runtime) = test_context();
@@ -2603,8 +2512,7 @@ mod save_and_exit_tests {
             ChatMessage::user_blocks(vec![ContentBlock::text("hello")]),
         )
         .expect("user");
-        let reply = ChatMessage::assistant("m".to_owned(), vec![ContentBlock::text("hi")], None);
-        record_assistant_message(&mut ctx, &mut session, reply).expect("assistant");
+        record_finished_turn(&mut ctx, &mut session, finished_reply("hi")).expect("assistant");
         assert_eq!(session.messages.len(), 2);
         assert!(session.conversation_id.is_none());
         assert!(ctx.store.list_conversations().expect("list").is_empty());
@@ -2622,8 +2530,7 @@ mod save_and_exit_tests {
             ChatMessage::user_blocks(vec![ContentBlock::text("hello")]),
         )
         .expect("user");
-        let reply = ChatMessage::assistant("m".to_owned(), vec![ContentBlock::text("hi")], None);
-        record_assistant_message(&mut ctx, &mut session, reply).expect("assistant");
+        record_finished_turn(&mut ctx, &mut session, finished_reply("hi")).expect("assistant");
         assert!(session.conversation_id.is_some());
         assert_eq!(ctx.store.list_conversations().expect("list").len(), 1);
         assert_eq!(ctx.store.stats().expect("stats").messages, 2);
@@ -2686,5 +2593,104 @@ mod save_and_exit_tests {
         let other = one_shot_outcome(&report(Some("could not save the response: x"), false))
             .expect("other");
         assert_eq!(other.exit_code(), 1);
+    }
+
+    fn attachment_files(count: usize) -> (tempfile::TempDir, Vec<std::path::PathBuf>) {
+        let dir = tempfile::tempdir().expect("dir");
+        let paths = (0..count)
+            .map(|index| {
+                let path = dir.path().join(format!("note{index}.txt"));
+                std::fs::write(&path, format!("note {index}")).expect("write");
+                path
+            })
+            .collect();
+        (dir, paths)
+    }
+
+    #[test]
+    fn attachment_cap_is_enforced_for_options() {
+        let (_dir, paths) = attachment_files(MAX_ATTACHMENTS + 1);
+        let at_cap = ChatOptions {
+            files: paths[..MAX_ATTACHMENTS].to_vec(),
+            ..ChatOptions::default()
+        };
+        assert!(check_options(&at_cap, false).is_ok());
+        // --image and --file count together.
+        let over = ChatOptions {
+            images: paths[..1].to_vec(),
+            files: paths[1..].to_vec(),
+            ..ChatOptions::default()
+        };
+        let error = check_options(&over, false).expect_err("too many");
+        assert!(error.contains("too many attachments"), "{error}");
+        assert!(error.contains('9'), "{error}");
+    }
+
+    #[test]
+    fn new_sessions_attach_option_files_and_skip_unreadable_ones() {
+        let (_dir, mut paths) = attachment_files(2);
+        paths.push(paths[0].with_file_name("missing.txt"));
+        let (ctx, _runtime) = test_context();
+        let session = open_session(
+            &ctx,
+            &ChatOptions {
+                files: paths,
+                ..ChatOptions::default()
+            },
+            true,
+        )
+        .expect("session");
+        assert_eq!(session.pending_attachments.len(), 2);
+    }
+
+    #[test]
+    fn resumed_sessions_keep_option_attachments_for_the_next_message() {
+        let (_dir, paths) = attachment_files(2);
+        let (mut ctx, _runtime) = test_context();
+        let id = ctx
+            .store
+            .create_conversation(&AppSettings::default().default_model)
+            .expect("conversation");
+        let options = ChatOptions {
+            session: Some(id.clone()),
+            images: paths[..1].to_vec(),
+            files: paths[1..].to_vec(),
+            ..ChatOptions::default()
+        };
+        let mut session = open_session(&ctx, &options, true).expect("resume");
+        assert_eq!(session.conversation_id.as_deref(), Some(id.as_str()));
+        assert_eq!(session.pending_attachments.len(), 2);
+
+        // The same holds when the interactive chat resumes the latest session.
+        let latest = open_session(
+            &ctx,
+            &ChatOptions {
+                files: paths.clone(),
+                ..ChatOptions::default()
+            },
+            false,
+        )
+        .expect("latest");
+        assert_eq!(latest.conversation_id.as_deref(), Some(id.as_str()));
+        assert_eq!(latest.pending_attachments.len(), 2);
+
+        // /image shares the cap with the options.
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let (_more_dir, more) = attachment_files(MAX_ATTACHMENTS);
+        let mut results = Vec::new();
+        for path in &more {
+            let line = format!("/image {}", path.display());
+            results.push(runtime.block_on(run_slash(&mut ctx, &mut session, &line)));
+        }
+        let accepted = results.iter().filter(|result| result.is_ok()).count();
+        assert_eq!(accepted, MAX_ATTACHMENTS - 2);
+        let error = results
+            .last()
+            .expect("result")
+            .as_ref()
+            .err()
+            .expect("full");
+        assert!(error.contains("too many attachments"), "{error}");
+        assert_eq!(session.pending_attachments.len(), MAX_ATTACHMENTS);
     }
 }

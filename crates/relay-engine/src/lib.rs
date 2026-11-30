@@ -17,4 +17,5 @@ pub mod mcp;
 pub mod memory;
 pub mod search;
 pub mod streaming;
+pub mod turn;
 pub mod vault;

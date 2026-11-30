@@ -1595,4 +1595,77 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert!(errors[0].contains("boom"));
     }
+
+    #[tokio::test]
+    async fn turn_accumulator_folds_a_scripted_agent_run() {
+        use crate::turn::{TurnAccumulator, TurnOutcome};
+        let (dir, path) = temp_file("accumulate", "file body");
+        let provider = Scripted::new(vec![
+            vec![
+                StreamEvent::Thinking("hmm ".into()),
+                StreamEvent::Thinking("ok".into()),
+                StreamEvent::Text("Reading. ".into()),
+                StreamEvent::Usage(relay_core::Usage::new(10, 2, 0, 0)),
+                StreamEvent::ToolCall(call_with_id(
+                    "c1",
+                    "read_file",
+                    serde_json::json!({"path": path}),
+                )),
+                StreamEvent::ToolCall(call_with_id(
+                    "c2",
+                    "run_command",
+                    serde_json::json!({"command": "true"}),
+                )),
+            ],
+            vec![
+                StreamEvent::Text("Done.".into()),
+                StreamEvent::Usage(relay_core::Usage::new(40, 9, 0, 0)),
+            ],
+        ]);
+        let started = launch(&provider, opts(AgentMode::Build, ToolApproval::None, 8));
+        let (events, errors) = drive(started, |req, _| {
+            // Allow the read, deny the command.
+            let _ = req.respond.send(req.call.name == "read_file");
+        })
+        .await;
+        assert!(errors.is_empty());
+
+        let model = base_request().model;
+        let mut acc = TurnAccumulator::for_model(&model);
+        for event in &events {
+            acc.apply(event);
+        }
+        let turn = acc.finish(TurnOutcome::default());
+        assert_eq!(turn.text, "Reading. Done.");
+        assert_eq!(turn.thinking, "hmm ok");
+        assert_eq!(turn.usage, Some(relay_core::Usage::new(40, 9, 0, 0)));
+        assert!(turn.should_persist());
+        let kinds: Vec<&str> = turn
+            .message
+            .blocks
+            .iter()
+            .map(|block| match block {
+                relay_core::ContentBlock::Text { .. } => "text",
+                relay_core::ContentBlock::Thinking { .. } => "thinking",
+                relay_core::ContentBlock::ToolUse { .. } => "use",
+                relay_core::ContentBlock::ToolResult { .. } => "result",
+                _ => "other",
+            })
+            .collect();
+        assert_eq!(
+            kinds,
+            ["thinking", "text", "use", "use", "result", "result"]
+        );
+        let flags: Vec<bool> = turn
+            .message
+            .blocks
+            .iter()
+            .filter_map(|block| match block {
+                relay_core::ContentBlock::ToolResult { is_error, .. } => Some(*is_error),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(flags, [false, true]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
