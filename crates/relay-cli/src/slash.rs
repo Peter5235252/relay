@@ -727,7 +727,8 @@ mod tests {
     /// help/completion list cannot drift from the dispatcher.
     #[test]
     fn table_matches_run_slash_arms() {
-        let source = include_str!("chat.rs");
+        // Windows checkouts may use CRLF line endings.
+        let source = include_str!("chat.rs").replace("\r\n", "\n");
         let start = source
             .find("async fn run_slash(")
             .expect("run_slash exists");
