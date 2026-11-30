@@ -1,21 +1,36 @@
-//! Command-line parsing and help text.
+//! Command-line parsing and help text, built on clap (derive).
 //!
-//! Relay deliberately avoids a heavyweight argument framework so the CLI
-//! binary stays small and starts instantly.
+//! The clap types in this module only describe the command line. They are
+//! converted into the plain [`Command`] enum that `commands::dispatch` runs, so
+//! the rest of the crate never sees clap.
+//!
+//! A bare prompt (`relay-cli explain this codebase`) is supported through clap's
+//! external-subcommand capture plus [`classify_bare_words`], which separates a
+//! prompt from a mistyped subcommand.
 
+use std::io::{IsTerminal as _, Read as _};
 use std::path::PathBuf;
+use std::process::ExitCode;
 
+use clap::error::ErrorKind;
+use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
+use clap_complete::Shell;
 use relay_core::{AgentMode, ReasoningEffort, ToolApproval};
 
 use crate::chat::ChatOptions;
 
+/// A fully parsed invocation, ready for `commands::dispatch`.
 #[derive(Debug, Clone)]
 pub enum Command {
     Chat(ChatOptions),
     Prompt(ChatOptions, String),
     Sessions(SessionsCommand),
-    Models { json: bool },
-    Model { slug: Option<String> },
+    Models {
+        json: bool,
+    },
+    Model {
+        slug: Option<String>,
+    },
     Settings(SettingsCommand),
     Keys(KeysCommand),
     Presets(PresetsCommand),
@@ -23,14 +38,26 @@ pub enum Command {
     Mcp(McpCommand),
     Bundled(BundledCommand),
     Ollama(OllamaCommand),
-    Web { query: String, json: bool },
-    Fetch { url: String },
+    Web {
+        query: String,
+        json: bool,
+    },
+    Fetch {
+        url: String,
+    },
     Shell,
-    Completions { shell: String },
+    Completions {
+        shell: Shell,
+    },
     Clear,
-    Status { json: bool },
-    About { json: bool },
-    Help(Option<String>),
+    Status {
+        json: bool,
+    },
+    About {
+        json: bool,
+    },
+    /// `help [topic...]`: the path of subcommand names to describe.
+    Help(Vec<String>),
     Version,
 }
 
@@ -185,671 +212,1344 @@ pub enum OllamaCommand {
     Serve,
 }
 
-pub const HELP_MARKER: &str = "\u{1f4d8}HELP\u{1f4d8}";
-pub fn help_text(error: &str) -> Option<&str> {
-    error.strip_prefix(HELP_MARKER)
+// MARK: Entry points
+
+/// What the command line asks for, before stdin is consulted.
+#[derive(Debug, Clone)]
+pub enum Parsed {
+    Command(Box<Command>),
+    /// One-shot whose prompt comes from piped stdin (bare `relay-cli`).
+    StdinPrompt(ChatOptions),
 }
 
-pub fn parse() -> Result<Command, String> {
-    parse_from(std::env::args().skip(1).collect())
-}
-
-pub fn parse_from(args: Vec<String>) -> Result<Command, String> {
-    if args.is_empty() {
-        return Ok(Command::Chat(ChatOptions::default()));
-    }
-    let first = args[0].as_str();
-    match first {
-        "-h" | "--help" => return Ok(Command::Help(None)),
-        "-V" | "--version" => return Ok(Command::Version),
-        _ => {}
-    }
-
-    if first.starts_with('-') {
-        return parse_chat_options(&args);
-    }
-
-    let rest = &args[1..];
-    match first {
-        "chat" | "repl" => parse_chat_options(rest),
-        "ask" | "prompt" | "say" => parse_prompt(rest),
-        "sessions" | "conversations" | "history" => parse_sessions(rest),
-        "models" | "model-list" => Ok(Command::Models {
-            json: has_flag(rest, "--json"),
-        }),
-        "model" => Ok(Command::Model {
-            slug: rest.first().filter(|arg| !arg.starts_with('-')).cloned(),
-        }),
-        "settings" | "config" => parse_settings(rest),
-        "keys" | "key" => parse_keys(rest),
-        "presets" | "preset" => parse_presets(rest),
-        "memory" | "memories" => parse_memory(rest),
-        "mcp" => parse_mcp(rest),
-        "bundled" | "nemotron" => parse_bundled(rest),
-        "ollama" => parse_ollama(rest),
-        "web" | "search" => {
-            let json = has_flag(rest, "--json");
-            let query = positional(rest).join(" ");
-            if query.trim().is_empty() {
-                Err("Usage: relay-cli web <query> [--json]".to_owned())
-            } else {
-                Ok(Command::Web { query, json })
-            }
-        }
-        "fetch" | "url" => match rest.first() {
-            Some(url) => Ok(Command::Fetch { url: url.clone() }),
-            None => Err("Usage: relay-cli fetch <url>".to_owned()),
-        },
-        "shell" | "terminal" => Ok(Command::Shell),
-        "completions" | "completion" => {
-            let shell = rest.first().cloned().unwrap_or_else(|| {
-                if cfg!(windows) {
-                    "powershell".to_owned()
-                } else if cfg!(target_os = "macos") {
-                    "zsh".to_owned()
-                } else {
-                    "bash".to_owned()
+/// Parse `std::env::args`. On a parse error, help, or version request this
+/// prints the message itself and returns the exit code to use.
+pub fn parse() -> Result<Command, ExitCode> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let stdin = std::io::stdin();
+    match parse_from(args, stdin.is_terminal()) {
+        Ok(Parsed::Command(command)) => Ok(*command),
+        Ok(Parsed::StdinPrompt(options)) => {
+            let mut input = String::new();
+            let read = stdin.lock().read_to_string(&mut input);
+            let failure = match read {
+                Ok(_) if !input.trim().is_empty() => return Ok(Command::Prompt(options, input)),
+                Ok(_) => {
+                    "No prompt given. Pipe text on stdin or run `relay-cli \"your question\"`."
+                        .to_owned()
                 }
-            });
-            Ok(Command::Completions { shell })
-        }
-        "clear" | "cls" | "relay-clear" => Ok(Command::Clear),
-        "status" => Ok(Command::Status {
-            json: has_flag(rest, "--json"),
-        }),
-        "about" => Ok(Command::About {
-            json: has_flag(rest, "--json"),
-        }),
-        "help" => Ok(Command::Help(rest.first().cloned())),
-        "version" => Ok(Command::Version),
-        other if other.starts_with('-') => {
-            Err(format!("Unknown option: {other}\n\n{}", main_help()))
-        }
-        _ => {
-            // A bare prompt is the friendliest one-shot form:
-            // `relay-cli explain this codebase`.
-            let prompt = args.join(" ");
-            Ok(Command::Prompt(ChatOptions::default(), prompt))
-        }
-    }
-}
-
-fn parse_chat_options(args: &[String]) -> Result<Command, String> {
-    let (options, prompt) = parse_chat(args)?;
-    match prompt {
-        Some(prompt) if !prompt.trim().is_empty() => Ok(Command::Prompt(options, prompt)),
-        _ => Ok(Command::Chat(options)),
-    }
-}
-
-fn parse_prompt(args: &[String]) -> Result<Command, String> {
-    let (options, prompt) = parse_chat(args)?;
-    match prompt {
-        Some(prompt) if !prompt.trim().is_empty() => Ok(Command::Prompt(options, prompt)),
-        _ => Ok(Command::Prompt(options, String::new())),
-    }
-}
-
-fn parse_chat(args: &[String]) -> Result<(ChatOptions, Option<String>), String> {
-    let mut options = ChatOptions::default();
-    let mut prompt: Vec<String> = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = args[index].as_str();
-        if arg == "--" {
-            prompt.extend(args[index + 1..].iter().cloned());
-            break;
-        }
-        if !arg.starts_with('-') {
-            prompt.extend(args[index..].iter().cloned());
-            break;
-        }
-        let (name, inline) = split_option(arg);
-        let take_value = |index: &mut usize| -> Result<String, String> {
-            if let Some(value) = inline {
-                return Ok(value.to_owned());
+                Err(error) => format!("Could not read the prompt from stdin: {error}"),
+            };
+            if options.json {
+                let _ = crate::output::json(&crate::chat::json_error(&failure, &options));
             }
-            *index += 1;
-            args.get(*index)
-                .cloned()
-                .ok_or_else(|| format!("{name} needs a value"))
+            let error = command().error(ErrorKind::MissingRequiredArgument, failure);
+            let _ = error.print();
+            Err(ExitCode::from(2))
+        }
+        Err(error) => {
+            let _ = error.print();
+            Err(ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2)))
+        }
+    }
+}
+
+/// Pure parse: no stdin reads, no process exit. `stdin_is_terminal` decides
+/// what bare `relay-cli` (no prompt, no subcommand) means.
+pub fn parse_from(args: Vec<String>, stdin_is_terminal: bool) -> Result<Parsed, clap::Error> {
+    let mut cmd = command();
+    let matches =
+        cmd.try_get_matches_from_mut(std::iter::once("relay-cli".to_owned()).chain(args))?;
+    let cli = Cli::from_arg_matches(&matches)?;
+    resolve(cli, &cmd, stdin_is_terminal)
+}
+
+/// The clap command tree, with the runtime-generated chat help attached.
+pub fn command() -> clap::Command {
+    Cli::command().mut_subcommand("chat", |chat| chat.after_help(chat_interactive_help()))
+}
+
+/// Subcommand and alias names that a bare first word might have meant.
+fn known_commands(cmd: &clap::Command) -> Vec<String> {
+    let mut names = Vec::new();
+    for sub in cmd.get_subcommands() {
+        names.push(sub.get_name().to_owned());
+        names.extend(sub.get_all_aliases().map(str::to_owned));
+    }
+    names
+}
+
+fn resolve(cli: Cli, cmd: &clap::Command, stdin_is_terminal: bool) -> Result<Parsed, clap::Error> {
+    let (top_options, top_prompt) = cli.chat.into_parts();
+    let run = |command: Command| Ok(Parsed::Command(Box::new(command)));
+    let Some(sub) = cli.command else {
+        let prompt = join_prompt(top_prompt);
+        return if !prompt.is_empty() {
+            run(Command::Prompt(top_options, prompt))
+        } else if stdin_is_terminal {
+            run(Command::Chat(top_options))
+        } else {
+            Ok(Parsed::StdinPrompt(top_options))
         };
-        match name {
-            "-p" | "--prompt" => {
-                let value = take_value(&mut index)?;
-                prompt.push(value);
-                index += 1;
-            }
-            "--model" | "-m" => {
-                options.model = Some(take_value(&mut index)?);
-                index += 1;
-            }
-            "--session" | "-s" => {
-                let value = take_value(&mut index)?;
-                if value == "new" {
-                    options.new = true;
-                } else {
-                    options.session = Some(value);
-                }
-                index += 1;
-            }
-            "--new" | "-n" => {
-                options.new = true;
-                index += 1;
-            }
-            "--reasoning" | "-r" | "--reasoning-effort" => {
-                let value = take_value(&mut index)?;
-                options.reasoning = Some(parse_reasoning(&value)?);
-                index += 1;
-            }
-            "--temperature" | "--temp" => {
-                let value = take_value(&mut index)?;
-                options.temperature = Some(parse_temperature(&value)?);
-                index += 1;
-            }
-            "--max-output" | "--max-output-tokens" | "--max-tokens" => {
-                let value = take_value(&mut index)?;
-                options.max_output_tokens = Some(parse_max_output_tokens(&value)?);
-                index += 1;
-            }
-            "--preset" | "--personality" => {
-                options.preset = Some(take_value(&mut index)?);
-                index += 1;
-            }
-            "--instructions" | "--custom-instructions" => {
-                options.instructions = Some(take_value(&mut index)?);
-                index += 1;
-            }
-            "--instructions-file" => {
-                let path = take_value(&mut index)?;
-                options.instructions = Some(
-                    std::fs::read_to_string(&path)
-                        .map_err(|error| format!("could not read {path}: {error}"))?,
-                );
-                index += 1;
-            }
-            "--image" | "--attach" => {
-                options
-                    .images
-                    .push(std::path::PathBuf::from(take_value(&mut index)?));
-                index += 1;
-            }
-            "--file" => {
-                options
-                    .files
-                    .push(std::path::PathBuf::from(take_value(&mut index)?));
-                index += 1;
-            }
-            "--mode" => {
-                let value = take_value(&mut index)?;
-                options.interaction_mode = Some(parse_interaction(&value)?);
-                index += 1;
-            }
-            "--plan" => {
-                options.agent_mode = Some(AgentMode::Plan);
-                index += 1;
-            }
-            "--build" => {
-                options.agent_mode = Some(AgentMode::Build);
-                index += 1;
-            }
-            "--approval" | "-a" => {
-                let value = take_value(&mut index)?;
-                options.approval = Some(parse_approval(&value)?);
-                index += 1;
-            }
-            "--yes" | "-y" => {
-                options.yes = true;
-                index += 1;
-            }
-            "--no-editor" => {
-                options.no_editor = true;
-                index += 1;
-            }
-            "--json" => {
-                options.json = true;
-                index += 1;
-            }
-            "--thinking" => {
-                options.show_thinking = Some(true);
-                index += 1;
-            }
-            "--show-thinking" => {
-                options.show_thinking = Some(true);
-                index += 1;
-            }
-            "--no-thinking" | "--hide-thinking" => {
-                options.show_thinking = Some(false);
-                index += 1;
-            }
-            "-h" | "--help" => {
-                return Err(format!("{}{}", HELP_MARKER, chat_help()));
-            }
-            other => return Err(format!("Unknown chat option: {other}\n\n{}", chat_help())),
-        }
-    }
-    let prompt = if prompt.is_empty() {
-        None
-    } else {
-        Some(prompt.join(" "))
     };
-    Ok((options, prompt))
+    match sub {
+        Sub::Chat(chat) => {
+            let (options, mut prompt) = chat.args.into_parts();
+            let mut words = top_prompt;
+            words.append(&mut prompt);
+            words.extend(chat.words);
+            let options = merge_options(top_options, options);
+            let prompt = join_prompt(words);
+            run(if prompt.is_empty() {
+                Command::Chat(options)
+            } else {
+                Command::Prompt(options, prompt)
+            })
+        }
+        Sub::Ask(ask) => {
+            let (options, mut prompt) = ask.args.into_parts();
+            let mut words = top_prompt;
+            words.append(&mut prompt);
+            words.extend(ask.words);
+            run(Command::Prompt(
+                merge_options(top_options, options),
+                join_prompt(words),
+            ))
+        }
+        Sub::External(words) => match classify_bare_words(&words, &known_commands(cmd)) {
+            BareWords::Prompt(text) => {
+                let mut all = top_prompt;
+                all.push(text);
+                run(Command::Prompt(top_options, join_prompt(all)))
+            }
+            BareWords::Typo { word, suggestion } => Err(cmd.clone().error(
+                ErrorKind::InvalidSubcommand,
+                format!(
+                    "Unknown command `{word}`. Did you mean `{suggestion}`? \
+                     To ask the model, quote the prompt or use `relay-cli ask …`"
+                ),
+            )),
+        },
+        other => run(other.into_command()),
+    }
 }
 
-fn parse_sessions(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Sessions(SessionsCommand::List {
-            archived: false,
-            json: false,
-            limit: None,
-        }));
+fn join_prompt(words: Vec<String>) -> String {
+    let joined = words.join(" ");
+    if joined.trim().is_empty() {
+        String::new()
+    } else {
+        joined
+    }
+}
+
+/// Subcommand-level options win over top-level ones; flags OR together and
+/// attachments accumulate.
+fn merge_options(top: ChatOptions, sub: ChatOptions) -> ChatOptions {
+    let mut images = top.images;
+    images.extend(sub.images);
+    let mut files = top.files;
+    files.extend(sub.files);
+    ChatOptions {
+        model: sub.model.or(top.model),
+        session: sub.session.or(top.session),
+        new: sub.new || top.new,
+        reasoning: sub.reasoning.or(top.reasoning),
+        temperature: sub.temperature.or(top.temperature),
+        max_output_tokens: sub.max_output_tokens.or(top.max_output_tokens),
+        preset: sub.preset.or(top.preset),
+        instructions: sub.instructions.or(top.instructions),
+        interaction_mode: sub.interaction_mode.or(top.interaction_mode),
+        agent_mode: sub.agent_mode.or(top.agent_mode),
+        approval: sub.approval.or(top.approval),
+        yes: sub.yes || top.yes,
+        no_editor: sub.no_editor || top.no_editor,
+        json: sub.json || top.json,
+        show_thinking: sub.show_thinking.or(top.show_thinking),
+        images,
+        files,
+    }
+}
+
+// MARK: Bare prompt versus mistyped command
+
+/// What an unrecognised first word (and everything after it) means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BareWords {
+    /// Treat the words as a prompt for the model.
+    Prompt(String),
+    /// Looks like a mistyped subcommand: refuse instead of sending it.
+    Typo { word: String, suggestion: String },
+}
+
+/// Decide whether words that did not match any subcommand are a prompt or a
+/// typo. `known` lists every subcommand and alias.
+///
+/// 1. A single argument containing whitespace is a quoted prompt.
+/// 2. Otherwise a first word of at least 3 characters that is close to a known
+///    command (case-insensitive edit distance 2) is a typo. Words of up to 5
+///    characters (`chat` vs `what`, `shell` vs `hello`) only count when they
+///    are the whole command line and within distance 1, so ordinary sentences
+///    stay prompts.
+/// 3. Everything else is a prompt.
+pub fn classify_bare_words(words: &[String], known: &[String]) -> BareWords {
+    let prompt = || BareWords::Prompt(words.join(" "));
+    let Some(first) = words.first() else {
+        return prompt();
     };
-    let rest = &args[1..];
-    let json = has_flag(rest, "--json");
-    match sub {
-        "list" | "ls" | "recent" => Ok(Command::Sessions(SessionsCommand::List {
-            archived: has_flag(rest, "--archived"),
-            json,
-            limit: option_value(rest, "--limit").and_then(|value| value.parse().ok()),
-        })),
-        "search" | "find" => {
-            let query = positional(rest).join(" ");
-            if query.trim().is_empty() {
-                Err("Usage: relay-cli sessions search <query>".to_owned())
-            } else {
-                Ok(Command::Sessions(SessionsCommand::Search { query, json }))
+    if words.len() == 1 && first.chars().any(char::is_whitespace) {
+        return prompt();
+    }
+    let word = first.to_lowercase();
+    let length = word.chars().count();
+    if length < 3 {
+        return prompt();
+    }
+    let limit = match (length, words.len()) {
+        (..=5, 1) => 1,
+        (..=5, _) => return prompt(),
+        _ => 2,
+    };
+    let best = known
+        .iter()
+        .map(|name| (edit_distance(&word, name), name))
+        .filter(|(distance, _)| *distance <= limit)
+        .min_by_key(|(distance, _)| *distance);
+    match best {
+        Some((_, name)) => BareWords::Typo {
+            word: first.clone(),
+            suggestion: name.clone(),
+        },
+        None => prompt(),
+    }
+}
+
+/// Levenshtein distance over characters.
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut diagonal = row[0];
+        row[0] = i + 1;
+        for (j, cb) in b.iter().enumerate() {
+            let above = row[j + 1];
+            row[j + 1] = (above + 1)
+                .min(row[j] + 1)
+                .min(diagonal + usize::from(ca != *cb));
+            diagonal = above;
+        }
+    }
+    row[b.len()]
+}
+
+// MARK: clap definitions
+
+const MAIN_ABOUT: &str =
+    "Relay CLI — chat with every model, manage your history, and run tools from the terminal.";
+
+const MAIN_USAGE: &str = "relay-cli [OPTIONS] [PROMPT]...\n       relay-cli [OPTIONS] <COMMAND>";
+
+const MAIN_AFTER_HELP: &str = "\
+With no command, `relay-cli` opens an interactive chat on a terminal and reads
+the prompt from stdin when input is piped. Words that are not a command are sent
+to the model as a prompt: `relay-cli explain this codebase`.
+
+Examples:
+  relay-cli \"summarize this repo\"
+  echo \"what does this do?\" | relay-cli --json
+  relay-cli -p \"write a haiku\" --max-output 256 --preset creative
+  relay-cli chat --reasoning high --temperature 0.2
+  relay-cli models
+  relay-cli sessions list
+  relay-cli settings set temperature 0.4
+  relay-cli keys set gemini
+  relay-cli bundled status
+  relay-cli completions zsh > ~/.zfunc/_relay-cli
+
+Type `relay-cli help <command>` (or `<command> --help`) for details, for example
+`relay-cli help sessions`.
+
+Options are saved to the same settings the desktop app uses, so the next run
+keeps them. Use `relay-cli settings set` for a persistent value without a chat.
+Some providers ignore temperature while reasoning is active, matching the
+desktop app.
+
+Environment:
+  RELAY_DATA_DIR       Override the data directory
+  RELAY_MASTER_KEY     Master key for encrypted storage (64 hex chars)
+  RELAY_NO_EDITOR      Any value except 0 disables the line editor (plain input)
+  GEMINI_API_KEY       Fallback for the Gemini key
+  ANTHROPIC_API_KEY    Fallback for the Anthropic key
+  OPENAI_API_KEY       Fallback for the OpenAI key
+  RELAY_LOCAL_API_KEY  Optional bearer token for a local endpoint
+  RUST_LOG             Optional tracing filter (default: warn)";
+
+const SETTINGS_KEYS: &str = "\
+Keys: default_model, appearance, agent_mode, tool_approval, interaction_mode,
+reasoning, temperature, max_output_tokens, max_agent_iterations (1-200),
+custom_instructions, active_preset_id,
+show_thinking, send_on_enter, ollama_base_url, ollama_model, local_base_url,
+local_model, bundled_model_variant, bundled_context_size, mcp_servers (JSON),
+font_family, mono_font_family, font_size, color_preset.
+
+Aliases: max_output, reasoning_effort, instructions, preset, thinking.
+Temperature accepts 0-2; max_output_tokens accepts 0 (model default) through
+1,000,000. Values live in the same settings store as the desktop app.
+
+`relay-cli settings <key> [value]` is shorthand for `get` and `set`.";
+
+/// The settings key list, appended to unknown-setting errors.
+pub fn settings_help() -> &'static str {
+    SETTINGS_KEYS
+}
+
+/// The interactive part of `help chat`: slash commands and editing keys.
+fn chat_interactive_help() -> String {
+    format!(
+        "\
+Interactive commands (Tab completes commands, models, ids and paths):
+{commands}
+Keys (in a terminal): Up/Down and Ctrl-R recall earlier prompts, Alt-Enter
+inserts a newline, pasted multi-line text stays one message. End a line with \\
+to continue it on the next line.
+While Relay is responding, Ctrl+C stops the response and keeps partial text.
+At the prompt, Ctrl+C clears the line (or exits when it is empty); Ctrl+D exits.
+If the line editor misbehaves in your terminal, use --no-editor or set
+RELAY_NO_EDITOR=1 (any value except 0) for plain line input.",
+        commands = crate::slash::help_lines()
+    )
+}
+
+/// What `/help` prints inside the interactive client.
+pub fn chat_help() -> String {
+    format!(
+        "Usage: relay-cli [chat] [options] [prompt...]\n\n{}\n",
+        chat_interactive_help()
+    )
+}
+
+/// Text for `relay-cli help [topic...]`. Aliases resolve like subcommands; an
+/// unknown topic falls back to the main help.
+pub fn help_for(topic: &[String]) -> String {
+    let mut root = command();
+    root.build();
+    let mut current = &root;
+    for word in topic {
+        match current.find_subcommand(word) {
+            Some(sub) => current = sub,
+            None => {
+                current = &root;
+                break;
             }
         }
-        "show" | "view" | "cat" => {
-            let id = positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli sessions show <id>".to_owned())?;
-            Ok(Command::Sessions(SessionsCommand::Show {
-                id,
+    }
+    current.clone().render_long_help().to_string()
+}
+
+#[derive(Parser, Debug)]
+#[command(
+    name = "relay-cli",
+    version,
+    about = MAIN_ABOUT,
+    override_usage = MAIN_USAGE,
+    after_help = MAIN_AFTER_HELP,
+    disable_help_subcommand = true,
+    subcommand_value_name = "COMMAND",
+    subcommand_help_heading = "Commands"
+)]
+struct Cli {
+    #[command(flatten)]
+    chat: ChatArgs,
+    #[command(subcommand)]
+    command: Option<Sub>,
+}
+
+/// Options accepted at the top level, by `chat`, and by `ask`.
+#[derive(Args, Debug, Clone)]
+#[command(next_help_heading = "Chat options")]
+struct ChatArgs {
+    /// Prompt to send (repeatable); same as trailing words
+    #[arg(short = 'p', long = "prompt", value_name = "TEXT")]
+    prompt: Vec<String>,
+    /// Model for this chat
+    #[arg(short, long, value_name = "SLUG")]
+    model: Option<String>,
+    /// Resume a conversation (`new` starts a fresh one)
+    #[arg(short, long, value_name = "ID|last")]
+    session: Option<String>,
+    /// Start a new conversation
+    #[arg(short, long)]
+    new: bool,
+    /// Reasoning effort: off | low | medium | high | max
+    #[arg(
+        short,
+        long,
+        alias = "reasoning-effort",
+        value_name = "LEVEL",
+        value_parser = parse_reasoning
+    )]
+    reasoning: Option<ReasoningEffort>,
+    /// Sampling temperature, 0-2 (like the desktop Settings panel)
+    #[arg(
+        long,
+        alias = "temp",
+        value_name = "0-2",
+        allow_negative_numbers = true,
+        value_parser = parse_temperature
+    )]
+    temperature: Option<f64>,
+    /// Output cap in tokens; 0 uses the model default
+    #[arg(
+        long,
+        aliases = ["max-output-tokens", "max-tokens"],
+        value_name = "TOKENS",
+        value_parser = parse_max_output_tokens
+    )]
+    max_output: Option<u32>,
+    /// Personality preset id
+    #[arg(long, alias = "personality", value_name = "ID")]
+    preset: Option<String>,
+    /// Custom instructions for every conversation
+    #[arg(long, alias = "custom-instructions", value_name = "TEXT")]
+    instructions: Option<String>,
+    /// Read custom instructions from a file
+    #[arg(
+        long,
+        value_name = "FILE",
+        conflicts_with = "instructions",
+        value_parser = read_instructions_file
+    )]
+    instructions_file: Option<String>,
+    /// Attach an image (repeatable)
+    #[arg(long, alias = "attach", value_name = "PATH")]
+    image: Vec<PathBuf>,
+    /// Attach a file (repeatable)
+    #[arg(long, value_name = "PATH")]
+    file: Vec<PathBuf>,
+    /// `chat` is web-only; `work` enables file/command/MCP tools
+    #[arg(long, value_name = "chat|work", value_parser = parse_interaction)]
+    mode: Option<String>,
+    /// Read-only Plan mode (Work)
+    #[arg(long, overrides_with = "build")]
+    plan: bool,
+    /// Writable Build mode (Work)
+    #[arg(long, overrides_with = "plan")]
+    build: bool,
+    /// Tool approval: none | non-destructive | all
+    #[arg(short, long, value_name = "POLICY", value_parser = parse_approval)]
+    approval: Option<ToolApproval>,
+    /// Confirm installs/downloads non-interactively
+    #[arg(short, long)]
+    yes: bool,
+    /// Machine-readable output
+    #[arg(long)]
+    json: bool,
+    /// Plain line input instead of the line editor
+    #[arg(long)]
+    no_editor: bool,
+    /// Show reasoning summaries
+    #[arg(long, alias = "show-thinking", overrides_with = "no_thinking")]
+    thinking: bool,
+    /// Hide reasoning summaries
+    #[arg(long, alias = "hide-thinking", overrides_with = "thinking")]
+    no_thinking: bool,
+}
+
+impl ChatArgs {
+    /// Split into the options handed to the chat code and the `-p` prompts.
+    fn into_parts(self) -> (ChatOptions, Vec<String>) {
+        let (new, session) = match self.session {
+            Some(value) if value == "new" => (true, None),
+            other => (false, other),
+        };
+        let agent_mode = if self.plan {
+            Some(AgentMode::Plan)
+        } else if self.build {
+            Some(AgentMode::Build)
+        } else {
+            None
+        };
+        let show_thinking = if self.thinking {
+            Some(true)
+        } else if self.no_thinking {
+            Some(false)
+        } else {
+            None
+        };
+        let options = ChatOptions {
+            model: self.model,
+            session,
+            new: new || self.new,
+            reasoning: self.reasoning,
+            temperature: self.temperature,
+            max_output_tokens: self.max_output,
+            preset: self.preset,
+            instructions: self.instructions_file.or(self.instructions),
+            interaction_mode: self.mode,
+            agent_mode,
+            approval: self.approval,
+            yes: self.yes,
+            no_editor: self.no_editor,
+            json: self.json,
+            show_thinking,
+            images: self.image,
+            files: self.file,
+        };
+        (options, self.prompt)
+    }
+}
+
+/// Options plus an optional prompt, for `chat` and `ask`.
+#[derive(Args, Debug, Clone)]
+struct PromptArgs {
+    #[command(flatten)]
+    args: ChatArgs,
+    /// Prompt words (everything after the first word is part of the prompt)
+    #[arg(value_name = "PROMPT", trailing_var_arg = true)]
+    words: Vec<String>,
+}
+
+#[derive(Subcommand, Debug)]
+enum Sub {
+    /// Interactive chat; with a prompt, ask once and exit
+    #[command(aliases = ["repl"], override_usage = "relay-cli chat [OPTIONS] [PROMPT]...")]
+    Chat(PromptArgs),
+    /// Ask once and print the answer (reads stdin when no prompt is given)
+    #[command(aliases = ["prompt", "say"], override_usage = "relay-cli ask [OPTIONS] [PROMPT]...")]
+    Ask(PromptArgs),
+    /// List, search, show, new, rename, pin, archive, model, delete, export
+    #[command(aliases = ["conversations", "history"], after_help = "Ids may be full UUIDs or unique prefixes.")]
+    Sessions(SessionsArgs),
+    /// List cloud and local models (ready + installable)
+    #[command(aliases = ["model-list"])]
+    Models(JsonArgs),
+    /// Show or set the default model
+    Model {
+        /// Model slug to make the default
+        slug: Option<String>,
+    },
+    /// Show, get, set, reset preferences
+    #[command(aliases = ["config"], after_help = SETTINGS_KEYS)]
+    Settings(SettingsArgs),
+    /// List, set, or clear API keys (sealed in the OS keyring)
+    #[command(
+        aliases = ["key"],
+        after_help = "Providers: gemini, anthropic, openai, local.\n\
+            Keys are sealed with ChaCha20-Poly1305 and stored in the OS keyring. If no key\n\
+            is passed to `set`, Relay prompts without echoing it. Environment variables are\n\
+            used as a fallback."
+    )]
+    Keys(KeysArgs),
+    /// List, show, use, create, edit, duplicate, delete personalities
+    #[command(
+        aliases = ["preset"],
+        after_help = "Built-in presets are read-only; duplicate one to customize it."
+    )]
+    Presets(PresetsArgs),
+    /// List, add, delete, or summarize cross-session memories
+    #[command(
+        aliases = ["memories"],
+        after_help = "Automatic summaries use a local model only, at most once every 10 hours."
+    )]
+    Memory(MemoryArgs),
+    /// List servers/tools, add/remove servers, call a tool
+    #[command(
+        after_help = "MCP servers use the same stdio configuration stored in Relay settings."
+    )]
+    Mcp(McpArgs),
+    /// Manage bundled Nemotron (status, prepare, path)
+    #[command(
+        aliases = ["nemotron"],
+        after_help = "Downloads are strictly opt-in. `prepare` starts llama-server and keeps it\n\
+            running until Ctrl+C; `prepare --yes` confirms the download non-interactively."
+    )]
+    Bundled(BundledArgs),
+    /// Check Ollama, list or pull models, run the daemon
+    #[command(
+        after_help = "Relay starts `ollama serve` automatically when a local model is selected and\n\
+            the daemon is not already running."
+    )]
+    Ollama(OllamaArgs),
+    /// Search the web (DuckDuckGo, keyless)
+    #[command(aliases = ["search"])]
+    Web {
+        /// Search terms
+        #[arg(required = true, value_name = "QUERY")]
+        query: Vec<String>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Fetch a URL as readable text
+    #[command(aliases = ["url"])]
+    Fetch {
+        /// Page to fetch
+        url: String,
+    },
+    /// Open your shell (same terminal capability as the app)
+    #[command(aliases = ["terminal"])]
+    Shell,
+    /// Print a shell completion script
+    #[command(aliases = ["completion"])]
+    Completions {
+        /// Shell to generate for (default: powershell on Windows, zsh on macOS, bash elsewhere)
+        #[arg(value_enum, ignore_case = true)]
+        shell: Option<ShellArg>,
+    },
+    /// Clear the terminal view (alias: relay-clear)
+    #[command(aliases = ["cls", "relay-clear"])]
+    Clear,
+    /// Connectivity, model, keys, storage, and local runtime status
+    Status(JsonArgs),
+    /// Version, license, privacy guarantees, project URL
+    About(JsonArgs),
+    /// Show help; `help <command>` for details
+    Help {
+        /// Command (and subcommand) to describe
+        #[arg(value_name = "COMMAND")]
+        topic: Vec<String>,
+    },
+    /// Print the version
+    Version,
+    /// Anything else is a prompt, or a mistyped command.
+    #[command(external_subcommand)]
+    External(Vec<String>),
+}
+
+impl Sub {
+    /// Convert every variant that is not a prompt into a [`Command`].
+    fn into_command(self) -> Command {
+        match self {
+            Sub::Chat(_) | Sub::Ask(_) | Sub::External(_) => {
+                unreachable!("prompt-like commands are resolved in `resolve`")
+            }
+            Sub::Sessions(args) => Command::Sessions(args.into_command()),
+            Sub::Models(args) => Command::Models { json: args.json },
+            Sub::Model { slug } => Command::Model { slug },
+            Sub::Settings(args) => Command::Settings(args.into_command()),
+            Sub::Keys(args) => Command::Keys(args.into_command()),
+            Sub::Presets(args) => Command::Presets(args.into_command()),
+            Sub::Memory(args) => Command::Memory(args.into_command()),
+            Sub::Mcp(args) => Command::Mcp(args.into_command()),
+            Sub::Bundled(args) => Command::Bundled(args.into_command()),
+            Sub::Ollama(args) => Command::Ollama(args.into_command()),
+            Sub::Web { query, json } => Command::Web {
+                query: query.join(" "),
                 json,
-                thinking: has_flag(rest, "--thinking"),
-            }))
+            },
+            Sub::Fetch { url } => Command::Fetch { url },
+            Sub::Shell => Command::Shell,
+            Sub::Completions { shell } => Command::Completions {
+                shell: shell.map_or_else(default_shell, Shell::from),
+            },
+            Sub::Clear => Command::Clear,
+            Sub::Status(args) => Command::Status { json: args.json },
+            Sub::About(args) => Command::About { json: args.json },
+            Sub::Help { topic } => Command::Help(topic),
+            Sub::Version => Command::Version,
         }
-        "new" => Ok(Command::Sessions(SessionsCommand::New {
-            model: option_value(rest, "--model"),
-        })),
-        "rename" | "title" => {
-            let parts = positional(rest);
-            if parts.len() < 2 {
-                return Err("Usage: relay-cli sessions rename <id> <new title>".to_owned());
-            }
-            Ok(Command::Sessions(SessionsCommand::Rename {
-                id: parts[0].clone(),
-                title: parts[1..].join(" "),
-            }))
+    }
+}
+
+#[derive(Args, Debug, Clone)]
+struct JsonArgs {
+    /// Machine-readable output
+    #[arg(long)]
+    json: bool,
+}
+
+/// Shell names accepted by `completions` (`pwsh` is an alias of powershell).
+#[derive(ValueEnum, Debug, Clone, Copy)]
+enum ShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    #[value(alias = "pwsh")]
+    Powershell,
+    Elvish,
+}
+
+impl From<ShellArg> for Shell {
+    fn from(shell: ShellArg) -> Self {
+        match shell {
+            ShellArg::Bash => Shell::Bash,
+            ShellArg::Zsh => Shell::Zsh,
+            ShellArg::Fish => Shell::Fish,
+            ShellArg::Powershell => Shell::PowerShell,
+            ShellArg::Elvish => Shell::Elvish,
         }
-        "pin" | "unpin" => Ok(Command::Sessions(SessionsCommand::Pin {
-            id: positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli sessions pin <id>".to_owned())?,
-            pinned: sub == "pin",
-        })),
-        "archive" | "unarchive" => Ok(Command::Sessions(SessionsCommand::Archive {
-            id: positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli sessions archive <id>".to_owned())?,
-            archived: sub == "archive",
-        })),
-        "model" => {
-            let parts = positional(rest);
-            if parts.len() != 2 {
-                return Err("Usage: relay-cli sessions model <id> <model-slug>".to_owned());
+    }
+}
+
+fn default_shell() -> Shell {
+    if cfg!(windows) {
+        Shell::PowerShell
+    } else if cfg!(target_os = "macos") {
+        Shell::Zsh
+    } else {
+        Shell::Bash
+    }
+}
+
+/// Render the completion script for `shell` from the real command tree.
+pub fn completions(shell: Shell) -> String {
+    let mut buffer = Vec::new();
+    clap_complete::generate(shell, &mut command(), "relay-cli", &mut buffer);
+    String::from_utf8_lossy(&buffer).into_owned()
+}
+
+// MARK: sessions
+
+#[derive(Args, Debug)]
+struct SessionsArgs {
+    #[command(subcommand)]
+    sub: Option<SessionsSub>,
+}
+
+#[derive(Subcommand, Debug)]
+enum SessionsSub {
+    /// List conversations (the default)
+    #[command(aliases = ["ls", "recent"])]
+    List {
+        /// Show archived conversations
+        #[arg(long)]
+        archived: bool,
+        /// Show at most this many
+        #[arg(long, value_name = "N")]
+        limit: Option<usize>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search conversation text
+    #[command(aliases = ["find"])]
+    Search {
+        /// Search terms
+        #[arg(required = true, value_name = "QUERY")]
+        query: Vec<String>,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print a conversation
+    #[command(aliases = ["view", "cat"])]
+    Show {
+        /// Conversation id or unique prefix
+        id: String,
+        /// Include reasoning summaries
+        #[arg(long)]
+        thinking: bool,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create an empty conversation
+    New {
+        /// Model for the new conversation
+        #[arg(long, value_name = "SLUG")]
+        model: Option<String>,
+    },
+    /// Rename a conversation
+    #[command(aliases = ["title"])]
+    Rename {
+        /// Conversation id or unique prefix
+        id: String,
+        /// New title
+        #[arg(required = true, value_name = "TITLE")]
+        title: Vec<String>,
+    },
+    /// Pin a conversation
+    Pin {
+        /// Conversation id or unique prefix
+        id: String,
+    },
+    /// Unpin a conversation
+    Unpin {
+        /// Conversation id or unique prefix
+        id: String,
+    },
+    /// Archive a conversation
+    Archive {
+        /// Conversation id or unique prefix
+        id: String,
+    },
+    /// Restore an archived conversation
+    Unarchive {
+        /// Conversation id or unique prefix
+        id: String,
+    },
+    /// Change a conversation's model
+    Model {
+        /// Conversation id or unique prefix
+        id: String,
+        /// Model slug
+        slug: String,
+    },
+    /// Delete conversations (ids, or --all)
+    #[command(aliases = ["rm", "remove"])]
+    Delete {
+        /// Conversation ids or unique prefixes
+        #[arg(required_unless_present = "all", value_name = "ID")]
+        ids: Vec<String>,
+        /// Delete every conversation
+        #[arg(long)]
+        all: bool,
+        /// Skip the confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Delete every conversation
+    #[command(name = "delete-all", aliases = ["clear"])]
+    DeleteAll {
+        /// Skip the confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Export a conversation (or --all) as Markdown
+    #[command(aliases = ["save"])]
+    Export {
+        /// Conversation id or unique prefix
+        #[arg(required_unless_present = "all")]
+        id: Option<String>,
+        /// Export every conversation
+        #[arg(long)]
+        all: bool,
+        /// Write to this file instead of stdout
+        #[arg(long, value_name = "FILE")]
+        output: Option<PathBuf>,
+        /// Copy the export to the clipboard
+        #[arg(long)]
+        copy: bool,
+    },
+}
+
+impl SessionsArgs {
+    fn into_command(self) -> SessionsCommand {
+        match self.sub {
+            None => SessionsCommand::List {
+                archived: false,
+                json: false,
+                limit: None,
+            },
+            Some(SessionsSub::List {
+                archived,
+                limit,
+                json,
+            }) => SessionsCommand::List {
+                archived,
+                json,
+                limit,
+            },
+            Some(SessionsSub::Search { query, json }) => SessionsCommand::Search {
+                query: query.join(" "),
+                json,
+            },
+            Some(SessionsSub::Show { id, thinking, json }) => {
+                SessionsCommand::Show { id, json, thinking }
             }
-            Ok(Command::Sessions(SessionsCommand::Model {
-                id: parts[0].clone(),
-                slug: parts[1].clone(),
-            }))
-        }
-        "delete" | "rm" | "remove" => {
-            let all = has_flag(rest, "--all");
-            let yes = has_flag(rest, "--yes") || has_flag(rest, "-y");
-            let ids = positional(rest);
-            if !all && ids.is_empty() {
-                return Err(
-                    "Usage: relay-cli sessions delete <id...> [--yes] | --all --yes".to_owned(),
-                );
+            Some(SessionsSub::New { model }) => SessionsCommand::New { model },
+            Some(SessionsSub::Rename { id, title }) => SessionsCommand::Rename {
+                id,
+                title: title.join(" "),
+            },
+            Some(SessionsSub::Pin { id }) => SessionsCommand::Pin { id, pinned: true },
+            Some(SessionsSub::Unpin { id }) => SessionsCommand::Pin { id, pinned: false },
+            Some(SessionsSub::Archive { id }) => SessionsCommand::Archive { id, archived: true },
+            Some(SessionsSub::Unarchive { id }) => SessionsCommand::Archive {
+                id,
+                archived: false,
+            },
+            Some(SessionsSub::Model { id, slug }) => SessionsCommand::Model { id, slug },
+            Some(SessionsSub::Delete { ids, all, yes }) => {
+                SessionsCommand::Delete { ids, all, yes }
             }
-            Ok(Command::Sessions(SessionsCommand::Delete { ids, all, yes }))
-        }
-        "delete-all" | "clear" => Ok(Command::Sessions(SessionsCommand::Delete {
-            ids: Vec::new(),
-            all: true,
-            yes: has_flag(rest, "--yes") || has_flag(rest, "-y"),
-        })),
-        "export" | "save" => {
-            let all = has_flag(rest, "--all");
-            let id = positional(rest).first().cloned();
-            if !all && id.is_none() {
-                return Err(
-                    "Usage: relay-cli sessions export <id> [--output file] [--copy] | --all [--output file]"
-                        .to_owned(),
-                );
-            }
-            Ok(Command::Sessions(SessionsCommand::Export {
+            Some(SessionsSub::DeleteAll { yes }) => SessionsCommand::Delete {
+                ids: Vec::new(),
+                all: true,
+                yes,
+            },
+            Some(SessionsSub::Export {
                 id,
                 all,
-                output: option_value(rest, "--output").map(PathBuf::from),
-                copy: has_flag(rest, "--copy"),
-            }))
-        }
-        "help" => Err(format!("{}{}", HELP_MARKER, sessions_help())),
-        other => Err(format!(
-            "Unknown sessions command: {other}\n\n{}",
-            sessions_help()
-        )),
-    }
-}
-
-fn parse_settings(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Settings(SettingsCommand::Show { json: false }));
-    };
-    let rest = &args[1..];
-    if !matches!(
-        sub,
-        "show" | "list" | "get" | "set" | "reset" | "path" | "help"
-    ) {
-        // `relay-cli settings temperature 0.4` is shorthand for set.
-        let value = rest.join(" ");
-        if value.trim().is_empty() {
-            return Ok(Command::Settings(SettingsCommand::Get {
-                key: sub.to_owned(),
-            }));
-        }
-        return Ok(Command::Settings(SettingsCommand::Set {
-            key: sub.to_owned(),
-            value,
-        }));
-    }
-    match sub {
-        "show" | "list" => Ok(Command::Settings(SettingsCommand::Show {
-            json: has_flag(rest, "--json"),
-        })),
-        "get" => Ok(Command::Settings(SettingsCommand::Get {
-            key: rest
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli settings get <key>".to_owned())?,
-        })),
-        "set" => {
-            if rest.len() < 2 {
-                return Err("Usage: relay-cli settings set <key> <value>".to_owned());
-            }
-            Ok(Command::Settings(SettingsCommand::Set {
-                key: rest[0].clone(),
-                value: rest[1..].join(" "),
-            }))
-        }
-        "reset" => Ok(Command::Settings(SettingsCommand::Reset {
-            yes: has_flag(rest, "--yes") || has_flag(rest, "-y"),
-        })),
-        "path" => Ok(Command::Settings(SettingsCommand::Path)),
-        "help" => Err(format!("{}{}", HELP_MARKER, settings_help())),
-        _ => unreachable!(),
-    }
-}
-
-fn parse_keys(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Keys(KeysCommand::List));
-    };
-    let rest = &args[1..];
-    match sub {
-        "list" | "status" | "ls" => Ok(Command::Keys(KeysCommand::List)),
-        "set" => {
-            let provider = rest.first().cloned().ok_or_else(|| {
-                "Usage: relay-cli keys set <gemini|anthropic|openai|local> [key]".to_owned()
-            })?;
-            Ok(Command::Keys(KeysCommand::Set {
-                provider,
-                value: rest.get(1).cloned(),
-            }))
-        }
-        "clear" | "delete" | "remove" => Ok(Command::Keys(KeysCommand::Clear {
-            provider: rest
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli keys clear <provider> [--yes]".to_owned())?,
-            yes: has_flag(rest, "--yes") || has_flag(rest, "-y"),
-        })),
-        "help" => Err(format!("{}{}", HELP_MARKER, keys_help())),
-        other => Err(format!("Unknown keys command: {other}\n\n{}", keys_help())),
-    }
-}
-
-fn parse_presets(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Presets(PresetsCommand::List { json: false }));
-    };
-    let rest = &args[1..];
-    match sub {
-        "list" | "ls" => Ok(Command::Presets(PresetsCommand::List {
-            json: has_flag(rest, "--json"),
-        })),
-        "show" | "cat" => Ok(Command::Presets(PresetsCommand::Show {
-            id: rest
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli presets show <id>".to_owned())?,
-            json: has_flag(rest, "--json"),
-        })),
-        "use" => Ok(Command::Presets(PresetsCommand::Use {
-            id: rest
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli presets use <id>".to_owned())?,
-        })),
-        "create" | "new" => {
-            let parts = positional(rest);
-            if parts.is_empty() {
-                return Err(
-                    "Usage: relay-cli presets create <name> [description] [instructions]"
-                        .to_owned(),
-                );
-            }
-            let instructions = option_value(rest, "--instructions")
-                .or_else(|| {
-                    option_value(rest, "--instructions-file")
-                        .and_then(|path| std::fs::read_to_string(path).ok())
-                })
-                .or_else(|| parts.get(2).cloned())
-                .unwrap_or_default();
-            Ok(Command::Presets(PresetsCommand::Create {
-                name: parts[0].clone(),
-                description: parts.get(1).cloned().unwrap_or_default(),
-                instructions,
-            }))
-        }
-        "edit" | "update" => {
-            let id = positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli presets edit <id> [--name ...] [--description ...] [--instructions ...]".to_owned())?;
-            Ok(Command::Presets(PresetsCommand::Edit {
+                output,
+                copy,
+            }) => SessionsCommand::Export {
                 id,
-                name: option_value(rest, "--name"),
-                description: option_value(rest, "--description"),
-                instructions: option_value(rest, "--instructions").or_else(|| {
-                    option_value(rest, "--instructions-file")
-                        .and_then(|path| std::fs::read_to_string(path).ok())
-                }),
-            }))
+                all,
+                output,
+                copy,
+            },
         }
-        "duplicate" | "copy" => Ok(Command::Presets(PresetsCommand::Duplicate {
-            id: positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli presets duplicate <id> [name]".to_owned())?,
-            name: positional(rest).get(1).cloned(),
-        })),
-        "delete" | "rm" => Ok(Command::Presets(PresetsCommand::Delete {
-            id: positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli presets delete <id> [--yes]".to_owned())?,
-            yes: has_flag(rest, "--yes") || has_flag(rest, "-y"),
-        })),
-        "help" => Err(format!("{}{}", HELP_MARKER, presets_help())),
-        other => Err(format!(
-            "Unknown presets command: {other}\n\n{}",
-            presets_help()
-        )),
     }
 }
 
-fn parse_memory(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Memory(MemoryCommand::List { json: false }));
-    };
-    let rest = &args[1..];
-    match sub {
-        "list" | "ls" => Ok(Command::Memory(MemoryCommand::List {
-            json: has_flag(rest, "--json"),
-        })),
-        "add" | "remember" => {
-            let text = positional(rest).join(" ");
-            if text.trim().is_empty() {
-                Err("Usage: relay-cli memory add <text>".to_owned())
-            } else {
-                Ok(Command::Memory(MemoryCommand::Add { text }))
+// MARK: settings
+
+#[derive(Args, Debug)]
+struct SettingsArgs {
+    #[command(subcommand)]
+    sub: Option<SettingsSub>,
+}
+
+#[derive(Subcommand, Debug)]
+enum SettingsSub {
+    /// Show every setting (the default)
+    #[command(aliases = ["list"])]
+    Show {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one setting
+    Get {
+        /// Setting name
+        key: String,
+    },
+    /// Change one setting
+    Set {
+        /// Setting name
+        key: String,
+        /// New value (several words are joined with spaces)
+        #[arg(required = true, num_args = 1.., allow_hyphen_values = true, value_name = "VALUE")]
+        value: Vec<String>,
+    },
+    /// Restore every setting to its default
+    Reset {
+        /// Skip the confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Print where settings are stored
+    Path,
+    /// `settings <key> [value]` is shorthand for `get` / `set`.
+    #[command(external_subcommand)]
+    External(Vec<String>),
+}
+
+impl SettingsArgs {
+    fn into_command(self) -> SettingsCommand {
+        match self.sub {
+            None => SettingsCommand::Show { json: false },
+            Some(SettingsSub::Show { json }) => SettingsCommand::Show { json },
+            Some(SettingsSub::Get { key }) => SettingsCommand::Get { key },
+            Some(SettingsSub::Set { key, value }) => SettingsCommand::Set {
+                key,
+                value: value.join(" "),
+            },
+            Some(SettingsSub::Reset { yes }) => SettingsCommand::Reset { yes },
+            Some(SettingsSub::Path) => SettingsCommand::Path,
+            Some(SettingsSub::External(mut words)) => {
+                let key = words.remove(0);
+                let value = words.join(" ");
+                if value.trim().is_empty() {
+                    SettingsCommand::Get { key }
+                } else {
+                    SettingsCommand::Set { key, value }
+                }
             }
         }
-        "delete" | "rm" | "forget" => Ok(Command::Memory(MemoryCommand::Delete {
-            id: positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli memory delete <id> [--yes]".to_owned())?,
-            yes: has_flag(rest, "--yes") || has_flag(rest, "-y"),
-        })),
-        "summarize" | "summary" => Ok(Command::Memory(MemoryCommand::Summarize {
-            force: has_flag(rest, "--force") || has_flag(rest, "-f"),
-        })),
-        "help" => Err(format!("{}{}", HELP_MARKER, memory_help())),
-        other => Err(format!(
-            "Unknown memory command: {other}\n\n{}",
-            memory_help()
-        )),
     }
 }
 
-fn parse_mcp(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Mcp(McpCommand::List { json: false }));
-    };
-    let rest = &args[1..];
-    match sub {
-        "list" | "ls" => Ok(Command::Mcp(McpCommand::List {
-            json: has_flag(rest, "--json"),
-        })),
-        "tools" => Ok(Command::Mcp(McpCommand::Tools {
-            json: has_flag(rest, "--json"),
-        })),
-        "call" => {
-            let parts = positional(rest);
-            if parts.is_empty() {
-                return Err("Usage: relay-cli mcp call <tool> [json-arguments]".to_owned());
-            }
-            Ok(Command::Mcp(McpCommand::Call {
-                tool: parts[0].clone(),
-                arguments: parts.get(1).cloned().unwrap_or_else(|| "{}".to_owned()),
-            }))
+// MARK: keys
+
+#[derive(Args, Debug)]
+struct KeysArgs {
+    #[command(subcommand)]
+    sub: Option<KeysSub>,
+}
+
+#[derive(Subcommand, Debug)]
+enum KeysSub {
+    /// Show which providers have keys (the default)
+    #[command(aliases = ["status", "ls"])]
+    List,
+    /// Store a key (prompts without echo when omitted)
+    Set {
+        /// gemini, anthropic, openai, or local
+        provider: String,
+        /// The key itself (avoid: it lands in shell history)
+        key: Option<String>,
+    },
+    /// Remove a stored key
+    #[command(aliases = ["delete", "remove"])]
+    Clear {
+        /// gemini, anthropic, openai, or local
+        provider: String,
+        /// Skip the confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+impl KeysArgs {
+    fn into_command(self) -> KeysCommand {
+        match self.sub {
+            None | Some(KeysSub::List) => KeysCommand::List,
+            Some(KeysSub::Set { provider, key }) => KeysCommand::Set {
+                provider,
+                value: key,
+            },
+            Some(KeysSub::Clear { provider, yes }) => KeysCommand::Clear { provider, yes },
         }
-        "add" => {
-            let parts = positional(rest);
-            if parts.len() < 2 {
-                return Err("Usage: relay-cli mcp add <name> <command> [args...]".to_owned());
-            }
-            let args = rest
-                .iter()
-                .skip_while(|arg| arg.as_str() != "--")
-                .skip(1)
-                .cloned()
-                .collect();
-            Ok(Command::Mcp(McpCommand::Add {
-                name: parts[0].clone(),
-                command: parts[1].clone(),
-                args,
-                env: option_value(rest, "--env")
-                    .map(|value| vec![value])
+    }
+}
+
+// MARK: presets
+
+#[derive(Args, Debug)]
+struct PresetsArgs {
+    #[command(subcommand)]
+    sub: Option<PresetsSub>,
+}
+
+#[derive(Subcommand, Debug)]
+enum PresetsSub {
+    /// List personalities (the default)
+    #[command(aliases = ["ls"])]
+    List {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Print one personality
+    #[command(aliases = ["cat"])]
+    Show {
+        /// Preset id or name
+        id: String,
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Make a personality the active one
+    Use {
+        /// Preset id or name
+        id: String,
+    },
+    /// Create a personality
+    #[command(aliases = ["new"])]
+    Create {
+        /// Display name
+        name: String,
+        /// Short description
+        description: Option<String>,
+        /// Instructions text (or use --instructions / --instructions-file)
+        #[arg(value_name = "INSTRUCTIONS")]
+        body: Option<String>,
+        /// Instructions text
+        #[arg(long, value_name = "TEXT", conflicts_with = "instructions_file")]
+        instructions: Option<String>,
+        /// Read the instructions from a file
+        #[arg(long, value_name = "FILE", value_parser = read_instructions_file)]
+        instructions_file: Option<String>,
+    },
+    /// Change a personality
+    #[command(aliases = ["update"])]
+    Edit {
+        /// Preset id or name
+        id: String,
+        /// New display name
+        #[arg(long)]
+        name: Option<String>,
+        /// New description
+        #[arg(long)]
+        description: Option<String>,
+        /// New instructions text
+        #[arg(long, value_name = "TEXT", conflicts_with = "instructions_file")]
+        instructions: Option<String>,
+        /// Read the new instructions from a file
+        #[arg(long, value_name = "FILE", value_parser = read_instructions_file)]
+        instructions_file: Option<String>,
+    },
+    /// Copy a personality (built-ins are read-only; copy one to customize it)
+    #[command(aliases = ["copy"])]
+    Duplicate {
+        /// Preset id or name
+        id: String,
+        /// Name for the copy
+        name: Option<String>,
+    },
+    /// Delete a personality
+    #[command(aliases = ["rm"])]
+    Delete {
+        /// Preset id or name
+        id: String,
+        /// Skip the confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+}
+
+impl PresetsArgs {
+    fn into_command(self) -> PresetsCommand {
+        match self.sub {
+            None => PresetsCommand::List { json: false },
+            Some(PresetsSub::List { json }) => PresetsCommand::List { json },
+            Some(PresetsSub::Show { id, json }) => PresetsCommand::Show { id, json },
+            Some(PresetsSub::Use { id }) => PresetsCommand::Use { id },
+            Some(PresetsSub::Create {
+                name,
+                description,
+                body,
+                instructions,
+                instructions_file,
+            }) => PresetsCommand::Create {
+                name,
+                description: description.unwrap_or_default(),
+                instructions: instructions
+                    .or(instructions_file)
+                    .or(body)
                     .unwrap_or_default(),
-            }))
+            },
+            Some(PresetsSub::Edit {
+                id,
+                name,
+                description,
+                instructions,
+                instructions_file,
+            }) => PresetsCommand::Edit {
+                id,
+                name,
+                description,
+                instructions: instructions.or(instructions_file),
+            },
+            Some(PresetsSub::Duplicate { id, name }) => PresetsCommand::Duplicate { id, name },
+            Some(PresetsSub::Delete { id, yes }) => PresetsCommand::Delete { id, yes },
         }
-        "remove" | "rm" => Ok(Command::Mcp(McpCommand::Remove {
-            name: positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli mcp remove <name> [--yes]".to_owned())?,
-            yes: has_flag(rest, "--yes") || has_flag(rest, "-y"),
-        })),
-        "reload" => Ok(Command::Mcp(McpCommand::Reload)),
-        "help" => Err(format!("{}{}", HELP_MARKER, mcp_help())),
-        other => Err(format!("Unknown mcp command: {other}\n\n{}", mcp_help())),
     }
 }
 
-fn parse_bundled(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Bundled(BundledCommand::Status { json: false }));
-    };
-    let rest = &args[1..];
-    match sub {
-        "status" => Ok(Command::Bundled(BundledCommand::Status {
-            json: has_flag(rest, "--json"),
-        })),
-        "prepare" | "download" | "start" => {
-            let variant = positional(rest)
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "standard".to_owned());
-            Ok(Command::Bundled(BundledCommand::Prepare {
-                variant,
-                yes: has_flag(rest, "--yes") || has_flag(rest, "-y"),
-            }))
+// MARK: memory
+
+#[derive(Args, Debug)]
+struct MemoryArgs {
+    #[command(subcommand)]
+    sub: Option<MemorySub>,
+}
+
+#[derive(Subcommand, Debug)]
+enum MemorySub {
+    /// List memories (the default)
+    #[command(aliases = ["ls"])]
+    List {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Remember a fact
+    #[command(aliases = ["remember"])]
+    Add {
+        /// Text to remember
+        #[arg(required = true, value_name = "TEXT")]
+        text: Vec<String>,
+    },
+    /// Forget a memory
+    #[command(aliases = ["rm", "forget"])]
+    Delete {
+        /// Memory id
+        id: String,
+        /// Skip the confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Summarize recent conversations into memories
+    #[command(aliases = ["summary"])]
+    Summarize {
+        /// Run even if one ran recently
+        #[arg(short, long)]
+        force: bool,
+    },
+}
+
+impl MemoryArgs {
+    fn into_command(self) -> MemoryCommand {
+        match self.sub {
+            None => MemoryCommand::List { json: false },
+            Some(MemorySub::List { json }) => MemoryCommand::List { json },
+            Some(MemorySub::Add { text }) => MemoryCommand::Add {
+                text: text.join(" "),
+            },
+            Some(MemorySub::Delete { id, yes }) => MemoryCommand::Delete { id, yes },
+            Some(MemorySub::Summarize { force }) => MemoryCommand::Summarize { force },
         }
-        "path" | "where" => Ok(Command::Bundled(BundledCommand::Path)),
-        "help" => Err(format!("{}{}", HELP_MARKER, bundled_help())),
-        other => Err(format!(
-            "Unknown bundled command: {other}\n\n{}",
-            bundled_help()
-        )),
     }
 }
 
-fn parse_ollama(args: &[String]) -> Result<Command, String> {
-    let Some(sub) = args.first().map(String::as_str) else {
-        return Ok(Command::Ollama(OllamaCommand::Status { json: false }));
-    };
-    let rest = &args[1..];
-    match sub {
-        "status" => Ok(Command::Ollama(OllamaCommand::Status {
-            json: has_flag(rest, "--json"),
-        })),
-        "list" | "ls" => Ok(Command::Ollama(OllamaCommand::List {
-            json: has_flag(rest, "--json"),
-        })),
-        "pull" | "install" => Ok(Command::Ollama(OllamaCommand::Pull {
-            tag: positional(rest)
-                .first()
-                .cloned()
-                .ok_or_else(|| "Usage: relay-cli ollama pull <model> [--yes]".to_owned())?,
-            yes: has_flag(rest, "--yes") || has_flag(rest, "-y"),
-        })),
-        "serve" | "start" => Ok(Command::Ollama(OllamaCommand::Serve)),
-        "help" => Err(format!("{}{}", HELP_MARKER, ollama_help())),
-        other => Err(format!(
-            "Unknown ollama command: {other}\n\n{}",
-            ollama_help()
-        )),
+// MARK: mcp
+
+#[derive(Args, Debug)]
+struct McpArgs {
+    #[command(subcommand)]
+    sub: Option<McpSub>,
+}
+
+#[derive(Subcommand, Debug)]
+enum McpSub {
+    /// List configured servers (the default)
+    #[command(aliases = ["ls"])]
+    List {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// List the tools the servers expose
+    Tools {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Call a tool directly
+    Call {
+        /// Tool name, `mcp__<server>__<tool>`
+        tool: String,
+        /// JSON arguments (default `{}`)
+        arguments: Option<String>,
+    },
+    /// Add a stdio server
+    Add {
+        /// Server name
+        name: String,
+        /// Executable to run
+        command: String,
+        /// Environment variable `KEY=VALUE` (repeatable)
+        #[arg(long, value_name = "KEY=VALUE")]
+        env: Vec<String>,
+        /// Arguments for the command, after `--`
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<String>,
+    },
+    /// Remove a server
+    #[command(aliases = ["rm"])]
+    Remove {
+        /// Server name
+        name: String,
+        /// Skip the confirmation prompt
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Restart the configured servers
+    Reload,
+}
+
+impl McpArgs {
+    fn into_command(self) -> McpCommand {
+        match self.sub {
+            None => McpCommand::List { json: false },
+            Some(McpSub::List { json }) => McpCommand::List { json },
+            Some(McpSub::Tools { json }) => McpCommand::Tools { json },
+            Some(McpSub::Call { tool, arguments }) => McpCommand::Call {
+                tool,
+                arguments: arguments.unwrap_or_else(|| "{}".to_owned()),
+            },
+            Some(McpSub::Add {
+                name,
+                command,
+                env,
+                args,
+            }) => McpCommand::Add {
+                name,
+                command,
+                args,
+                env,
+            },
+            Some(McpSub::Remove { name, yes }) => McpCommand::Remove { name, yes },
+            Some(McpSub::Reload) => McpCommand::Reload,
+        }
     }
 }
+
+// MARK: bundled
+
+#[derive(Args, Debug)]
+struct BundledArgs {
+    #[command(subcommand)]
+    sub: Option<BundledSub>,
+}
+
+#[derive(Subcommand, Debug)]
+enum BundledSub {
+    /// Show the bundled runtime state (the default)
+    Status {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download (opt-in) and start the bundled model
+    #[command(aliases = ["download", "start"])]
+    Prepare {
+        /// standard or uncensored
+        #[arg(default_value = "standard")]
+        variant: String,
+        /// Confirm the download non-interactively
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Print the model directory
+    #[command(aliases = ["where"])]
+    Path,
+}
+
+impl BundledArgs {
+    fn into_command(self) -> BundledCommand {
+        match self.sub {
+            None => BundledCommand::Status { json: false },
+            Some(BundledSub::Status { json }) => BundledCommand::Status { json },
+            Some(BundledSub::Prepare { variant, yes }) => BundledCommand::Prepare { variant, yes },
+            Some(BundledSub::Path) => BundledCommand::Path,
+        }
+    }
+}
+
+// MARK: ollama
+
+#[derive(Args, Debug)]
+struct OllamaArgs {
+    #[command(subcommand)]
+    sub: Option<OllamaSub>,
+}
+
+#[derive(Subcommand, Debug)]
+enum OllamaSub {
+    /// Check whether Ollama is running (the default)
+    Status {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// List installed models
+    #[command(aliases = ["ls"])]
+    List {
+        /// Machine-readable output
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download a model
+    #[command(aliases = ["install"])]
+    Pull {
+        /// Model tag, for example `llama3.2`
+        tag: String,
+        /// Confirm the download non-interactively
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Run `ollama serve` until Ctrl+C
+    #[command(aliases = ["start"])]
+    Serve,
+}
+
+impl OllamaArgs {
+    fn into_command(self) -> OllamaCommand {
+        match self.sub {
+            None => OllamaCommand::Status { json: false },
+            Some(OllamaSub::Status { json }) => OllamaCommand::Status { json },
+            Some(OllamaSub::List { json }) => OllamaCommand::List { json },
+            Some(OllamaSub::Pull { tag, yes }) => OllamaCommand::Pull { tag, yes },
+            Some(OllamaSub::Serve) => OllamaCommand::Serve,
+        }
+    }
+}
+
+// MARK: value parsers
 
 fn parse_reasoning(value: &str) -> Result<ReasoningEffort, String> {
     ReasoningEffort::ALL
@@ -898,303 +1598,8 @@ fn parse_approval(value: &str) -> Result<ToolApproval, String> {
     }
 }
 
-fn split_option(arg: &str) -> (&str, Option<&str>) {
-    match arg.split_once('=') {
-        Some((name, value)) => (name, Some(value)),
-        None => (arg, None),
-    }
-}
-
-fn has_flag(args: &[String], flag: &str) -> bool {
-    args.iter().any(|arg| arg == flag)
-}
-
-fn option_value(args: &[String], name: &str) -> Option<String> {
-    for (index, arg) in args.iter().enumerate() {
-        if arg == name {
-            return args.get(index + 1).cloned();
-        }
-        if let Some(value) = arg.strip_prefix(&format!("{name}=")) {
-            return Some(value.to_owned());
-        }
-    }
-    None
-}
-
-fn positional(args: &[String]) -> Vec<String> {
-    let mut values = Vec::new();
-    let mut index = 0;
-    while index < args.len() {
-        let arg = &args[index];
-        if arg == "--" {
-            values.extend(args[index + 1..].iter().cloned());
-            break;
-        }
-        if arg.starts_with('-') {
-            // Skip the value of flags that take one.
-            if matches!(
-                arg.as_str(),
-                "--limit"
-                    | "--model"
-                    | "--output"
-                    | "--instructions"
-                    | "--instructions-file"
-                    | "--name"
-                    | "--description"
-                    | "--env"
-            ) {
-                index += 1;
-            }
-            index += 1;
-            continue;
-        }
-        values.push(arg.clone());
-        index += 1;
-    }
-    values
-}
-
-pub fn main_help() -> &'static str {
-    "\
-Relay CLI — chat with every model, manage your history, and run tools from the terminal.
-
-Usage:
-  relay-cli                               Open an interactive chat
-  relay-cli \"your question\"               Ask once and print the answer
-  relay-cli -p \"question\" --json          Machine-readable one-shot answer
-  relay-cli chat --new                    Start a fresh conversation
-
-Examples:
-  relay-cli \"summarize this repo\"
-  relay-cli chat --reasoning high --temperature 0.2
-  relay-cli -p \"write a haiku\" --max-output 256 --preset creative
-  relay-cli models
-  relay-cli sessions list
-  relay-cli settings set temperature 0.4
-  relay-cli keys set gemini
-  relay-cli bundled status
-  relay-cli clear
-
-Type `relay-cli help <command>` for details, for example `relay-cli help sessions`.
-
-Commands:
-  sessions   list, search, show, new, rename, pin, archive, model, delete, export
-  models     List cloud and local models (ready + installable)
-  model      Show or set the default model
-  settings   Show, get, set, reset preferences
-  keys       List, set, or clear API keys (sealed in the OS keyring)
-  presets    List, show, use, create, edit, duplicate, delete personalities
-  memory     List, add, delete, or summarize cross-session memories
-  mcp        List servers/tools, add/remove servers, call a tool
-  bundled    Manage bundled Nemotron (status, prepare, path)
-  ollama     Check Ollama, list or pull models, run the daemon
-  web        Search the web (DuckDuckGo, keyless)
-  fetch      Fetch a URL as readable text
-  shell      Open your shell (same terminal capability as the app)
-  clear      Clear the terminal view (alias: relay-clear)
-  status     Connectivity, model, keys, storage, and local runtime status
-  about      Version, license, privacy guarantees, project URL
-  help       Show this help; `help <command>` for details
-
-Chat options:
-  -m, --model <slug>        Model for this chat
-  -s, --session <id|last>   Resume a conversation
-  -n, --new                 Start a new conversation
-  -r, --reasoning <level>   off | low | medium | high | max
-      --temperature <0-2>   Sampling temperature (like the desktop Settings panel)
-      --max-output <tokens> Output cap; 0 uses the model default
-      --preset <id>         Personality preset
-      --instructions <text> Custom instructions for every conversation
-      --instructions-file <file>  Read custom instructions from a file
-      --image <path>             Attach an image (repeatable)
-      --mode <chat|work>    Chat is web-only; Work enables file/command/MCP tools
-      --plan / --build      Read-only Plan or writable Build mode (Work)
-  -a, --approval <policy>   none | non-destructive | all
-  -y, --yes                 Confirm installs/downloads non-interactively
-      --json                Machine-readable output
-      --no-editor           Plain line input instead of the line editor
-      --thinking            Show reasoning summaries (--show-thinking)
-      --no-thinking         Hide reasoning summaries (--hide-thinking)
-
-Options are saved to the same settings the desktop app uses, so the next run
-keeps them. Use `relay-cli settings set` for a persistent value without a chat.
-Some providers ignore temperature while reasoning is active, matching the
-desktop app.
-
-Environment:
-  RELAY_DATA_DIR       Override the data directory
-  RELAY_MASTER_KEY     Master key for encrypted storage (64 hex chars)
-  RELAY_NO_EDITOR      Any value except 0 disables the line editor (plain input)
-  RUST_LOG             Optional tracing filter
-"
-}
-
-pub fn chat_help() -> String {
-    format!(
-        "\
-Usage: relay-cli [chat] [options] [prompt...]
-
-Interactive commands (Tab completes commands, models, ids and paths):
-{commands}
-Keys (in a terminal): Up/Down and Ctrl-R recall earlier prompts, Alt-Enter
-inserts a newline, pasted multi-line text stays one message. End a line with \\
-to continue it on the next line.
-While Relay is responding, Ctrl+C stops the response and keeps partial text.
-At the prompt, Ctrl+C clears the line (or exits when it is empty); Ctrl+D exits.
-If the line editor misbehaves in your terminal, use --no-editor or set
-RELAY_NO_EDITOR=1 (any value except 0) for plain line input.
-",
-        commands = crate::slash::help_lines()
-    )
-}
-
-pub fn sessions_help() -> &'static str {
-    "\
-Usage: relay-cli sessions <command>
-
-  list [--archived] [--limit N] [--json]
-  search <query> [--json]
-  show <id> [--thinking] [--json]
-  new [--model <slug>]
-  rename <id> <new title>
-  pin|unpin <id>
-  archive|unarchive <id>
-  model <id> <slug>
-  delete <id...> [--yes] | delete --all [--yes]
-  export <id> [--output file] [--copy] | export --all [--output file]
-
-Ids may be full UUIDs or unique prefixes.
-"
-}
-
-pub fn settings_help() -> &'static str {
-    "\
-Usage: relay-cli settings [show|get|set|reset|path]
-
-  show [--json]
-  get <key>
-  set <key> <value>
-  reset [--yes]
-  path
-
-Keys: default_model, appearance, agent_mode, tool_approval, interaction_mode,
-reasoning, temperature, max_output_tokens, max_agent_iterations (1-200),
-custom_instructions, active_preset_id,
-show_thinking, send_on_enter, ollama_base_url, ollama_model, local_base_url,
-local_model, bundled_model_variant, bundled_context_size, mcp_servers (JSON),
-font_family, mono_font_family, font_size, color_preset.
-
-Aliases: max_output, reasoning_effort, instructions, preset, thinking.
-Temperature accepts 0-2; max_output_tokens accepts 0 (model default) through
-1,000,000. Values live in the same settings store as the desktop app.
-"
-}
-
-pub fn keys_help() -> &'static str {
-    "\
-Usage: relay-cli keys <list|set|clear> [provider] [key]
-
-Providers: gemini, anthropic, openai, local.
-Keys are sealed with ChaCha20-Poly1305 and stored in the OS keyring. If no key
-is passed to `set`, Relay prompts without echoing it. Environment variables are
-used as a fallback.
-"
-}
-
-pub fn presets_help() -> &'static str {
-    "\
-Usage: relay-cli presets <list|show|use|create|edit|duplicate|delete>
-
-  list [--json]
-  show <id> [--json]
-  use <id>
-  create <name> [description] [instructions]
-  edit <id> [--name ...] [--description ...] [--instructions ...|--instructions-file file]
-  duplicate <id> [new name]
-  delete <id> [--yes]
-
-Built-in presets are read-only; duplicate one to customize it.
-"
-}
-
-pub fn memory_help() -> &'static str {
-    "\
-Usage: relay-cli memory <list|add|delete|summarize>
-
-  list [--json]
-  add <text>
-  delete <id> [--yes]
-  summarize [--force]
-
-Automatic summaries use a local model only, at most once every 10 hours.
-"
-}
-
-pub fn mcp_help() -> &'static str {
-    "\
-Usage: relay-cli mcp <list|tools|call|add|remove|reload>
-
-  list [--json]
-  tools [--json]
-  call <mcp__server__tool> [json-arguments]
-  add <name> <command> [-- <args...>] [--env KEY=VALUE]
-  remove <name> [--yes]
-  reload
-
-MCP servers use the same stdio configuration stored in Relay settings.
-"
-}
-
-pub fn bundled_help() -> &'static str {
-    "\
-Usage: relay-cli bundled <status|prepare|path>
-
-  status [--json]
-  prepare [standard|uncensored] [--yes]
-  path
-
-Downloads are strictly opt-in. `prepare` starts llama-server and keeps it
-running until Ctrl+C; `prepare --yes` confirms the download non-interactively.
-"
-}
-
-pub fn ollama_help() -> &'static str {
-    "\
-Usage: relay-cli ollama <status|list|pull|serve>
-
-  status [--json]
-  list [--json]
-  pull <model> [--yes]
-  serve
-
-Relay starts `ollama serve` automatically when a local model is selected and
-the daemon is not already running.
-"
-}
-
-pub fn help_for(topic: &str) -> std::borrow::Cow<'static, str> {
-    match topic {
-        "chat" | "prompt" | "ask" => chat_help().into(),
-        "sessions" | "history" => sessions_help().into(),
-        "settings" | "config" => settings_help().into(),
-        "keys" => keys_help().into(),
-        "presets" => presets_help().into(),
-        "memory" => memory_help().into(),
-        "mcp" => mcp_help().into(),
-        "bundled" => bundled_help().into(),
-        "ollama" => ollama_help().into(),
-        "clear" | "cls" | "relay-clear" => clear_help().into(),
-        _ => main_help().into(),
-    }
-}
-
-pub fn clear_help() -> &'static str {
-    "\
-Usage: relay-cli clear    (also: relay-clear)
-
-Clears the visible screen and scrollback without touching your conversation.
-Inside the interactive chat, /clear does the same and reprints the header.
-"
+fn read_instructions_file(path: &str) -> Result<String, String> {
+    std::fs::read_to_string(path).map_err(|error| format!("could not read {path}: {error}"))
 }
 
 #[cfg(test)]
@@ -1203,26 +1608,39 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn parses_bare_prompt() {
-        let command = parse_from(vec!["hello".to_owned(), "world".to_owned()]).expect("parse");
-        match command {
-            Command::Prompt(_, prompt) => assert_eq!(prompt, "hello world"),
+    fn argv(words: &[&str]) -> Vec<String> {
+        words.iter().map(|word| (*word).to_owned()).collect()
+    }
+
+    fn parse_tty(words: &[&str]) -> Command {
+        match parse_from(argv(words), true).expect("parse") {
+            Parsed::Command(command) => *command,
             other => panic!("unexpected {other:?}"),
         }
     }
 
+    fn parse_err(words: &[&str]) -> clap::Error {
+        parse_from(argv(words), true).expect_err("should fail")
+    }
+
+    fn prompt_of(words: &[&str]) -> (ChatOptions, String) {
+        match parse_tty(words) {
+            Command::Prompt(options, prompt) => (options, prompt),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    // MARK: ported tests
+
+    #[test]
+    fn parses_bare_prompt() {
+        let (_, prompt) = prompt_of(&["hello", "world"]);
+        assert_eq!(prompt, "hello world");
+    }
+
     #[test]
     fn parses_chat_flags() {
-        let command = parse_from(vec![
-            "chat".to_owned(),
-            "--mode".to_owned(),
-            "chat".to_owned(),
-            "--reasoning=high".to_owned(),
-            "--new".to_owned(),
-        ])
-        .expect("parse");
-        match command {
+        match parse_tty(&["chat", "--mode", "chat", "--reasoning=high", "--new"]) {
             Command::Chat(options) => {
                 assert_eq!(options.interaction_mode.as_deref(), Some("chat"));
                 assert_eq!(options.reasoning, Some(ReasoningEffort::High));
@@ -1234,19 +1652,18 @@ mod tests {
 
     #[test]
     fn parses_generation_flags() {
-        let command = parse_from(vec![
-            "chat".to_owned(),
-            "--temperature".to_owned(),
-            "0.25".to_owned(),
-            "--max-output".to_owned(),
-            "512".to_owned(),
-            "--preset".to_owned(),
-            "creative".to_owned(),
-            "--instructions".to_owned(),
-            "Be concise.".to_owned(),
-            "--show-thinking".to_owned(),
-        ])
-        .expect("parse");
+        let command = parse_tty(&[
+            "chat",
+            "--temperature",
+            "0.25",
+            "--max-output",
+            "512",
+            "--preset",
+            "creative",
+            "--instructions",
+            "Be concise.",
+            "--show-thinking",
+        ]);
         match command {
             Command::Chat(options) => {
                 assert_eq!(options.temperature, Some(0.25));
@@ -1261,69 +1678,610 @@ mod tests {
 
     #[test]
     fn parses_prompt_flags_after_prompt() {
-        let command = parse_from(vec![
-            "chat".to_owned(),
-            "-p".to_owned(),
-            "hello world".to_owned(),
-            "--json".to_owned(),
-            "--temperature".to_owned(),
-            "0.2".to_owned(),
-        ])
-        .expect("parse");
-        match command {
-            Command::Prompt(options, prompt) => {
-                assert_eq!(prompt, "hello world");
-                assert!(options.json);
-                assert_eq!(options.temperature, Some(0.2));
-            }
-            other => panic!("unexpected {other:?}"),
-        }
+        let (options, prompt) = prompt_of(&[
+            "chat",
+            "-p",
+            "hello world",
+            "--json",
+            "--temperature",
+            "0.2",
+        ]);
+        assert_eq!(prompt, "hello world");
+        assert!(options.json);
+        assert_eq!(options.temperature, Some(0.2));
     }
 
     #[test]
     fn rejects_invalid_generation_flags() {
-        let temperature = parse_from(vec![
-            "chat".to_owned(),
-            "--temperature".to_owned(),
-            "3".to_owned(),
-        ]);
-        assert!(temperature.is_err());
-
-        let output = parse_from(vec![
-            "chat".to_owned(),
-            "--max-output".to_owned(),
-            "1000001".to_owned(),
-        ]);
-        assert!(output.is_err());
+        assert!(parse_from(argv(&["chat", "--temperature", "3"]), true).is_err());
+        assert!(parse_from(argv(&["chat", "--max-output", "1000001"]), true).is_err());
+        assert!(parse_from(argv(&["chat", "--reasoning", "loud"]), true).is_err());
+        assert!(parse_from(argv(&["chat", "--mode", "nope"]), true).is_err());
+        assert!(parse_from(argv(&["chat", "--approval", "maybe"]), true).is_err());
     }
 
     #[test]
     fn parses_clear_command() {
-        assert!(matches!(
-            parse_from(vec!["clear".to_owned()]).expect("parse"),
-            Command::Clear
-        ));
-        assert!(matches!(
-            parse_from(vec!["relay-clear".to_owned()]).expect("parse"),
-            Command::Clear
-        ));
+        assert!(matches!(parse_tty(&["clear"]), Command::Clear));
+        assert!(matches!(parse_tty(&["relay-clear"]), Command::Clear));
+        assert!(matches!(parse_tty(&["cls"]), Command::Clear));
     }
 
     #[test]
     fn parses_session_delete_all() {
-        let command = parse_from(vec![
-            "sessions".to_owned(),
-            "delete".to_owned(),
-            "--all".to_owned(),
-            "--yes".to_owned(),
-        ])
-        .expect("parse");
-        match command {
+        match parse_tty(&["sessions", "delete", "--all", "--yes"]) {
             Command::Sessions(SessionsCommand::Delete { all, yes, .. }) => {
                 assert!(all);
                 assert!(yes);
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    // MARK: help
+
+    #[test]
+    fn every_subcommand_supports_help() {
+        fn walk(cmd: &clap::Command, path: &mut Vec<String>) {
+            for sub in cmd.get_subcommands() {
+                if sub.get_name() == "help" {
+                    continue;
+                }
+                path.push(sub.get_name().to_owned());
+                for flag in ["--help", "-h"] {
+                    let mut args = path.clone();
+                    args.push(flag.to_owned());
+                    let error = parse_from(args.clone(), true)
+                        .expect_err(&format!("{args:?} should show help"));
+                    assert_eq!(error.kind(), ErrorKind::DisplayHelp, "{args:?}");
+                    assert_eq!(error.exit_code(), 0, "{args:?}");
+                }
+                walk(sub, path);
+                path.pop();
+            }
+        }
+        walk(&command(), &mut Vec::new());
+    }
+
+    #[test]
+    fn the_previously_broken_help_flags_work() {
+        for words in [
+            &["sessions", "--help"][..],
+            &["settings", "--help"],
+            &["models", "--help"],
+            &["status", "--help"],
+            &["history", "-h"],
+            &["settings", "get", "--help"],
+            &["mcp", "add", "--help"],
+        ] {
+            assert_eq!(parse_err(words).kind(), ErrorKind::DisplayHelp, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn version_flag_keeps_its_output() {
+        let error = parse_err(&["--version"]);
+        assert_eq!(error.kind(), ErrorKind::DisplayVersion);
+        assert_eq!(
+            error.to_string().trim(),
+            format!("relay-cli {}", env!("CARGO_PKG_VERSION"))
+        );
+        assert_eq!(parse_err(&["-V"]).kind(), ErrorKind::DisplayVersion);
+        assert!(matches!(parse_tty(&["version"]), Command::Version));
+    }
+
+    #[test]
+    fn help_topics_resolve_aliases_and_fall_back() {
+        let chat = help_for(&argv(&["chat"]));
+        assert!(chat.contains("--temperature"), "{chat}");
+        assert!(chat.contains("--instructions-file"), "{chat}");
+        for command in crate::slash::COMMANDS {
+            assert!(
+                chat.contains(&format!("/{}", command.name)),
+                "{}",
+                command.name
+            );
+        }
+        assert!(help_for(&argv(&["repl"])).contains("/help"));
+        let sessions = help_for(&argv(&["history"]));
+        assert!(sessions.contains("export"), "{sessions}");
+        let nested = help_for(&argv(&["sessions", "list"]));
+        assert!(nested.contains("--limit"), "{nested}");
+        assert!(nested.contains("relay-cli sessions list"), "{nested}");
+        assert_eq!(help_for(&argv(&["no-such-topic"])), help_for(&[]));
+        assert!(matches!(
+            parse_tty(&["help", "sessions", "list"]),
+            Command::Help(topic) if topic == ["sessions", "list"]
+        ));
+    }
+
+    #[test]
+    fn main_help_documents_the_environment() {
+        let help = help_for(&[]);
+        for needle in [
+            "RELAY_DATA_DIR",
+            "RELAY_MASTER_KEY",
+            "RELAY_NO_EDITOR",
+            "RUST_LOG",
+            "GEMINI_API_KEY",
+            "ANTHROPIC_API_KEY",
+            "OPENAI_API_KEY",
+            "RELAY_LOCAL_API_KEY",
+            "Examples:",
+            "sessions",
+        ] {
+            assert!(help.contains(needle), "missing {needle}");
+        }
+        assert!(help_for(&argv(&["settings"])).contains("max_agent_iterations"));
+    }
+
+    // MARK: typos and prompts
+
+    #[test]
+    fn typos_of_subcommands_are_errors_with_a_suggestion() {
+        for (typo, expected) in [
+            ("sesions", "sessions"),
+            ("sesion", "sessions"),
+            ("modles", "models"),
+            ("stauts", "status"),
+            ("Sessions", "sessions"),
+        ] {
+            let error = parse_err(&[typo, "list"]);
+            let message = error.to_string();
+            assert_eq!(error.exit_code(), 2, "{typo}");
+            assert!(
+                message.contains(&format!("Unknown command `{typo}`")),
+                "{message}"
+            );
+            assert!(
+                message.contains(&format!("Did you mean `{expected}`?")),
+                "{message}"
+            );
+            assert!(message.contains("relay-cli ask"), "{message}");
+        }
+    }
+
+    #[test]
+    fn prompts_are_not_mistaken_for_typos() {
+        let (_, prompt) = prompt_of(&["explain", "this", "codebase"]);
+        assert_eq!(prompt, "explain this codebase");
+        let (_, prompt) = prompt_of(&["hello world"]);
+        assert_eq!(prompt, "hello world");
+        let (_, prompt) = prompt_of(&["sesions list please"]);
+        assert_eq!(prompt, "sesions list please");
+        let (_, prompt) = prompt_of(&["hi"]);
+        assert_eq!(prompt, "hi");
+        let (_, prompt) = prompt_of(&["why", "is", "the", "sky", "blue"]);
+        assert_eq!(prompt, "why is the sky blue");
+        let (_, prompt) = prompt_of(&["what", "is", "rust?"]);
+        assert_eq!(prompt, "what is rust?");
+    }
+
+    #[test]
+    fn classify_bare_words_rules() {
+        let known = argv(&["sessions", "models", "status", "ask", "web", "mcp"]);
+        let classify = |words: &[&str]| classify_bare_words(&argv(words), &known);
+        assert_eq!(
+            classify(&["sesions"]),
+            BareWords::Typo {
+                word: "sesions".into(),
+                suggestion: "sessions".into()
+            }
+        );
+        // Distance 3 and short words stay prompts.
+        assert_eq!(classify(&["sess"]), BareWords::Prompt("sess".into()));
+        assert_eq!(classify(&["hi"]), BareWords::Prompt("hi".into()));
+        assert_eq!(classify(&["as"]), BareWords::Prompt("as".into()));
+        // Words of up to five characters need distance 1.
+        assert_eq!(classify(&["why"]), BareWords::Prompt("why".into()));
+        assert_eq!(
+            classify(&["stats"]),
+            BareWords::Typo {
+                word: "stats".into(),
+                suggestion: "status".into()
+            }
+        );
+        assert_eq!(
+            classify(&["modls"]),
+            BareWords::Typo {
+                word: "modls".into(),
+                suggestion: "models".into()
+            }
+        );
+        assert!(matches!(classify(&["wev"]), BareWords::Typo { .. }));
+        // Quoted prompts win even when they start with a typo.
+        assert_eq!(
+            classify(&["modles please"]),
+            BareWords::Prompt("modles please".into())
+        );
+        // Case-insensitive.
+        assert!(matches!(classify(&["STATUS"]), BareWords::Typo { .. }));
+        assert_eq!(classify(&[]), BareWords::Prompt(String::new()));
+    }
+
+    #[test]
+    fn edit_distance_basics() {
+        assert_eq!(edit_distance("", ""), 0);
+        assert_eq!(edit_distance("abc", "abc"), 0);
+        assert_eq!(edit_distance("sesions", "sessions"), 1);
+        assert_eq!(edit_distance("modles", "models"), 2);
+        assert_eq!(edit_distance("kitten", "sitting"), 3);
+    }
+
+    // MARK: values and repeated flags
+
+    #[test]
+    fn mcp_add_accepts_repeated_env_and_trailing_args() {
+        let command = parse_tty(&[
+            "mcp",
+            "add",
+            "files",
+            "npx",
+            "--env",
+            "A=1",
+            "--env=B=2",
+            "--",
+            "-y",
+            "server",
+        ]);
+        match command {
+            Command::Mcp(McpCommand::Add {
+                name,
+                command,
+                args,
+                env,
+            }) => {
+                assert_eq!(name, "files");
+                assert_eq!(command, "npx");
+                assert_eq!(args, ["-y", "server"]);
+                assert_eq!(env, ["A=1", "B=2"]);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bad_limit_is_an_error() {
+        let error = parse_err(&["sessions", "list", "--limit", "abc"]);
+        assert_eq!(error.exit_code(), 2);
+        match parse_tty(&["sessions", "list", "--limit", "5", "--archived", "--json"]) {
+            Command::Sessions(SessionsCommand::List {
+                archived,
+                json,
+                limit,
+            }) => {
+                assert!(archived && json);
+                assert_eq!(limit, Some(5));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_instructions_file_is_an_error() {
+        let missing = "/nonexistent-relay-dir/instructions.txt";
+        assert!(
+            parse_from(
+                argv(&["presets", "create", "x", "--instructions-file", missing]),
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            parse_from(
+                argv(&["presets", "edit", "x", "--instructions-file", missing]),
+                true
+            )
+            .is_err()
+        );
+        assert!(parse_from(argv(&["chat", "--instructions-file", missing]), true).is_err());
+    }
+
+    #[test]
+    fn instructions_file_is_read() {
+        let path = std::env::temp_dir().join(format!("relay-args-{}.txt", std::process::id()));
+        std::fs::write(&path, "Be brief.").expect("write");
+        let path_text = path.to_string_lossy().into_owned();
+        match parse_tty(&[
+            "presets",
+            "create",
+            "Terse",
+            "desc",
+            "--instructions-file",
+            &path_text,
+        ]) {
+            Command::Presets(PresetsCommand::Create {
+                name,
+                description,
+                instructions,
+            }) => {
+                assert_eq!(name, "Terse");
+                assert_eq!(description, "desc");
+                assert_eq!(instructions, "Be brief.");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let (options, _) = prompt_of(&["-p", "hi", "--instructions-file", &path_text]);
+        assert_eq!(options.instructions.as_deref(), Some("Be brief."));
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn presets_create_positional_instructions() {
+        match parse_tty(&["presets", "new", "Name", "Desc", "Body text"]) {
+            Command::Presets(PresetsCommand::Create { instructions, .. }) => {
+                assert_eq!(instructions, "Body text");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn settings_shorthand_and_subcommands() {
+        assert!(matches!(
+            parse_tty(&["settings"]),
+            Command::Settings(SettingsCommand::Show { json: false })
+        ));
+        match parse_tty(&["config", "temperature"]) {
+            Command::Settings(SettingsCommand::Get { key }) => assert_eq!(key, "temperature"),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_tty(&["settings", "temperature", "0.4"]) {
+            Command::Settings(SettingsCommand::Set { key, value }) => {
+                assert_eq!((key.as_str(), value.as_str()), ("temperature", "0.4"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_tty(&["settings", "set", "instructions", "be", "very", "brief"]) {
+            Command::Settings(SettingsCommand::Set { key, value }) => {
+                assert_eq!(key, "instructions");
+                assert_eq!(value, "be very brief");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(parse_from(argv(&["settings", "set", "temperature"]), true).is_err());
+    }
+
+    #[test]
+    fn aliases_still_resolve() {
+        for (alias, expect) in [
+            ("conversations", "sessions"),
+            ("history", "sessions"),
+            ("model-list", "models"),
+            ("key", "keys"),
+            ("preset", "presets"),
+            ("memories", "memory"),
+            ("nemotron", "bundled"),
+            ("search", "web"),
+            ("url", "fetch"),
+            ("terminal", "shell"),
+            ("completion", "completions"),
+            ("repl", "chat"),
+            ("prompt", "ask"),
+            ("say", "ask"),
+        ] {
+            let cmd = command();
+            let found = cmd.find_subcommand(alias).expect(alias);
+            assert_eq!(found.get_name(), expect);
+        }
+        assert!(matches!(
+            parse_tty(&["sessions", "rm", "abc"]),
+            Command::Sessions(SessionsCommand::Delete { .. })
+        ));
+        assert!(matches!(
+            parse_tty(&["sessions", "unpin", "abc"]),
+            Command::Sessions(SessionsCommand::Pin { pinned: false, .. })
+        ));
+        match parse_tty(&["sessions", "rename", "abc", "My", "title"]) {
+            Command::Sessions(SessionsCommand::Rename { title, .. }) => {
+                assert_eq!(title, "My title");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_tty(&["web", "rust", "lifetimes", "--json"]) {
+            Command::Web { query, json } => {
+                assert_eq!(query, "rust lifetimes");
+                assert!(json);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(matches!(
+            parse_tty(&["bundled", "prepare", "--yes"]),
+            Command::Bundled(BundledCommand::Prepare { yes: true, .. })
+        ));
+        match parse_tty(&["bundled", "download"]) {
+            Command::Bundled(BundledCommand::Prepare { variant, yes }) => {
+                assert_eq!(variant, "standard");
+                assert!(!yes);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(parse_from(argv(&["sessions", "delete"]), true).is_err());
+        assert!(parse_from(argv(&["sessions", "export"]), true).is_err());
+    }
+
+    // MARK: prompts with options
+
+    #[test]
+    fn options_before_a_bare_prompt() {
+        let (options, prompt) = prompt_of(&["-m", "gpt-5", "hi"]);
+        assert_eq!(options.model.as_deref(), Some("gpt-5"));
+        assert_eq!(prompt, "hi");
+        let (options, prompt) = prompt_of(&["--plan", "--json", "do", "the", "thing"]);
+        assert_eq!(options.agent_mode, Some(AgentMode::Plan));
+        assert!(options.json);
+        assert_eq!(prompt, "do the thing");
+        let (_, prompt) = prompt_of(&["-p", "alpha", "beta"]);
+        assert_eq!(prompt, "alpha beta");
+    }
+
+    #[test]
+    fn top_level_options_without_prompt_open_chat() {
+        match parse_tty(&["-s", "last", "--plan"]) {
+            Command::Chat(options) => {
+                assert_eq!(options.session.as_deref(), Some("last"));
+                assert_eq!(options.agent_mode, Some(AgentMode::Plan));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_tty(&["-s", "new"]) {
+            Command::Chat(options) => {
+                assert!(options.new);
+                assert!(options.session.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn options_before_and_after_subcommand_merge() {
+        match parse_tty(&[
+            "-m", "gpt-5", "--json", "ask", "--temp", "0.3", "hello", "there",
+        ]) {
+            Command::Prompt(options, prompt) => {
+                assert_eq!(options.model.as_deref(), Some("gpt-5"));
+                assert_eq!(options.temperature, Some(0.3));
+                assert!(options.json);
+                assert_eq!(prompt, "hello there");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        let (options, prompt) = prompt_of(&["chat", "tell", "me", "--json"]);
+        assert!(
+            !options.json,
+            "flags after the first prompt word are prompt text"
+        );
+        assert_eq!(prompt, "tell me --json");
+        match parse_tty(&["ask"]) {
+            Command::Prompt(_, prompt) => assert!(prompt.is_empty()),
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn flag_aliases_and_last_wins() {
+        let (options, _) = prompt_of(&[
+            "-p",
+            "x",
+            "--personality",
+            "p",
+            "--custom-instructions",
+            "c",
+            "--attach",
+            "a.png",
+            "--max-tokens",
+            "9",
+            "--reasoning-effort",
+            "low",
+            "-a",
+            "safe",
+            "-y",
+            "-n",
+            "--hide-thinking",
+            "--thinking",
+            "--build",
+            "--plan",
+        ]);
+        assert_eq!(options.preset.as_deref(), Some("p"));
+        assert_eq!(options.instructions.as_deref(), Some("c"));
+        assert_eq!(options.images, [PathBuf::from("a.png")]);
+        assert_eq!(options.max_output_tokens, Some(9));
+        assert_eq!(options.reasoning, Some(ReasoningEffort::Low));
+        assert_eq!(options.approval, Some(ToolApproval::NonDestructive));
+        assert!(options.yes && options.new);
+        assert_eq!(options.show_thinking, Some(true));
+        assert_eq!(options.agent_mode, Some(AgentMode::Plan));
+    }
+
+    #[test]
+    fn unknown_options_are_errors() {
+        assert_eq!(parse_err(&["--bogus"]).exit_code(), 2);
+        assert_eq!(parse_err(&["chat", "--bogus"]).exit_code(), 2);
+        assert_eq!(parse_err(&["sessions", "list", "--bogus"]).exit_code(), 2);
+        assert_eq!(parse_err(&["sessions", "lst"]).exit_code(), 2);
+    }
+
+    // MARK: stdin one-shot
+
+    #[test]
+    fn bare_invocation_depends_on_stdin() {
+        assert!(matches!(parse_tty(&[]), Command::Chat(_)));
+        match parse_from(vec![], false).expect("parse") {
+            Parsed::StdinPrompt(options) => assert!(!options.json),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_from(argv(&["--json", "-m", "x"]), false).expect("parse") {
+            Parsed::StdinPrompt(options) => {
+                assert!(options.json);
+                assert_eq!(options.model.as_deref(), Some("x"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Explicit prompts and `chat` ignore the stdin check.
+        for words in [&["hello", "world"][..], &["-p", "hi"], &["chat"], &["ask"]] {
+            assert!(
+                matches!(
+                    parse_from(argv(words), false).expect("parse"),
+                    Parsed::Command(_)
+                ),
+                "{words:?}"
+            );
+        }
+        assert!(matches!(
+            parse_from(argv(&["chat"]), false).expect("parse"),
+            Parsed::Command(command) if matches!(*command, Command::Chat(_))
+        ));
+    }
+
+    // MARK: completions
+
+    #[test]
+    fn completions_cover_nested_subcommands_in_every_shell() {
+        for shell in [
+            Shell::Bash,
+            Shell::Zsh,
+            Shell::Fish,
+            Shell::PowerShell,
+            Shell::Elvish,
+        ] {
+            let script = completions(shell);
+            assert!(!script.trim().is_empty(), "{shell}");
+            assert!(script.contains("relay-cli"), "{shell}");
+            assert!(script.contains("sessions"), "{shell}");
+            assert!(script.contains("unarchive"), "{shell}");
+            assert!(script.contains("limit"), "{shell}");
+        }
+        let bash = completions(Shell::Bash);
+        for needle in [
+            "sessions",
+            "export",
+            "delete-all",
+            "prepare",
+            "--instructions-file",
+        ] {
+            assert!(bash.contains(needle), "bash missing {needle}");
+        }
+    }
+
+    #[test]
+    fn completions_command_parses_shells() {
+        for (name, shell) in [
+            ("bash", Shell::Bash),
+            ("zsh", Shell::Zsh),
+            ("fish", Shell::Fish),
+            ("powershell", Shell::PowerShell),
+            ("pwsh", Shell::PowerShell),
+            ("Elvish", Shell::Elvish),
+        ] {
+            match parse_tty(&["completions", name]) {
+                Command::Completions { shell: parsed } => assert_eq!(parsed, shell, "{name}"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert!(matches!(
+            parse_tty(&["completion"]),
+            Command::Completions { .. }
+        ));
+        assert!(parse_from(argv(&["completions", "tcsh"]), true).is_err());
     }
 }

@@ -103,7 +103,7 @@ pub async fn dispatch(command: Command, ctx: &mut CliContext) -> Result<(), Stri
         }
         Command::Shell => shell(),
         Command::Completions { shell } => {
-            print!("{}", completions(&shell));
+            print!("{}", crate::args::completions(shell));
             Ok(())
         }
         Command::Clear => {
@@ -113,7 +113,7 @@ pub async fn dispatch(command: Command, ctx: &mut CliContext) -> Result<(), Stri
         Command::Status { json } => status(ctx, json).await,
         Command::About { json } => about(json),
         Command::Help(topic) => {
-            print!("{}", crate::args::help_for(topic.as_deref().unwrap_or("")));
+            print!("{}", crate::args::help_for(&topic));
             Ok(())
         }
         Command::Version => {
@@ -1836,90 +1836,3 @@ fn about(json: bool) -> Result<(), String> {
     println!("  · Local models and web tools run from your machine.");
     Ok(())
 }
-
-/// Print a shell completion script for the requested shell.
-pub fn completions(shell: &str) -> String {
-    match shell.to_ascii_lowercase().as_str() {
-        "zsh" => ZSH_COMPLETIONS.to_owned(),
-        "fish" => FISH_COMPLETIONS.to_owned(),
-        "powershell" | "pwsh" => POWERSHELL_COMPLETIONS.to_owned(),
-        _ => BASH_COMPLETIONS.to_owned(),
-    }
-}
-
-const BASH_COMPLETIONS: &str = r#"
-_relay_cli() {
-    local cur prev words cword
-    _init_completion || COMPREPLY=()
-    cur="${COMP_WORDS[COMP_CWORD]}"
-    local commands="chat ask prompt sessions conversations history models model settings config keys key presets preset memory memories mcp bundled nemotron ollama web search fetch url shell terminal clear cls status about help version completions completion"
-    if [[ $COMP_CWORD -eq 1 ]]; then
-        COMPREPLY=( $(compgen -W "$commands" -- "$cur") )
-        return 0
-    fi
-    case "${COMP_WORDS[1]}" in
-        completions|completion)
-            COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") )
-            ;;
-    esac
-    return 0
-}
-complete -F _relay_cli relay-cli
-"#;
-
-const ZSH_COMPLETIONS: &str = r#"
-#compdef relay-cli
-_relay_cli() {
-    local -a commands
-    commands=(
-        'chat:Open an interactive chat'
-        'models:List models'
-        'settings:Show or set preferences'
-        'status:Show status'
-        'version:Print version'
-        'completions:Print shell completions'
-    )
-    _describe 'command' commands
-}
-compdef _relay_cli relay-cli
-"#;
-
-const FISH_COMPLETIONS: &str = r#"
-complete -c relay-cli -f
-complete -c relay-cli -n '__fish_use_subcommand' -a 'chat models settings status version completions'
-complete -c relay-cli -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
-"#;
-
-const POWERSHELL_COMPLETIONS: &str = r#"
-$RelayCliCompleter = {
-    param($wordToComplete, $commandAst, $cursorPosition)
-    $commands = @(
-        'chat', 'ask', 'prompt', 'sessions', 'conversations', 'history', 'models',
-        'model', 'settings', 'config', 'keys', 'key', 'presets', 'preset',
-        'memory', 'memories', 'mcp', 'bundled', 'nemotron', 'ollama', 'web',
-        'search', 'fetch', 'url', 'shell', 'terminal', 'clear', 'cls', 'status',
-        'about', 'help', 'version', 'completions', 'completion'
-    )
-    $tokens = $commandAst.CommandElements
-    if ($tokens.Count -le 2) {
-        $commands | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
-            [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
-        }
-    } elseif ($tokens[1].Value -in @('completions', 'completion')) {
-        @('bash', 'zsh', 'fish', 'powershell') |
-            Where-Object { $_ -like "$wordToComplete*" } |
-            ForEach-Object {
-                [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
-            }
-    }
-}
-if ($PSVersionTable.PSVersion.Major -ge 6) {
-    Register-ArgumentCompleter -Native -CommandName relay-cli -ScriptBlock $RelayCliCompleter
-} else {
-    try {
-        Register-ArgumentCompleter -CommandName relay-cli -ScriptBlock $RelayCliCompleter
-    } catch {
-        # Windows PowerShell 5.1 has no native-command argument completer.
-    }
-}
-"#;

@@ -126,7 +126,7 @@ cargo relay-build
 ```
 
 This creates `relay` (desktop and daemon), `relay-cli` (terminal client),
-`relay-clear` (data cleanup utility), and `relay-daemon-client` (IPC reference
+`relay-clear` (clears the terminal screen and scrollback), and `relay-daemon-client` (IPC reference
 client) under `target/release` or `target\\release` on Windows. A plain
 `cargo build` also builds every binary in the debug profile.
 
@@ -163,9 +163,19 @@ relay-cli settings set temperature 0.7
 relay-cli models
 ```
 
-`--max-output 0` uses the model's default output limit. `relay-cli help chat`
-lists every flag, and `/help` inside the interactive client lists slash
-commands such as `/temperature`, `/max-output`, and `/instructions`.
+`--max-output 0` uses the model's default output limit. `relay-cli --help`
+and `relay-cli <command> --help` (also `relay-cli help <command>`) describe every
+command and flag. `relay-cli help chat` lists the chat flags together with the
+slash commands such as `/temperature`, `/max-output`, and `/instructions`; `/help`
+inside the interactive client prints the same slash-command list.
+
+Words that are not a command are sent as a prompt (`relay-cli explain this`).
+A mistyped command such as `relay-cli sesions list` is rejected with a
+suggestion instead; quote the prompt or use `relay-cli ask ...` to send it. With
+no arguments, `relay-cli` opens the interactive chat on a terminal and answers
+once from piped stdin otherwise (`echo "hi" | relay-cli`); `relay-cli chat` always
+starts the interactive client. `relay-cli completions <bash|zsh|fish|powershell|elvish>`
+prints a completion script generated from the command tree.
 
 On a terminal the interactive client uses a line editor (history, tab
 completion, multi-line input). If the terminal cannot enter raw mode the client

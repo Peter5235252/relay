@@ -29,16 +29,23 @@ fn main() -> ExitCode {
         // ANSI colors and cursor control render correctly.
         let _ = enable_ansi_support::enable_ansi_support();
     }
+    // clap prints help, version and usage errors itself (exit 0 / 2) before
+    // any keyring, database, or MCP work happens.
     let command = match args::parse() {
         Ok(command) => command,
-        Err(error) => {
-            if let Some(help) = args::help_text(&error) {
-                print!("{help}");
-                return ExitCode::SUCCESS;
-            }
-            eprintln!("{error}");
-            return ExitCode::from(2);
+        Err(code) => return code,
+    };
+    // A failing one-shot with --json still answers with a JSON object.
+    let json_options = match &command {
+        Command::Prompt(options, _) if options.json => Some(options.clone()),
+        _ => None,
+    };
+    let fail = |message: String| -> ExitCode {
+        if let Some(options) = &json_options {
+            let _ = output::json(&chat::json_error(&message, options));
         }
+        eprintln!("{message}");
+        ExitCode::FAILURE
     };
 
     restrict_umask();
@@ -55,11 +62,11 @@ fn main() -> ExitCode {
             return ExitCode::SUCCESS;
         }
         Command::Help(topic) => {
-            print!("{}", args::help_for(topic.as_deref().unwrap_or("")));
+            print!("{}", args::help_for(topic));
             return ExitCode::SUCCESS;
         }
         Command::Completions { shell } => {
-            print!("{}", commands::completions(shell));
+            print!("{}", args::completions(*shell));
             return ExitCode::SUCCESS;
         }
         _ => {}
@@ -81,8 +88,7 @@ fn main() -> ExitCode {
     {
         Ok(runtime) => runtime,
         Err(error) => {
-            eprintln!("Relay could not start its runtime: {error}");
-            return ExitCode::FAILURE;
+            return fail(format!("Relay could not start its runtime: {error}"));
         }
     };
     let handle = runtime.handle().clone();
@@ -90,22 +96,21 @@ fn main() -> ExitCode {
     let vault = match relay_engine::vault::Vault::init() {
         Ok(vault) => vault,
         Err(error) => {
-            eprintln!("Relay could not unlock its encryption key: {error}");
-            return ExitCode::FAILURE;
+            return fail(format!(
+                "Relay could not unlock its encryption key: {error}"
+            ));
         }
     };
     let database_key = match vault.database_key() {
         Ok(key) => key,
         Err(error) => {
-            eprintln!("Relay could not derive its database key: {error}");
-            return ExitCode::FAILURE;
+            return fail(format!("Relay could not derive its database key: {error}"));
         }
     };
     let store = match Store::open_default(&database_key) {
         Ok(store) => store,
         Err(error) => {
-            eprintln!("Relay could not open its database: {error}");
-            return ExitCode::FAILURE;
+            return fail(format!("Relay could not open its database: {error}"));
         }
     };
 

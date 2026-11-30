@@ -323,10 +323,63 @@ pub async fn run_prompt(
     options: ChatOptions,
     prompt: String,
 ) -> Result<(), String> {
-    let show_thinking = apply_options(ctx, &options)?;
+    let json = options.json;
+    match run_prompt_inner(ctx, &options, prompt).await {
+        Ok(()) => Ok(()),
+        Err(PromptFailure::Reported(error)) => Err(error),
+        Err(PromptFailure::Preflight(error)) => {
+            // Nothing was printed yet: scripts still get one JSON object.
+            if json {
+                output::json(&json_error(&error, &options))?;
+            }
+            Err(error)
+        }
+    }
+}
+
+/// Why a one-shot failed, and whether `--json` output already carries it.
+enum PromptFailure {
+    /// Failed before or outside the turn; no JSON result was written.
+    Preflight(String),
+    /// The turn ran and its JSON result (with `error` set) was written.
+    Reported(String),
+}
+
+impl From<String> for PromptFailure {
+    fn from(error: String) -> Self {
+        Self::Preflight(error)
+    }
+}
+
+/// The `--json` object for a one-shot that failed before producing a result:
+/// the same keys as a normal result, with `error` set and nothing else known.
+pub fn json_error(message: &str, options: &ChatOptions) -> serde_json::Value {
+    serde_json::json!({
+        "conversation_id": null,
+        "title": null,
+        "model": options.model,
+        "context_window": null,
+        "generation": null,
+        "text": "",
+        "thinking": null,
+        "usage": null,
+        "cost_usd": null,
+        "error": message,
+        "cancelled": false,
+    })
+}
+
+async fn run_prompt_inner(
+    ctx: &mut CliContext,
+    options: &ChatOptions,
+    prompt: String,
+) -> Result<(), PromptFailure> {
+    let show_thinking = apply_options(ctx, options)?;
     let prompt = if prompt.trim().is_empty() {
         if std::io::stdin().is_terminal() {
-            return Err("No prompt given. Try `relay-cli \"your question\"`.".to_owned());
+            return Err("No prompt given. Try `relay-cli \"your question\"`."
+                .to_owned()
+                .into());
         }
         let mut input = String::new();
         std::io::stdin()
@@ -337,10 +390,10 @@ pub async fn run_prompt(
         prompt
     };
     if prompt.trim().is_empty() {
-        return Err("The prompt is empty.".to_owned());
+        return Err("The prompt is empty.".to_owned().into());
     }
 
-    let mut session = open_session(ctx, &options, true)?;
+    let mut session = open_session(ctx, options, true)?;
     session.show_thinking = show_thinking;
     session.yes = options.yes;
     let report = send_prompt(ctx, &mut session, prompt.trim(), options.json).await?;
@@ -376,7 +429,7 @@ pub async fn run_prompt(
         }))?;
     }
     match report.error {
-        Some(error) => Err(error),
+        Some(error) => Err(PromptFailure::Reported(error)),
         None => Ok(()),
     }
 }
@@ -2169,5 +2222,43 @@ fn detect_image_media_type(bytes: &[u8], path: &std::path::Path) -> Option<Strin
         Some("gif") => Some("image/gif".to_owned()),
         Some("webp") => Some("image/webp".to_owned()),
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod json_error_tests {
+    use super::*;
+
+    #[test]
+    fn preflight_failure_uses_the_result_shape() {
+        let options = ChatOptions {
+            model: Some("some-model".to_owned()),
+            json: true,
+            ..ChatOptions::default()
+        };
+        let value = json_error("No API key configured", &options);
+        let object = value.as_object().unwrap_or_else(|| panic!("object"));
+        let mut keys: Vec<&str> = object.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected = vec![
+            "conversation_id",
+            "title",
+            "model",
+            "context_window",
+            "generation",
+            "text",
+            "thinking",
+            "usage",
+            "cost_usd",
+            "error",
+            "cancelled",
+        ];
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert_eq!(value["error"], "No API key configured");
+        assert_eq!(value["model"], "some-model");
+        assert_eq!(value["text"], "");
+        assert_eq!(value["cancelled"], false);
+        assert!(value["usage"].is_null());
     }
 }
