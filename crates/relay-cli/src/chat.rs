@@ -18,6 +18,170 @@ use relay_providers::StreamEvent;
 use crate::commands::{self, CliContext};
 use crate::output;
 
+/// How long to wait for the stream to wind down after a cancel.
+const CANCEL_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
+
+/// Spinner drawn on stderr, driven by the turn's event loop.
+///
+/// It owns no task: the loop redraws it on a timer tick, and `pause` writes
+/// the clear sequence synchronously, so nothing can print between a pause and
+/// the next line of output. Dropping it clears the line.
+struct Spinner {
+    enabled: bool,
+    wanted: bool,
+    drawn: bool,
+    frame: usize,
+    label: String,
+}
+
+impl Spinner {
+    fn new(enabled: bool) -> Self {
+        Self {
+            enabled,
+            wanted: false,
+            drawn: false,
+            frame: 0,
+            label: String::new(),
+        }
+    }
+
+    fn wanted(&self) -> bool {
+        self.wanted
+    }
+
+    fn show(&mut self, label: &str) {
+        if !self.enabled {
+            return;
+        }
+        self.label = label.to_owned();
+        self.wanted = true;
+        self.draw();
+    }
+
+    fn draw(&mut self) {
+        if !self.wanted {
+            return;
+        }
+        const FRAMES: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        eprint!(
+            "\r\x1b[2K{} {}",
+            FRAMES[self.frame % FRAMES.len()],
+            output::err::dim(&self.label)
+        );
+        let _ = std::io::stderr().flush();
+        self.frame += 1;
+        self.drawn = true;
+    }
+
+    fn pause(&mut self) {
+        self.wanted = false;
+        if self.drawn {
+            eprint!("\r\x1b[2K");
+            let _ = std::io::stderr().flush();
+            self.drawn = false;
+        }
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.pause();
+    }
+}
+
+/// Incremental presentation of a turn: answer text to stdout as lines
+/// complete, reasoning (when enabled) dimmed to stderr. Switching between
+/// the two or printing chrome first terminates any partial line.
+struct Live {
+    silent: bool,
+    show_thinking: bool,
+    markdown: output::MarkdownStream,
+    thinking_line: String,
+    thinking_open: bool,
+    wrote_text: bool,
+}
+
+impl Live {
+    fn new(silent: bool, show_thinking: bool) -> Self {
+        Self {
+            silent,
+            show_thinking,
+            markdown: output::MarkdownStream::new(),
+            thinking_line: String::new(),
+            thinking_open: false,
+            wrote_text: false,
+        }
+    }
+
+    fn emit(&mut self, rendered: &str) {
+        if !rendered.is_empty() {
+            print!("{rendered}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    fn text(&mut self, chunk: &str) {
+        if self.silent {
+            return;
+        }
+        self.end_thinking();
+        if !chunk.trim().is_empty() {
+            self.wrote_text = true;
+        }
+        let rendered = self.markdown.push(chunk);
+        self.emit(&rendered);
+    }
+
+    fn thinking(&mut self, chunk: &str) {
+        if self.silent || !self.show_thinking {
+            return;
+        }
+        let rendered = self.markdown.flush_line();
+        self.emit(&rendered);
+        if !self.thinking_open {
+            eprintln!("{}", output::err::dim("  reasoning"));
+            self.thinking_open = true;
+        }
+        self.thinking_line.push_str(chunk);
+        while let Some(newline) = self.thinking_line.find('\n') {
+            let rest = self.thinking_line.split_off(newline + 1);
+            let line = std::mem::replace(&mut self.thinking_line, rest);
+            eprintln!("  {}", output::err::dim(line.trim_end()));
+        }
+    }
+
+    fn end_thinking(&mut self) {
+        if !self.thinking_open {
+            return;
+        }
+        if !self.thinking_line.trim().is_empty() {
+            eprintln!("  {}", output::err::dim(self.thinking_line.trim_end()));
+        }
+        self.thinking_line.clear();
+        eprintln!();
+        self.thinking_open = false;
+    }
+
+    /// Terminate any partial output line before chrome is printed.
+    fn break_line(&mut self) {
+        if self.silent {
+            return;
+        }
+        self.end_thinking();
+        let rendered = self.markdown.flush_line();
+        self.emit(&rendered);
+    }
+
+    fn finish(&mut self) {
+        self.end_thinking();
+        let rendered = self.markdown.finish();
+        self.emit(&rendered);
+        if self.wrote_text {
+            println!();
+        }
+    }
+}
+
 /// Options accepted by `chat`, `ask`, and bare prompts.
 #[derive(Debug, Clone, Default)]
 pub struct ChatOptions {
@@ -106,7 +270,16 @@ pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), 
     }
     spawn_auto_summary(ctx);
 
-    while let Some(prompt) = read_input("You ❯ ")? {
+    loop {
+        let prompt = match read_input("You ❯ ").await? {
+            Prompt::Line(prompt) => prompt,
+            Prompt::Eof => break,
+            Prompt::Interrupted => {
+                // Conventional exit status for termination by SIGINT.
+                ctx.exit_code = 130;
+                break;
+            }
+        };
         let prompt = prompt.trim();
         if prompt.is_empty() {
             continue;
@@ -123,7 +296,7 @@ pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), 
         match send_prompt(ctx, &mut session, prompt, false).await {
             Ok(report) => {
                 if let Some(error) = report.error {
-                    eprintln!("{}", output::red(&format!("error: {error}")));
+                    eprintln!("{}", output::err::red(&format!("error: {error}")));
                 }
             }
             Err(error) => eprintln!("error: {error}"),
@@ -330,22 +503,33 @@ fn print_banner(session: &ChatSession) {
     println!();
 }
 
-fn read_input(prompt: &str) -> Result<Option<String>, String> {
+enum Prompt {
+    Line(String),
+    Eof,
+    /// Ctrl-C at the prompt.
+    Interrupted,
+}
+
+/// Read one (possibly `\`-continued) prompt. Ctrl-C ends the read.
+async fn read_input(prompt: &str) -> Result<Prompt, String> {
     let mut collected = String::new();
     print!("{}", output::bold(&output::cyan(prompt)));
     let _ = std::io::stdout().flush();
     loop {
-        let mut line = String::new();
-        let read = std::io::stdin()
-            .read_line(&mut line)
-            .map_err(|error| error.to_string())?;
-        if read == 0 {
-            return if collected.is_empty() {
-                Ok(None)
+        let read = tokio::select! {
+            read = crate::input::read_line() => read?,
+            _ = tokio::signal::ctrl_c() => {
+                println!();
+                return Ok(Prompt::Interrupted);
+            }
+        };
+        let Some(line) = read else {
+            return Ok(if collected.is_empty() {
+                Prompt::Eof
             } else {
-                Ok(Some(collected))
-            };
-        }
+                Prompt::Line(collected)
+            });
+        };
         let line = line.trim_end_matches(['\r', '\n']);
         if let Some(continuation) = line.strip_suffix('\\') {
             collected.push_str(continuation);
@@ -355,7 +539,7 @@ fn read_input(prompt: &str) -> Result<Option<String>, String> {
             continue;
         }
         collected.push_str(line);
-        return Ok(Some(collected));
+        return Ok(Prompt::Line(collected));
     }
 }
 
@@ -434,11 +618,12 @@ async fn stream_assistant(
 
     let mut message = ChatMessage::assistant(model.slug.clone(), Vec::new(), None);
     if !silent {
-        println!();
+        // Chrome goes to stderr so a piped stdout carries only the answer.
+        eprintln!();
         eprintln!(
             "{} {}",
-            output::green("◆"),
-            output::bold(&format!("Relay · {}", model.name))
+            output::err::green("◆"),
+            output::err::bold(&format!("Relay · {}", model.name))
         );
     }
     let mut report = TurnReport {
@@ -450,26 +635,15 @@ async fn stream_assistant(
         cancelled: false,
     };
 
-    let spinner_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-    if !silent {
-        let stop = spinner_stop.clone();
-        tokio::spawn(async move {
-            let frames = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
-            let mut index = 0usize;
-            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
-                eprint!(
-                    "\r\x1b[2K{} {}",
-                    frames[index % frames.len()],
-                    output::dim("Thinking...")
-                );
-                let _ = std::io::stderr().flush();
-                index += 1;
-                tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-            }
-            eprint!("\r\x1b[2K");
-            let _ = std::io::stderr().flush();
-        });
-    }
+    let mut live = Live::new(silent, session.show_thinking);
+    // Dropping the spinner clears its line on every exit path, including
+    // early `?` returns.
+    let mut spinner = Spinner::new(!silent && std::io::stderr().is_terminal());
+    spinner.show("Thinking…");
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(80));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Set after the first cancel: how long to keep waiting for the stream.
+    let mut deadline: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
@@ -480,14 +654,16 @@ async fn stream_assistant(
                 };
                 match event {
                     StreamEvent::Text(chunk) => {
-                        spinner_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        spinner.pause();
                         message.append_text(&chunk);
                         report.text.push_str(&chunk);
+                        live.text(&chunk);
                     }
                     StreamEvent::Thinking(chunk) => {
-                        spinner_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        spinner.pause();
                         message.append_thinking(&chunk, model.provider.id());
                         report.thinking.push_str(&chunk);
+                        live.thinking(&chunk);
                     }
                     StreamEvent::Usage(usage) => {
                         if let Some(existing) = &mut report.usage {
@@ -498,16 +674,19 @@ async fn stream_assistant(
                         message.usage = report.usage;
                     }
                     StreamEvent::ToolCall(call) => {
+                        spinner.pause();
+                        live.break_line();
                         if !silent {
                             eprintln!(
                                 "\n  {} {} {}",
-                                output::cyan("⚡"),
-                                output::bold(&call.name),
-                                output::dim(&output::truncate(
+                                output::err::cyan("⚡"),
+                                output::err::bold(&call.name),
+                                output::err::dim(&output::truncate(
                                     &serde_json::to_string(&call.arguments).unwrap_or_default(),
                                     200
                                 ))
                             );
+                            spinner.show(&format!("Running {}…", call.name));
                         }
                         message.blocks.push(ContentBlock::ToolUse {
                             id: call.id,
@@ -516,13 +695,16 @@ async fn stream_assistant(
                         });
                     }
                     StreamEvent::ToolResult { id, name, output } => {
+                        spinner.pause();
+                        live.break_line();
                         if !silent {
                             eprintln!(
                                 "  {} {}: {}",
-                                output::green("✓"),
-                                output::cyan(&name),
-                                output::dim(&output::truncate(&output, 300))
+                                output::err::green("✓"),
+                                output::err::cyan(&name),
+                                output::err::dim(&output::truncate(&output, 300))
                             );
+                            spinner.show("Thinking…");
                         }
                         message.blocks.push(ContentBlock::ToolResult {
                             id,
@@ -532,7 +714,9 @@ async fn stream_assistant(
                     }
                     StreamEvent::Notice(message) => {
                         // Shown even in silent mode: the answer is incomplete.
-                        eprintln!("\n  {}", output::red(&message));
+                        spinner.pause();
+                        live.break_line();
+                        eprintln!("\n  {}", output::err::red(&message));
                     }
                     StreamEvent::Done { .. } => {}
                 }
@@ -540,39 +724,62 @@ async fn stream_assistant(
             approval = approvals.recv(), if approvals_open => {
                 match approval {
                     Ok(request) => {
-                        let approved = ask_approval(&request.call, request.preview.as_deref());
+                        // Never draw while the prompt waits for input.
+                        spinner.pause();
+                        live.break_line();
+                        let verdict = if report.cancelled {
+                            Verdict::Deny
+                        } else {
+                            ask_approval(&request.call, request.preview.as_deref()).await
+                        };
+                        let approved = verdict == Verdict::Allow;
                         let _ = request.respond.send(approved);
+                        match verdict {
+                            Verdict::Allow => {
+                                spinner.show(&format!("Running {}…", request.call.name));
+                            }
+                            Verdict::Deny => spinner.show("Thinking…"),
+                            Verdict::Interrupted => {
+                                cancel.cancel();
+                                report.cancelled = true;
+                                deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
+                                eprintln!("{}", output::err::dim("cancelled"));
+                            }
+                        }
                     }
                     Err(_) => approvals_open = false,
                 }
             }
+            _ = tick.tick(), if spinner.wanted() => spinner.draw(),
             _ = tokio::signal::ctrl_c() => {
+                if report.cancelled {
+                    // Second Ctrl-C: stop waiting for the stream.
+                    break;
+                }
                 cancel.cancel();
                 report.cancelled = true;
-                eprintln!("\nStopping…");
+                deadline = Some(tokio::time::Instant::now() + CANCEL_GRACE);
+                spinner.pause();
+                live.break_line();
+                eprintln!("{}", output::err::dim("cancelled"));
+            }
+            _ = async {
+                if let Some(at) = deadline {
+                    tokio::time::sleep_until(at).await;
+                }
+            }, if deadline.is_some() => {
+                break;
             }
         }
     }
+    spinner.pause();
 
     if let Some(usage) = report.usage {
         report.cost = model.estimate_cost(&usage);
     }
 
     if !silent {
-        if session.show_thinking && !report.thinking.trim().is_empty() {
-            eprintln!("{}", output::dim("  reasoning"));
-            for line in report.thinking.trim().lines() {
-                eprintln!("  {}", output::dim(line));
-            }
-            eprintln!();
-        }
-        if !report.text.trim().is_empty() {
-            print!("{}", output::render_markdown(&report.text));
-            if !report.text.ends_with('\n') {
-                println!();
-            }
-            println!();
-        }
+        live.finish();
 
         let estimated = session
             .messages
@@ -635,7 +842,15 @@ async fn stream_assistant(
 
     // The caller reports `report.error` once, so errors are not printed twice
     // by the REPL and the top-level dispatcher.
-    let error = error_rx.recv().await.ok();
+    let error = if report.cancelled {
+        // The stream may never close after a cancel; do not hang on it.
+        tokio::time::timeout(CANCEL_GRACE, error_rx.recv())
+            .await
+            .ok()
+            .and_then(Result::ok)
+    } else {
+        error_rx.recv().await.ok()
+    };
     if let Some(error) = error
         && !report.cancelled
     {
@@ -658,7 +873,16 @@ async fn stream_assistant(
     Ok(report)
 }
 
-fn ask_approval(call: &relay_core::ToolCall, preview: Option<&str>) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Allow,
+    Deny,
+    /// Ctrl-C while the prompt was waiting: deny and cancel the turn.
+    Interrupted,
+}
+
+/// Ask whether a tool may run. Ctrl-C denies it and cancels the turn.
+async fn ask_approval(call: &relay_core::ToolCall, preview: Option<&str>) -> Verdict {
     eprintln!();
     eprintln!("Tool approval required: {}", call.name);
     eprintln!(
@@ -675,19 +899,34 @@ fn ask_approval(call: &relay_core::ToolCall, preview: Option<&str>) -> bool {
     }
     if !std::io::stdin().is_terminal() {
         eprintln!("Denied: no interactive terminal. Use --approval non-destructive or all.");
-        return false;
+        return Verdict::Deny;
     }
-    output::confirm_stderr("Run this tool?", false)
+    eprint!("Run this tool? [y/N] ");
+    let _ = std::io::stderr().flush();
+    tokio::select! {
+        line = crate::input::read_line() => match line {
+            Ok(Some(answer))
+                if matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes") =>
+            {
+                Verdict::Allow
+            }
+            _ => Verdict::Deny,
+        },
+        _ = tokio::signal::ctrl_c() => {
+            eprintln!();
+            Verdict::Interrupted
+        }
+    }
 }
 
 /// Color one unified-diff line: green additions, red removals.
 fn color_diff_line(line: &str) -> String {
     if line.starts_with("+++") || line.starts_with("---") {
-        output::bold(line)
+        output::err::bold(line)
     } else if line.starts_with('+') {
-        output::green(line)
+        output::err::green(line)
     } else if line.starts_with('-') {
-        output::red(line)
+        output::err::red(line)
     } else {
         line.to_owned()
     }

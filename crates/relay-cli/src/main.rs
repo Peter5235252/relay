@@ -3,6 +3,7 @@
 mod args;
 mod chat;
 mod commands;
+mod input;
 mod output;
 
 use std::process::ExitCode;
@@ -119,15 +120,17 @@ fn main() -> ExitCode {
         runtime: handle,
         bundled: bundled_state,
         ollama_child: None,
+        exit_code: 0,
     };
 
     let result = runtime.block_on(commands::dispatch(command, &mut ctx));
     ctx.shutdown();
+    let exit_code = ctx.exit_code;
 
     match result {
-        Ok(()) => ExitCode::SUCCESS,
+        Ok(()) => ExitCode::from(exit_code),
         Err(error) => {
-            eprintln!("{}", crate::output::red(&format!("error: {error}")));
+            eprintln!("{}", crate::output::err::red(&format!("error: {error}")));
             ExitCode::FAILURE
         }
     }

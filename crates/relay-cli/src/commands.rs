@@ -36,6 +36,8 @@ pub struct CliContext {
     pub bundled: Arc<Mutex<bundled::BundledState>>,
     /// Ollama daemon started by this CLI, stopped on exit.
     pub ollama_child: Option<Child>,
+    /// Process exit code on success (130 after Ctrl-C at the chat prompt).
+    pub exit_code: u8,
 }
 
 impl CliContext {
