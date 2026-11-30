@@ -574,7 +574,7 @@ mod tests {
         write(d.path(), "a.rs", "fn main() {}\nlet foo = 1;\nfoo()\n");
         write(d.path(), "sub/b.txt", "nothing\nfoo here\n");
         let out = grep(d.path(), json!({"pattern": "foo"}));
-        let root = d.path().to_str().unwrap();
+        let root = d.path().to_str().unwrap().replace('\\', "/");
         assert!(
             out.contains(&format!("{root}/a.rs:2: let foo = 1;")),
             "{out}"
