@@ -22,6 +22,52 @@ use relay_engine::turn::context::{context_usage, session_tokens};
 use crate::app::RelayApp;
 use crate::models;
 
+/// Key of the render state (Markdown view, reasoning toggle) for one block of
+/// an assistant message. Blocks only ever grow at the end while streaming, so
+/// the index is stable for the life of the message.
+pub(crate) fn block_key(message_id: &str, index: usize) -> String {
+    format!("{message_id}#{index}")
+}
+
+/// One visual piece of an assistant message, in stored order. Indices point
+/// into the message's `blocks`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Segment {
+    /// A reasoning block.
+    Thinking(usize),
+    /// A block of answer text.
+    Text(usize),
+    /// A run of tool calls with nothing visible between them. Each index is a
+    /// `ToolUse` block; its result is looked up by id, so `ToolResult` blocks
+    /// get no segment of their own.
+    Tools(Vec<usize>),
+}
+
+/// Lay an assistant message's blocks out in the order they were produced.
+///
+/// Old messages hold a single merged text block, which becomes a single
+/// segment. Blank text and reasoning blocks are skipped. Images and unknown
+/// blocks are not part of an assistant turn's body.
+pub(crate) fn assistant_segments(blocks: &[ContentBlock]) -> Vec<Segment> {
+    let mut segments: Vec<Segment> = Vec::new();
+    for (index, block) in blocks.iter().enumerate() {
+        match block {
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
+                segments.push(Segment::Text(index));
+            }
+            ContentBlock::Thinking { text, .. } if !text.trim().is_empty() => {
+                segments.push(Segment::Thinking(index));
+            }
+            ContentBlock::ToolUse { .. } => match segments.last_mut() {
+                Some(Segment::Tools(indices)) => indices.push(index),
+                _ => segments.push(Segment::Tools(vec![index])),
+            },
+            _ => {}
+        }
+    }
+    segments
+}
+
 impl RelayApp {
     pub(crate) fn render_chat(
         &mut self,
@@ -564,15 +610,10 @@ impl RelayApp {
                     .as_deref()
                     .map(models::resolve)
                     .unwrap_or_else(|| self.current_model());
-                let thinking = message.thinking();
-                let expanded = self.chat.expanded.contains(&message.id);
                 let streaming = self.streaming_message_id() == Some(message.id.as_str());
-                let body = self.chat.text_states.get(&message.id).cloned();
-                let thinking_state = self.chat.thinking_states.get(&message.id).cloned();
                 let show_thinking = self.settings.show_thinking;
                 let error = message.error.clone();
                 let usage = message.usage;
-                let message_id = message.id.clone();
                 let copy_text = message.text();
 
                 // Tool call status
@@ -673,138 +714,191 @@ impl RelayApp {
                         }),
                 );
 
-                if show_thinking && (!thinking.trim().is_empty() || thinking_state.is_some()) {
-                    let toggle_id = message_id.clone();
-                    block = block.child(
-                        v_flex()
-                            .gap_1()
-                            .child(
-                                Button::new(SharedString::from(format!("thinking-{}", message.id)))
-                                    .ghost()
-                                    .small()
-                                    .icon(Icon::new(if expanded {
-                                        IconName::ChevronDown
-                                    } else {
-                                        IconName::ChevronRight
-                                    }))
-                                    .label("Reasoning")
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !this.chat.expanded.remove(&toggle_id) {
-                                            this.chat.expanded.insert(toggle_id.clone());
-                                        }
-                                        cx.notify();
-                                    })),
-                            )
-                            .when(expanded, |this| {
-                                this.child(
-                                    div()
-                                        .border_l_2()
-                                        .border_color(theme.border)
-                                        .pl_3()
-                                        .py_1()
-                                        .text_sm()
-                                        .text_color(theme.muted_foreground)
-                                        .when_some(thinking_state.clone(), |this, state| {
-                                            this.child(
-                                                TextView::new(&state)
+                // Render the blocks in stored (chronological) order, so a tool
+                // card sits between the text written before and after it.
+                let segments = assistant_segments(&message.blocks);
+                if !segments.iter().any(|s| matches!(s, Segment::Text(_))) {
+                    block = block.child(div().min_h(px(24.)));
+                }
+                for segment in segments {
+                    match segment {
+                        Segment::Thinking(index) => {
+                            if !show_thinking {
+                                continue;
+                            }
+                            let key = block_key(&message.id, index);
+                            let expanded = self.chat.expanded.contains(&key);
+                            let state = self.chat.thinking_states.get(&key).cloned();
+                            let fallback = message.blocks[index]
+                                .as_thinking()
+                                .unwrap_or_default()
+                                .to_owned();
+                            let toggle_key = key.clone();
+                            block = block.child(
+                                v_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(SharedString::from(format!("thinking-{key}")))
+                                            .ghost()
+                                            .small()
+                                            .icon(Icon::new(if expanded {
+                                                IconName::ChevronDown
+                                            } else {
+                                                IconName::ChevronRight
+                                            }))
+                                            .label("Reasoning")
+                                            .on_click(cx.listener(move |this, _, _, cx| {
+                                                if !this.chat.expanded.remove(&toggle_key) {
+                                                    this.chat.expanded.insert(toggle_key.clone());
+                                                }
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .when(expanded, |this| {
+                                        this.child(
+                                            div()
+                                                .border_l_2()
+                                                .border_color(theme.border)
+                                                .pl_3()
+                                                .py_1()
+                                                .text_sm()
+                                                .text_color(theme.muted_foreground)
+                                                .child(match state {
+                                                    Some(state) => TextView::new(&state)
+                                                        .selectable(true)
+                                                        .scrollable(false),
+                                                    // No cached state (never expected):
+                                                    // render the stored text directly.
+                                                    None => TextView::markdown(
+                                                        SharedString::from(key.clone()),
+                                                        SharedString::from(fallback),
+                                                    )
                                                     .selectable(true)
                                                     .scrollable(false),
-                                            )
-                                        }),
-                                )
-                            }),
-                    );
-                }
-
-                // Render tool calls/results
-                if !tool_uses.is_empty() {
-                    let mut tools_col = v_flex().gap_2();
-                    for (id, name, args) in &tool_uses {
-                        let result = tool_results.get(id);
-                        let running = result.is_none();
-                        let arg_summary = tool_arg_summary(name, args);
-                        let failed = result.is_some_and(|(_, is_error)| *is_error);
-                        let out_text = result.map(|(output, _)| output.clone()).unwrap_or_default();
-                        let short_out = truncate_preview(&out_text, 600);
-                        tools_col = tools_col.child(
-                            div()
-                                .w_full()
-                                .rounded(theme.radius)
-                                .border_1()
-                                .border_color(if running { theme.primary } else { theme.border })
-                                .bg(theme.muted)
-                                .px_3()
-                                .py_2()
-                                .child(
-                                    v_flex()
-                                        .gap_1()
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(
-                                                    Icon::new(IconName::Terminal)
-                                                        .small()
-                                                        .text_color(theme.muted_foreground),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_xs()
-                                                        .font_semibold()
-                                                        .child(SharedString::from(name.clone())),
-                                                )
-                                                .when(running, |this| {
-                                                    this.child(Spinner::new().xsmall())
-                                                })
-                                                .when(!running, |this| {
-                                                    this.child(if failed {
-                                                        Icon::new(IconName::CircleAlert)
-                                                            .small()
-                                                            .text_color(theme.danger)
-                                                    } else {
-                                                        Icon::new(IconName::CircleCheck)
-                                                            .small()
-                                                            .text_color(theme.success)
-                                                    })
-                                                })
-                                                .when(!arg_summary.is_empty(), |this| {
-                                                    this.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .text_color(theme.muted_foreground)
-                                                            .text_ellipsis()
-                                                            .child(SharedString::from(arg_summary)),
-                                                    )
                                                 }),
                                         )
-                                        .when(!short_out.is_empty(), |this| {
-                                            this.child(
-                                                div()
-                                                    .mt_1()
-                                                    .rounded(px(4.))
-                                                    .bg(theme.background)
-                                                    .px_2()
-                                                    .py_1()
-                                                    .text_xs()
-                                                    .font_family(theme.mono_font_family.clone())
-                                                    .whitespace_normal()
-                                                    .child(SharedString::from(short_out)),
-                                            )
-                                        }),
+                                    }),
+                            );
+                        }
+                        Segment::Text(index) => {
+                            let key = block_key(&message.id, index);
+                            let view = match self.chat.text_states.get(&key) {
+                                Some(state) => TextView::new(state),
+                                None => TextView::markdown(
+                                    SharedString::from(key.clone()),
+                                    SharedString::from(
+                                        message.blocks[index]
+                                            .as_text()
+                                            .unwrap_or_default()
+                                            .to_owned(),
+                                    ),
                                 ),
-                        );
+                            };
+                            block = block.child(
+                                div()
+                                    .min_h(px(24.))
+                                    .child(view.selectable(true).scrollable(false).text_sm()),
+                            );
+                        }
+                        Segment::Tools(indices) => {
+                            let mut tools_col = v_flex().gap_2();
+                            for index in indices {
+                                let ContentBlock::ToolUse {
+                                    id,
+                                    name,
+                                    arguments: args,
+                                } = &message.blocks[index]
+                                else {
+                                    continue;
+                                };
+                                let result = tool_results.get(id);
+                                let running = result.is_none();
+                                let arg_summary = tool_arg_summary(name, args);
+                                let failed = result.is_some_and(|(_, is_error)| *is_error);
+                                let out_text =
+                                    result.map(|(output, _)| output.clone()).unwrap_or_default();
+                                let short_out = truncate_preview(&out_text, 600);
+                                tools_col = tools_col.child(
+                                    div()
+                                        .w_full()
+                                        .rounded(theme.radius)
+                                        .border_1()
+                                        .border_color(if running {
+                                            theme.primary
+                                        } else {
+                                            theme.border
+                                        })
+                                        .bg(theme.muted)
+                                        .px_3()
+                                        .py_2()
+                                        .child(
+                                            v_flex()
+                                                .gap_1()
+                                                .child(
+                                                    h_flex()
+                                                        .gap_2()
+                                                        .items_center()
+                                                        .child(
+                                                            Icon::new(IconName::Terminal)
+                                                                .small()
+                                                                .text_color(theme.muted_foreground),
+                                                        )
+                                                        .child(
+                                                            div().text_xs().font_semibold().child(
+                                                                SharedString::from(name.clone()),
+                                                            ),
+                                                        )
+                                                        .when(running, |this| {
+                                                            this.child(Spinner::new().xsmall())
+                                                        })
+                                                        .when(!running, |this| {
+                                                            this.child(if failed {
+                                                                Icon::new(IconName::CircleAlert)
+                                                                    .small()
+                                                                    .text_color(theme.danger)
+                                                            } else {
+                                                                Icon::new(IconName::CircleCheck)
+                                                                    .small()
+                                                                    .text_color(theme.success)
+                                                            })
+                                                        })
+                                                        .when(!arg_summary.is_empty(), |this| {
+                                                            this.child(
+                                                                div()
+                                                                    .text_xs()
+                                                                    .text_color(
+                                                                        theme.muted_foreground,
+                                                                    )
+                                                                    .text_ellipsis()
+                                                                    .child(SharedString::from(
+                                                                        arg_summary,
+                                                                    )),
+                                                            )
+                                                        }),
+                                                )
+                                                .when(!short_out.is_empty(), |this| {
+                                                    this.child(
+                                                        div()
+                                                            .mt_1()
+                                                            .rounded(px(4.))
+                                                            .bg(theme.background)
+                                                            .px_2()
+                                                            .py_1()
+                                                            .text_xs()
+                                                            .font_family(
+                                                                theme.mono_font_family.clone(),
+                                                            )
+                                                            .whitespace_normal()
+                                                            .child(SharedString::from(short_out)),
+                                                    )
+                                                }),
+                                        ),
+                                );
+                            }
+                            block = block.child(tools_col);
+                        }
                     }
-                    block = block.child(tools_col);
                 }
-
-                block = block.child(div().min_h(px(24.)).when_some(body, |this, state| {
-                    this.child(
-                        TextView::new(&state)
-                            .selectable(true)
-                            .scrollable(false)
-                            .text_sm(),
-                    )
-                }));
 
                 if let Some(error) = error {
                     block = block.child(
@@ -1603,4 +1697,93 @@ fn guarantee_item(
                         .child(detail),
                 ),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tool_use(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    fn tool_result(id: &str) -> ContentBlock {
+        ContentBlock::ToolResult {
+            id: id.into(),
+            output: "ok".into(),
+            is_error: false,
+        }
+    }
+
+    #[test]
+    fn a_legacy_single_text_block_is_one_segment() {
+        let blocks = vec![ContentBlock::text("whole answer")];
+        assert_eq!(assistant_segments(&blocks), [Segment::Text(0)]);
+    }
+
+    #[test]
+    fn tool_cards_sit_between_the_text_parts() {
+        let blocks = vec![
+            ContentBlock::thinking("plan", "claude"),
+            ContentBlock::text("I'll check."),
+            tool_use("c1"),
+            tool_result("c1"),
+            ContentBlock::text("Not found."),
+        ];
+        assert_eq!(
+            assistant_segments(&blocks),
+            [
+                Segment::Thinking(0),
+                Segment::Text(1),
+                Segment::Tools(vec![2]),
+                Segment::Text(4),
+            ]
+        );
+    }
+
+    #[test]
+    fn parallel_calls_share_one_run_and_results_get_no_segment() {
+        let blocks = vec![
+            ContentBlock::text("a"),
+            tool_use("c1"),
+            tool_use("c2"),
+            tool_result("c1"),
+            tool_result("c2"),
+            ContentBlock::text("b"),
+            tool_use("c3"),
+            tool_result("c3"),
+        ];
+        assert_eq!(
+            assistant_segments(&blocks),
+            [
+                Segment::Text(0),
+                Segment::Tools(vec![1, 2]),
+                Segment::Text(5),
+                Segment::Tools(vec![6]),
+            ]
+        );
+    }
+
+    #[test]
+    fn blank_blocks_and_attachments_are_skipped() {
+        let blocks = vec![
+            ContentBlock::text("  \n"),
+            ContentBlock::thinking("", "claude"),
+            ContentBlock::Unknown,
+            ContentBlock::text("x"),
+        ];
+        assert_eq!(assistant_segments(&blocks), [Segment::Text(3)]);
+        assert!(assistant_segments(&[]).is_empty());
+    }
+
+    #[test]
+    fn block_keys_are_unique_per_message_and_index() {
+        assert_ne!(block_key("m1", 1), block_key("m1", 11));
+        assert_ne!(block_key("m1", 1), block_key("m11", 1));
+        assert_eq!(block_key("m1", 2), "m1#2");
+    }
 }

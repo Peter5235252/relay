@@ -78,16 +78,15 @@ pub struct TurnOutcome {
 
 /// Pure state machine that builds the assistant message for one turn.
 ///
-/// Text and reasoning chunks extend the message's first text and thinking
-/// block (the same shape the store has always held); tool calls and results
-/// are appended in arrival order. Usage events merge with
-/// [`Usage::merge_max`].
+/// Blocks are chronological: a text or reasoning chunk extends the message's
+/// last block when it is the same kind, and otherwise starts a new block, so a
+/// turn reads `[Thinking, Text, ToolUse, ToolResult, Text]` in the order it
+/// happened. Tool calls and results are appended in arrival order. Usage
+/// events merge with [`Usage::merge_max`].
 #[derive(Debug, Clone)]
 pub struct TurnAccumulator {
     provider: Provider,
     message: ChatMessage,
-    text: String,
-    thinking: String,
     usage: Option<Usage>,
 }
 
@@ -97,8 +96,6 @@ impl TurnAccumulator {
         Self {
             provider,
             message: ChatMessage::assistant(model_slug, Vec::new(), None),
-            text: String::new(),
-            thinking: String::new(),
             usage: None,
         }
     }
@@ -113,12 +110,10 @@ impl TurnAccumulator {
         match event {
             StreamEvent::Text(chunk) => {
                 self.message.append_text(chunk);
-                self.text.push_str(chunk);
                 TurnUpdate::Text(chunk)
             }
             StreamEvent::Thinking(chunk) => {
                 self.message.append_thinking(chunk, self.provider.id());
-                self.thinking.push_str(chunk);
                 TurnUpdate::Thinking(chunk)
             }
             StreamEvent::Usage(usage) => {
@@ -169,14 +164,15 @@ impl TurnAccumulator {
         &self.message
     }
 
-    /// All visible text received so far, with no block separators.
-    pub fn text(&self) -> &str {
-        &self.text
+    /// All visible text received so far, with a paragraph break between the
+    /// parts that were separated by tool calls (see [`ChatMessage::text`]).
+    pub fn text(&self) -> String {
+        self.message.text()
     }
 
-    /// All reasoning text received so far, with no block separators.
-    pub fn thinking(&self) -> &str {
-        &self.thinking
+    /// All reasoning text received so far (see [`ChatMessage::thinking`]).
+    pub fn thinking(&self) -> String {
+        self.message.thinking()
     }
 
     /// Usage merged across every report so far.
@@ -193,10 +189,12 @@ impl TurnAccumulator {
         let error = if cancelled { None } else { error };
         let mut message = self.message;
         message.error = error.clone();
+        let text = message.text();
+        let thinking = message.thinking();
         FinishedTurn {
             message,
-            text: self.text,
-            thinking: self.thinking,
+            text,
+            thinking,
             usage: self.usage,
             error,
             cancelled,
@@ -209,7 +207,8 @@ impl TurnAccumulator {
 pub struct FinishedTurn {
     /// The assistant message (with `usage` and `error` set).
     pub message: ChatMessage,
-    /// Visible answer text.
+    /// Visible answer text; parts separated by tool calls are joined with a
+    /// blank line.
     pub text: String,
     /// Reasoning text, whether or not the front end displays it.
     pub thinking: String,

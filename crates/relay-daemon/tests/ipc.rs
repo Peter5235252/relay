@@ -545,13 +545,17 @@ async fn invalid_attachments_are_rejected_before_anything_is_created() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn usage_merges_across_requests_and_failed_tools_are_flagged() {
-    // First request: the model asks to read a file that does not exist.
-    let first = sse_response(&[concat!(
-        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
-        "\"function\":{\"name\":\"read_file\",",
-        "\"arguments\":\"{\\\"path\\\":\\\"/nonexistent/relay-ipc-test.txt\\\"}\"}}]}}],",
-        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8,\"total_tokens\":18}}"
-    )]);
+    // First request: the model says what it will do, then asks to read a file
+    // that does not exist.
+    let first = sse_response(&[
+        "{\"choices\":[{\"delta\":{\"content\":\"Reading the file. \"}}]}",
+        concat!(
+            "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+            "\"function\":{\"name\":\"read_file\",",
+            "\"arguments\":\"{\\\"path\\\":\\\"/nonexistent/relay-ipc-test.txt\\\"}\"}}]}}],",
+            "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8,\"total_tokens\":18}}"
+        ),
+    ]);
     // Second request: a final answer with a larger prompt but fewer outputs.
     let second = sse_response(&[concat!(
         "{\"choices\":[{\"delta\":{\"content\":\"Could not read it.\"}}],",
@@ -595,6 +599,33 @@ async fn usage_merges_across_requests_and_failed_tools_are_flagged() {
     let last = usage_events.last().expect("usage event");
     assert_eq!(last["input_tokens"], json!(20));
     assert_eq!(last["output_tokens"], json!(8));
+
+    // The text before and after the tool call is joined with a paragraph break.
+    assert_eq!(
+        result["text"],
+        json!("Reading the file. \n\nCould not read it.")
+    );
+    // The stored assistant message is chronological: text, call, result, text.
+    let conversation_id = result["conversation_id"].as_str().expect("conversation id");
+    let stored = client
+        .call(
+            "conversations.get",
+            json!({"conversation_id": conversation_id}),
+        )
+        .await
+        .expect("stored conversation");
+    let blocks = stored["messages"][1]["blocks"].as_array().expect("blocks");
+    let kinds: Vec<&str> = blocks
+        .iter()
+        .map(|block| block["type"].as_str().expect("block type"))
+        .collect();
+    assert_eq!(
+        kinds,
+        ["text", "tool_use", "tool_result", "text"],
+        "{blocks:?}"
+    );
+    assert_eq!(blocks[0]["text"], json!("Reading the file. "));
+    assert_eq!(blocks[3]["text"], json!("Could not read it."));
 
     stop(&mut client, handle).await;
     let _ = std::fs::remove_dir_all(dir);

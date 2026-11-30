@@ -1636,7 +1636,7 @@ mod tests {
             acc.apply(event);
         }
         let turn = acc.finish(TurnOutcome::default());
-        assert_eq!(turn.text, "Reading. Done.");
+        assert_eq!(turn.text, "Reading. \n\nDone.");
         assert_eq!(turn.thinking, "hmm ok");
         assert_eq!(turn.usage, Some(relay_core::Usage::new(40, 9, 0, 0)));
         assert!(turn.should_persist());
@@ -1654,7 +1654,7 @@ mod tests {
             .collect();
         assert_eq!(
             kinds,
-            ["thinking", "text", "use", "use", "result", "result"]
+            ["thinking", "text", "use", "use", "result", "result", "text"]
         );
         let flags: Vec<bool> = turn
             .message

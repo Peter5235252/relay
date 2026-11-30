@@ -174,6 +174,7 @@ pub fn conversation_markdown(title: &str, messages: &[ChatMessage]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ContentBlock;
 
     #[test]
     fn reasoning_is_stripped_from_requests() {
@@ -183,6 +184,45 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert!(!history[0].text.contains("private"));
         assert!(history[0].text.contains("borrow checker"));
+    }
+
+    fn two_part_assistant() -> ChatMessage {
+        ChatMessage::assistant(
+            "gpt-6.2-astra",
+            vec![
+                ContentBlock::text("I'll check that file first."),
+                ContentBlock::ToolUse {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                },
+                ContentBlock::ToolResult {
+                    id: "c1".into(),
+                    output: "error: no such file".into(),
+                    is_error: true,
+                },
+                ContentBlock::text("The file doesn't exist."),
+            ],
+            None,
+        )
+    }
+
+    #[test]
+    fn multi_part_assistant_history_is_one_paragraph_separated_turn() {
+        let history = request_history(&[ChatMessage::user("hi"), two_part_assistant()]);
+        assert_eq!(history.len(), 2);
+        assert_eq!(
+            history[1].text,
+            "I'll check that file first.\n\nThe file doesn't exist."
+        );
+        assert!(history[1].tool_calls.is_empty());
+        assert!(history[1].tool_call_id.is_none());
+    }
+
+    #[test]
+    fn markdown_export_separates_text_parts() {
+        let md = conversation_markdown("T", &[two_part_assistant()]);
+        assert!(md.contains("I'll check that file first.\n\nThe file doesn't exist."));
     }
 
     #[test]

@@ -35,6 +35,7 @@ use relay_store::Store;
 use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
+use crate::chat::block_key;
 use crate::keys;
 use crate::models::{self, ModelSelect};
 use crate::settings::{SettingsEvent, SettingsView};
@@ -62,13 +63,14 @@ pub struct ChatState {
     pub(crate) model_select: ModelSelect,
     pub(crate) reasoning_select: Option<Entity<SelectState<SearchableVec<SharedString>>>>,
     pub(crate) approval_select: Entity<SelectState<SearchableVec<SharedString>>>,
-    /// Markdown state per assistant message.
+    /// Markdown state per text block of an assistant message, keyed by
+    /// [`crate::chat::block_key`].
     pub(crate) text_states: HashMap<String, Entity<TextViewState>>,
     /// Decoded image cache keyed by a hash of (media type, base64 data).
     pub(crate) image_cache: HashMap<String, std::sync::Arc<gpui_kit::Image>>,
-    /// Markdown state per reasoning block.
+    /// Markdown state per reasoning block, keyed like `text_states`.
     pub(crate) thinking_states: HashMap<String, Entity<TextViewState>>,
-    /// Assistant messages whose reasoning section is expanded.
+    /// Reasoning blocks (by block key) that are expanded.
     pub(crate) expanded: HashSet<String>,
     pub(crate) scroll: gpui_kit::ScrollHandle,
     pub(crate) presets: Vec<PersonalityPreset>,
@@ -85,6 +87,15 @@ impl ChatState {
         self.thinking_states.clear();
         self.image_cache.clear();
         self.expanded.clear();
+    }
+
+    /// Forget the render state of every block of one message.
+    fn drop_message_states(&mut self, message_id: &str) {
+        let prefix = format!("{message_id}#");
+        self.text_states.retain(|key, _| !key.starts_with(&prefix));
+        self.thinking_states
+            .retain(|key, _| !key.starts_with(&prefix));
+        self.expanded.retain(|key| !key.starts_with(&prefix));
     }
 }
 
@@ -569,13 +580,19 @@ impl RelayApp {
                 continue;
             }
             let id = self.messages[index].id.clone();
-            let text = self.messages[index].text();
-            let thinking = self.messages[index].thinking();
-            let state = cx.new(|cx| TextViewState::markdown(&text, cx));
-            self.chat.text_states.insert(id.clone(), state);
-            if !thinking.trim().is_empty() {
-                let state = cx.new(|cx| TextViewState::markdown(&thinking, cx));
-                self.chat.thinking_states.insert(id, state);
+            for (block_index, block) in self.messages[index].blocks.iter().enumerate() {
+                let key = block_key(&id, block_index);
+                match block {
+                    ContentBlock::Text { text } if !text.trim().is_empty() => {
+                        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                        self.chat.text_states.insert(key, state);
+                    }
+                    ContentBlock::Thinking { text, .. } if !text.trim().is_empty() => {
+                        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                        self.chat.thinking_states.insert(key, state);
+                    }
+                    _ => {}
+                }
             }
         }
     }
@@ -1168,12 +1185,6 @@ impl RelayApp {
         let acc = TurnAccumulator::for_model(&model);
         let assistant = acc.message().clone();
         let message_id = assistant.id.clone();
-        let text_state = cx.new(|cx| TextViewState::markdown("", cx));
-        let thinking_state = cx.new(|cx| TextViewState::markdown("", cx));
-        self.chat.text_states.insert(message_id.clone(), text_state);
-        self.chat
-            .thinking_states
-            .insert(message_id.clone(), thinking_state);
         self.messages.push(assistant);
         self.chat
             .composer
@@ -1189,8 +1200,7 @@ impl RelayApp {
             Ok(started) => started,
             Err(error) => {
                 self.messages.retain(|message| message.id != message_id);
-                self.chat.text_states.remove(&message_id);
-                self.chat.thinking_states.remove(&message_id);
+                self.chat.drop_message_states(&message_id);
                 window.push_notification(
                     Notification::error(format!("Could not start the request: {error}")),
                     cx,
@@ -1275,16 +1285,32 @@ impl RelayApp {
         }
         match update {
             TurnUpdate::Text(chunk) => {
-                if let Some(state) = self.chat.text_states.get(message_id) {
-                    state.update(cx, |state, cx| state.push_str(chunk, cx));
-                }
+                // The accumulator just extended (or started) the last block,
+                // so that block's view is the one to feed.
+                let key = block_key(message_id, self.messages[index].blocks.len() - 1);
+                let state = match self.chat.text_states.get(&key) {
+                    Some(state) => state.clone(),
+                    None => {
+                        let state = cx.new(|cx| TextViewState::markdown("", cx));
+                        self.chat.text_states.insert(key, state.clone());
+                        state
+                    }
+                };
+                state.update(cx, |state, cx| state.push_str(chunk, cx));
                 self.chat.scroll.scroll_to_bottom();
                 cx.notify();
             }
             TurnUpdate::Thinking(chunk) => {
-                if let Some(state) = self.chat.thinking_states.get(message_id) {
-                    state.update(cx, |state, cx| state.push_str(chunk, cx));
-                }
+                let key = block_key(message_id, self.messages[index].blocks.len() - 1);
+                let state = match self.chat.thinking_states.get(&key) {
+                    Some(state) => state.clone(),
+                    None => {
+                        let state = cx.new(|cx| TextViewState::markdown("", cx));
+                        self.chat.thinking_states.insert(key, state.clone());
+                        state
+                    }
+                };
+                state.update(cx, |state, cx| state.push_str(chunk, cx));
                 self.chat.scroll.scroll_to_bottom();
                 cx.notify();
             }
@@ -1337,8 +1363,7 @@ impl RelayApp {
             self.messages[index] = finished.message;
         } else {
             self.messages.remove(index);
-            self.chat.text_states.remove(message_id);
-            self.chat.thinking_states.remove(message_id);
+            self.chat.drop_message_states(message_id);
         }
 
         if let Ok(summary) = self.store.conversation(&conversation_id) {

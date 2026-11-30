@@ -296,3 +296,76 @@ fn recent_user_texts_are_oldest_first_and_skip_other_roles() {
     assert_eq!(last_two, ["two", "three"]);
     assert!(store.recent_user_texts(0).expect("recent").is_empty());
 }
+
+fn multi_part_assistant() -> ChatMessage {
+    ChatMessage::assistant(
+        "gpt-6.2-sol",
+        vec![
+            ContentBlock::text("I'll check that file first."),
+            ContentBlock::ToolUse {
+                id: "c1".into(),
+                name: "read_file".into(),
+                arguments: serde_json::json!({"path": "a.txt"}),
+            },
+            ContentBlock::ToolResult {
+                id: "c1".into(),
+                output: "error: no such file".into(),
+                is_error: true,
+            },
+            ContentBlock::text("The file doesn't exist."),
+        ],
+        None,
+    )
+}
+
+#[test]
+fn multi_part_messages_keep_block_order_and_separate_search_text() {
+    let store = store();
+    let id = store.create_conversation("gpt-6.2-sol").expect("create");
+    store
+        .append_message(&id, &ChatMessage::user("Is there an a.txt?"))
+        .expect("user");
+    store
+        .append_message(&id, &multi_part_assistant())
+        .expect("assistant");
+
+    // Blocks come back in the stored order.
+    let messages = store.messages(&id).expect("messages");
+    assert_eq!(messages[1].blocks, multi_part_assistant().blocks);
+    assert_eq!(
+        messages[1].text(),
+        "I'll check that file first.\n\nThe file doesn't exist."
+    );
+
+    // The sidebar preview is derived from search_text: the parts are separated
+    // (whitespace-collapsed), never run together.
+    let summaries = store.list_conversations().expect("list");
+    assert_eq!(
+        summaries[0].preview.as_deref(),
+        Some("I'll check that file first. The file doesn't exist.")
+    );
+
+    // Words from either part are searchable.
+    assert_eq!(
+        store.search_conversations("exist").expect("search").len(),
+        1
+    );
+    assert_eq!(
+        store.search_conversations("first").expect("search").len(),
+        1
+    );
+}
+
+#[test]
+fn single_block_messages_from_older_versions_still_load() {
+    let store = store();
+    let id = store.create_conversation("gpt-6.2-sol").expect("create");
+    let old = ChatMessage::assistant(
+        "gpt-6.2-sol",
+        vec![ContentBlock::text("I'll check.The file is gone.")],
+        None,
+    );
+    store.append_message(&id, &old).expect("append");
+    let messages = store.messages(&id).expect("messages");
+    assert_eq!(messages[0].text(), "I'll check.The file is gone.");
+}

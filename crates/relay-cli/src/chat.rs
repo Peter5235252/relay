@@ -102,6 +102,10 @@ struct Live {
     thinking_line: String,
     thinking_open: bool,
     wrote_text: bool,
+    /// A tool call came after some answer text: put a blank line before the
+    /// next text so the parts read as separate paragraphs (matching the
+    /// stored text, which joins them with a blank line).
+    gap_before_text: bool,
 }
 
 impl Live {
@@ -113,6 +117,7 @@ impl Live {
             thinking_line: String::new(),
             thinking_open: false,
             wrote_text: false,
+            gap_before_text: false,
         }
     }
 
@@ -129,6 +134,10 @@ impl Live {
         }
         self.end_thinking();
         if !chunk.trim().is_empty() {
+            if self.gap_before_text {
+                self.emit("\n");
+                self.gap_before_text = false;
+            }
             self.wrote_text = true;
         }
         let rendered = self.markdown.push(chunk);
@@ -173,6 +182,15 @@ impl Live {
         self.end_thinking();
         let rendered = self.markdown.flush_line();
         self.emit(&rendered);
+    }
+
+    /// A tool call starts: end the current line, and remember to separate any
+    /// text that follows from the text already written.
+    fn tool_boundary(&mut self) {
+        self.break_line();
+        if self.wrote_text {
+            self.gap_before_text = true;
+        }
     }
 
     fn finish(&mut self) {
@@ -935,7 +953,7 @@ async fn stream_assistant(
                     }
                     TurnUpdate::ToolCall(call) => {
                         spinner.pause();
-                        live.break_line();
+                        live.tool_boundary();
                         if !silent {
                             eprintln!(
                                 "\n  {} {} {}",
@@ -1916,6 +1934,55 @@ fn print_settings(ctx: &CliContext, session: &ChatSession) {
 // MARK: Rendering
 
 /// Render every message with 1-based indices.
+/// Render an assistant message's blocks in stored order. Text parts are
+/// separate paragraphs; tool calls and results appear where they happened.
+fn render_assistant_blocks(blocks: &[ContentBlock], show_thinking: bool) -> String {
+    let mut out = String::new();
+    let mut after_text = false;
+    for block in blocks {
+        let was_text = std::mem::take(&mut after_text);
+        match block {
+            ContentBlock::Thinking { text, .. } if show_thinking && !text.trim().is_empty() => {
+                out.push_str(&format!("{}\n", output::dim("  reasoning")));
+                for line in text.trim().lines() {
+                    out.push_str("  ");
+                    out.push_str(&output::dim(line));
+                    out.push('\n');
+                }
+            }
+            ContentBlock::Text { text } if !text.trim().is_empty() => {
+                if was_text {
+                    out.push('\n');
+                }
+                out.push_str(&output::render_markdown(text.trim()));
+                after_text = true;
+            }
+            ContentBlock::ToolUse {
+                name, arguments, ..
+            } => {
+                out.push_str(&format!(
+                    "  {} {} {}\n",
+                    output::cyan("↳"),
+                    output::bold(name),
+                    output::dim(&output::truncate(
+                        &serde_json::to_string(arguments).unwrap_or_default(),
+                        400
+                    ))
+                ));
+            }
+            ContentBlock::ToolResult { output: result, .. } => {
+                out.push_str(&format!(
+                    "  {} {}\n",
+                    output::dim("←"),
+                    output::dim(&output::truncate(result, 400))
+                ));
+            }
+            _ => after_text = was_text,
+        }
+    }
+    out
+}
+
 pub fn render_messages(
     messages: &[ChatMessage],
     show_thinking: bool,
@@ -1964,23 +2031,13 @@ fn render_messages_from(
         out.push_str(&header);
         out.push('\n');
 
-        if show_thinking {
-            let thinking = message.thinking();
-            if !thinking.trim().is_empty() {
-                out.push_str(&format!("{}\n", output::dim("  reasoning")));
-                for line in thinking.trim().lines() {
-                    out.push_str("  ");
-                    out.push_str(&output::dim(line));
-                    out.push('\n');
-                }
-            }
-        }
-
-        let text = message.text();
-        if !text.trim().is_empty() {
-            if message.role == Role::Assistant {
-                out.push_str(&output::render_markdown(text.trim()));
-            } else {
+        if message.role == Role::Assistant {
+            // Blocks in the order they happened: reasoning, text, a tool
+            // call and its result, more text.
+            out.push_str(&render_assistant_blocks(&message.blocks, show_thinking));
+        } else {
+            let text = message.text();
+            if !text.trim().is_empty() {
                 for line in text.trim().lines() {
                     out.push_str("  ");
                     out.push_str(line);
@@ -1994,32 +2051,6 @@ fn render_messages_from(
                 message.images().len(),
                 if message.images().len() == 1 { "" } else { "s" }
             ));
-        }
-
-        for block in &message.blocks {
-            match block {
-                ContentBlock::ToolUse {
-                    name, arguments, ..
-                } => {
-                    out.push_str(&format!(
-                        "  {} {} {}\n",
-                        output::cyan("↳"),
-                        output::bold(name),
-                        output::dim(&output::truncate(
-                            &serde_json::to_string(arguments).unwrap_or_default(),
-                            400
-                        ))
-                    ));
-                }
-                ContentBlock::ToolResult { output: result, .. } => {
-                    out.push_str(&format!(
-                        "  {} {}\n",
-                        output::dim("←"),
-                        output::dim(&output::truncate(result, 400))
-                    ));
-                }
-                _ => {}
-            }
         }
 
         if let Some(error) = &message.error {
@@ -2721,5 +2752,77 @@ mod tool_result_line_tests {
         let failed = tool_result_line("run_command", "error: denied by user", true);
         assert!(failed.contains('✗') && !failed.contains('✓'), "{failed}");
         assert!(failed.contains("run_command") && failed.contains("denied by user"));
+    }
+}
+
+#[cfg(test)]
+mod assistant_block_render_tests {
+    #![allow(clippy::expect_used)]
+    use super::*;
+
+    fn tool_use() -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: "c1".into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({"path": "a.txt"}),
+        }
+    }
+
+    fn tool_result() -> ContentBlock {
+        ContentBlock::ToolResult {
+            id: "c1".into(),
+            output: "error: no such file".into(),
+            is_error: true,
+        }
+    }
+
+    #[test]
+    fn tool_lines_sit_between_the_text_parts() {
+        let blocks = vec![
+            ContentBlock::text("Checking first."),
+            tool_use(),
+            tool_result(),
+            ContentBlock::text("It is missing."),
+        ];
+        let out = render_assistant_blocks(&blocks, false);
+        let first = out.find("Checking first.").expect("first part");
+        let call = out.find("read_file").expect("tool call");
+        let result = out.find("no such file").expect("tool result");
+        let second = out.find("It is missing.").expect("second part");
+        assert!(first < call && call < result && result < second, "{out}");
+    }
+
+    #[test]
+    fn adjacent_text_parts_are_separate_paragraphs() {
+        let blocks = vec![
+            ContentBlock::text("One."),
+            ContentBlock::thinking("hidden", "claude"),
+            ContentBlock::text("Two."),
+        ];
+        let out = render_assistant_blocks(&blocks, false);
+        assert!(!out.contains("hidden"));
+        let one = out.find("One.").expect("one");
+        let two = out.find("Two.").expect("two");
+        assert!(out[one..two].contains("\n\n"), "{out:?}");
+    }
+
+    #[test]
+    fn a_legacy_single_block_renders_unchanged() {
+        let blocks = vec![ContentBlock::text("Just text.")];
+        assert_eq!(
+            render_assistant_blocks(&blocks, true),
+            output::render_markdown("Just text.")
+        );
+    }
+
+    #[test]
+    fn reasoning_shows_in_place_only_when_enabled() {
+        let blocks = vec![
+            ContentBlock::thinking("plan it", "claude"),
+            ContentBlock::text("Answer."),
+        ];
+        let shown = render_assistant_blocks(&blocks, true);
+        assert!(shown.find("plan it").expect("reasoning") < shown.find("Answer.").expect("text"));
+        assert!(!render_assistant_blocks(&blocks, false).contains("plan it"));
     }
 }

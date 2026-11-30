@@ -247,27 +247,19 @@ impl ChatMessage {
         self
     }
 
-    /// Concatenated visible text.
+    /// All visible text, with a blank line between separate text blocks.
+    ///
+    /// An agent turn stores its text in chronological blocks (text, tool
+    /// call, more text), so every place that needs the message as plain text
+    /// (search, previews, export, replay, estimates) goes through this one
+    /// helper. Blocks that are empty or whitespace-only are skipped.
     pub fn text(&self) -> String {
-        let mut out = String::new();
-        for block in &self.blocks {
-            if let Some(text) = block.as_text() {
-                if !out.is_empty() {
-                    out.push_str("\n\n");
-                }
-                out.push_str(text);
-            }
-        }
-        out
+        join_parts(self.blocks.iter().filter_map(ContentBlock::as_text))
     }
 
-    /// Concatenated reasoning text.
+    /// All reasoning text, with a blank line between separate thinking blocks.
     pub fn thinking(&self) -> String {
-        self.blocks
-            .iter()
-            .filter_map(ContentBlock::as_thinking)
-            .collect::<Vec<_>>()
-            .join("\n\n")
+        join_parts(self.blocks.iter().filter_map(ContentBlock::as_thinking))
     }
 
     /// Whether the message has no visible content. Thinking-only turns are not
@@ -290,31 +282,39 @@ impl ChatMessage {
         Self::new(Role::User, blocks)
     }
 
-    /// Append streamed text to the first text block, creating one if needed.
+    /// Append streamed text.
+    ///
+    /// Extends the last block when it is text; otherwise (no blocks yet, or
+    /// the last block is a tool call, a tool result, or reasoning) starts a
+    /// new text block, so blocks stay in chronological order.
     pub fn append_text(&mut self, chunk: &str) {
-        match self
-            .blocks
-            .iter_mut()
-            .find(|b| matches!(b, ContentBlock::Text { .. }))
-        {
+        match self.blocks.last_mut() {
             Some(ContentBlock::Text { text }) => text.push_str(chunk),
             _ => self.blocks.push(ContentBlock::text(chunk)),
         }
     }
 
-    /// Append streamed reasoning to the first thinking block, creating one if needed.
+    /// Append streamed reasoning, with the same chronological rule as
+    /// [`ChatMessage::append_text`].
     pub fn append_thinking(&mut self, chunk: &str, provider: &str) {
-        match self
-            .blocks
-            .iter_mut()
-            .find(|b| matches!(b, ContentBlock::Thinking { .. }))
-        {
+        match self.blocks.last_mut() {
             Some(ContentBlock::Thinking { text, .. }) => text.push_str(chunk),
-            _ => {
-                self.blocks.push(ContentBlock::thinking(chunk, provider));
-            }
+            _ => self.blocks.push(ContentBlock::thinking(chunk, provider)),
         }
     }
+}
+
+/// Join non-blank parts with a paragraph break. Parts are kept verbatim
+/// otherwise, so a single block round-trips exactly.
+fn join_parts<'a>(parts: impl Iterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for part in parts.filter(|part| !part.trim().is_empty()) {
+        if !out.is_empty() {
+            out.push_str("\n\n");
+        }
+        out.push_str(part);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -328,9 +328,76 @@ mod tests {
         message.append_thinking("first ", "claude");
         message.append_thinking("second", "claude");
         message.append_text(" world");
-        assert_eq!(message.text(), "Hello world");
+        // The thinking block sits between, so the text lands in a new block.
+        assert_eq!(message.text(), "Hello\n\n world");
         assert_eq!(message.thinking(), "first second");
         assert!(!message.is_empty());
+    }
+
+    fn tool_use(id: &str) -> ContentBlock {
+        ContentBlock::ToolUse {
+            id: id.into(),
+            name: "read_file".into(),
+            arguments: serde_json::json!({}),
+        }
+    }
+
+    #[test]
+    fn text_of_a_single_block_is_verbatim() {
+        let message = ChatMessage::assistant("m", vec![ContentBlock::text("  one\n")], None);
+        assert_eq!(message.text(), "  one\n");
+    }
+
+    #[test]
+    fn text_joins_parts_around_tool_blocks_with_a_paragraph_break() {
+        let message = ChatMessage::assistant(
+            "m",
+            vec![
+                ContentBlock::text("Checking."),
+                tool_use("c1"),
+                ContentBlock::ToolResult {
+                    id: "c1".into(),
+                    output: "error: nope".into(),
+                    is_error: true,
+                },
+                ContentBlock::text("Not found."),
+            ],
+            None,
+        );
+        assert_eq!(message.text(), "Checking.\n\nNot found.");
+    }
+
+    #[test]
+    fn text_skips_empty_and_blank_blocks() {
+        let message = ChatMessage::assistant(
+            "m",
+            vec![
+                ContentBlock::text(""),
+                ContentBlock::text("a"),
+                ContentBlock::text("  \n"),
+                tool_use("c1"),
+                ContentBlock::text("b"),
+            ],
+            None,
+        );
+        assert_eq!(message.text(), "a\n\nb");
+        let blank = ChatMessage::assistant("m", vec![ContentBlock::text(" ")], None);
+        assert_eq!(blank.text(), "");
+    }
+
+    #[test]
+    fn appends_follow_chronological_block_order() {
+        let mut message = ChatMessage::assistant("m", Vec::new(), None);
+        message.append_text("a");
+        message.append_text("b");
+        message.blocks.push(tool_use("c1"));
+        message.append_text("c");
+        message.append_thinking("t", "claude");
+        message.append_thinking("u", "claude");
+        message.append_text("d");
+        assert_eq!(message.blocks.len(), 5);
+        assert_eq!(message.text(), "ab\n\nc\n\nd");
+        assert_eq!(message.thinking(), "tu");
     }
 
     #[test]

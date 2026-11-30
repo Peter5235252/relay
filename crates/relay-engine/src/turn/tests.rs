@@ -64,7 +64,7 @@ fn updates_describe_each_event() {
 }
 
 #[test]
-fn text_and_thinking_accumulate_into_single_blocks() {
+fn text_and_thinking_interleaving_starts_new_blocks() {
     let mut acc = acc();
     run(
         &mut acc,
@@ -75,12 +75,13 @@ fn text_and_thinking_accumulate_into_single_blocks() {
             StreamEvent::Text("lo".into()),
         ],
     );
-    assert_eq!(acc.text(), "Hello");
-    assert_eq!(acc.thinking(), "ab");
+    // Thinking and text interleave, so each switch starts a new block.
+    assert_eq!(acc.text(), "Hel\n\nlo");
+    assert_eq!(acc.thinking(), "a\n\nb");
     let message = acc.message();
-    assert_eq!(message.text(), "Hello");
-    assert_eq!(message.thinking(), "ab");
-    assert_eq!(message.blocks.len(), 2);
+    assert_eq!(message.text(), "Hel\n\nlo");
+    assert_eq!(message.thinking(), "a\n\nb");
+    assert_eq!(message.blocks.len(), 4);
     assert_eq!(message.model.as_deref(), Some("model-x"));
     match &message.blocks[0] {
         ContentBlock::Thinking { provider, .. } => {
@@ -115,10 +116,125 @@ fn tool_calls_and_results_keep_arrival_order() {
             _ => "other".to_owned(),
         })
         .collect();
-    // Streamed text always extends the first text block.
-    assert_eq!(ids, ["text", "use:c1", "use:c2", "result:c1", "result:c2"]);
-    assert_eq!(acc.message().text(), "before after");
-    assert_eq!(acc.text(), "before after");
+    // Text after the tool calls starts its own block.
+    assert_eq!(
+        ids,
+        ["text", "use:c1", "use:c2", "result:c1", "result:c2", "text"]
+    );
+    assert_eq!(acc.message().text(), "before \n\nafter");
+    assert_eq!(acc.text(), "before \n\nafter");
+}
+
+fn kinds(acc: &TurnAccumulator) -> Vec<&'static str> {
+    acc.message()
+        .blocks
+        .iter()
+        .map(|block| match block {
+            ContentBlock::Text { .. } => "text",
+            ContentBlock::Thinking { .. } => "thinking",
+            ContentBlock::ToolUse { .. } => "use",
+            ContentBlock::ToolResult { .. } => "result",
+            _ => "other",
+        })
+        .collect()
+}
+
+#[test]
+fn text_tool_text_yields_four_chronological_blocks() {
+    let mut acc = acc();
+    run(
+        &mut acc,
+        &[
+            StreamEvent::Text("I'll check ".into()),
+            StreamEvent::Text("that file first.".into()),
+            StreamEvent::ToolCall(call("c1")),
+            result("c1", "error: no such file"),
+            StreamEvent::Text("The file ".into()),
+            StreamEvent::Text("doesn't exist.".into()),
+        ],
+    );
+    assert_eq!(kinds(&acc), ["text", "use", "result", "text"]);
+    let texts: Vec<&str> = acc
+        .message()
+        .blocks
+        .iter()
+        .filter_map(ContentBlock::as_text)
+        .collect();
+    assert_eq!(
+        texts,
+        ["I'll check that file first.", "The file doesn't exist."]
+    );
+    let turn = acc.finish(TurnOutcome::default());
+    assert_eq!(
+        turn.text,
+        "I'll check that file first.\n\nThe file doesn't exist."
+    );
+    assert_eq!(turn.message.text(), turn.text);
+    assert!(turn.should_persist());
+}
+
+#[test]
+fn consecutive_deltas_extend_one_block() {
+    let mut acc = acc();
+    run(
+        &mut acc,
+        &[
+            StreamEvent::Thinking("a".into()),
+            StreamEvent::Thinking("b".into()),
+            StreamEvent::Text("x".into()),
+            StreamEvent::Text("y".into()),
+            StreamEvent::Text("z".into()),
+        ],
+    );
+    assert_eq!(kinds(&acc), ["thinking", "text"]);
+    assert_eq!(acc.thinking(), "ab");
+    assert_eq!(acc.text(), "xyz");
+}
+
+#[test]
+fn thinking_after_a_tool_starts_a_new_thinking_block() {
+    let mut acc = acc();
+    run(
+        &mut acc,
+        &[
+            StreamEvent::Thinking("plan".into()),
+            StreamEvent::ToolCall(call("c1")),
+            result("c1", "ok"),
+            StreamEvent::Thinking("reflect".into()),
+            StreamEvent::Text("done".into()),
+        ],
+    );
+    assert_eq!(
+        kinds(&acc),
+        ["thinking", "use", "result", "thinking", "text"]
+    );
+    assert_eq!(acc.thinking(), "plan\n\nreflect");
+}
+
+#[test]
+fn multiple_tool_rounds_alternate_text_and_tools() {
+    let mut acc = acc();
+    run(
+        &mut acc,
+        &[
+            StreamEvent::Text("one".into()),
+            StreamEvent::ToolCall(call("c1")),
+            result("c1", "r1"),
+            StreamEvent::Text("two".into()),
+            StreamEvent::ToolCall(call("c2")),
+            StreamEvent::ToolCall(call("c3")),
+            result("c2", "r2"),
+            result("c3", "r3"),
+            StreamEvent::Text("three".into()),
+        ],
+    );
+    assert_eq!(
+        kinds(&acc),
+        [
+            "text", "use", "result", "text", "use", "use", "result", "result", "text"
+        ]
+    );
+    assert_eq!(acc.text(), "one\n\ntwo\n\nthree");
 }
 
 #[test]

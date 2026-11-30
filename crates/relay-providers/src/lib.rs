@@ -147,3 +147,128 @@ pub(crate) async fn emit(
         .await
         .map_err(|_| ProviderError::Cancelled)
 }
+
+#[cfg(test)]
+mod multi_part_history_tests {
+    use relay_core::{
+        ChatMessage, ContentBlock, ModelSelection, Role, find_model, request_history,
+    };
+    use serde_json::Value;
+
+    use crate::{ChatRequest, anthropic, gemini, local, ollama, openai};
+
+    const JOINED: &str = "I'll check that file first.\n\nThe file doesn't exist.";
+
+    /// A user turn, then an assistant turn the way an agent run stores it:
+    /// text, tool call, tool result, more text. Then a follow-up.
+    fn history() -> Vec<relay_core::RequestMessage> {
+        let assistant = ChatMessage::assistant(
+            "m",
+            vec![
+                ContentBlock::text("I'll check that file first."),
+                ContentBlock::ToolUse {
+                    id: "c1".into(),
+                    name: "read_file".into(),
+                    arguments: serde_json::json!({"path": "a.txt"}),
+                },
+                ContentBlock::ToolResult {
+                    id: "c1".into(),
+                    output: "error: no such file".into(),
+                    is_error: true,
+                },
+                ContentBlock::text("The file doesn't exist."),
+            ],
+            None,
+        );
+        let turns = request_history(&[
+            ChatMessage::user("Is there an a.txt?"),
+            assistant,
+            ChatMessage::user("Thanks"),
+        ]);
+        assert_eq!(turns.len(), 3);
+        assert_eq!(turns[1].role, Role::Assistant);
+        assert_eq!(turns[1].text, JOINED);
+        // Stored tool blocks are never replayed as provider tool calls.
+        assert!(turns.iter().all(|turn| turn.tool_calls.is_empty()));
+        assert!(turns.iter().all(|turn| turn.tool_call_id.is_none()));
+        turns
+    }
+
+    /// How many times the joined assistant text appears in the body, and
+    /// whether the body contains any tool-call shapes.
+    fn occurrences(body: &Value) -> usize {
+        body.to_string().matches("check that file first.").count()
+    }
+
+    fn assert_valid(body: &Value) {
+        assert_eq!(occurrences(body), 1, "assistant text sent once: {body}");
+        let text = body.to_string();
+        // The paragraph break survives as an escaped newline pair.
+        assert!(text.contains("first.\\n\\nThe file"), "{body}");
+        assert!(!text.contains("function_call"), "no tool replay: {body}");
+        assert!(!text.contains("tool_calls"), "no tool replay: {body}");
+        assert!(!text.contains("tool_use"), "no tool replay: {body}");
+    }
+
+    #[test]
+    fn anthropic_sends_one_text_part() {
+        let model = ModelSelection::from_spec(find_model("claude-sonnet-5-5").expect("model"));
+        let body = anthropic::body(&ChatRequest::new(model, history()));
+        assert_valid(&body);
+        let messages = body["messages"].as_array().expect("messages");
+        assert_eq!(messages[1]["role"], "assistant");
+        assert_eq!(messages[1]["content"][0]["type"], "text");
+        assert_eq!(messages[1]["content"][0]["text"], JOINED);
+        assert_eq!(messages[1]["content"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn openai_sends_one_assistant_item() {
+        let model = ModelSelection::from_spec(find_model("gpt-6.2-sol").expect("model"));
+        let body = openai::body(&ChatRequest::new(model, history()));
+        assert_valid(&body);
+        let items = body["input"].as_array().expect("input");
+        let assistant: Vec<_> = items.iter().filter(|i| i["role"] == "assistant").collect();
+        assert_eq!(assistant.len(), 1);
+        assert_eq!(assistant[0]["content"], JOINED);
+    }
+
+    #[test]
+    fn gemini_sends_one_model_turn() {
+        let model = ModelSelection::from_spec(find_model("gemini-4-argon").expect("model"));
+        let body = gemini::body(&ChatRequest::new(model, history()));
+        assert_valid(&body);
+    }
+
+    #[test]
+    fn ollama_sends_one_assistant_message() {
+        let body = ollama::body(&ChatRequest::new(
+            ModelSelection::ollama("qwen3:8b"),
+            history(),
+        ));
+        assert_valid(&body);
+        let messages = body["messages"].as_array().expect("messages");
+        let assistant: Vec<_> = messages
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .collect();
+        assert_eq!(assistant.len(), 1);
+        assert_eq!(assistant[0]["content"], JOINED);
+    }
+
+    #[test]
+    fn local_sends_one_assistant_message() {
+        let body = local::body(&ChatRequest::new(
+            ModelSelection::openai_compatible("qwen3-coder-30b"),
+            history(),
+        ));
+        assert_valid(&body);
+        let messages = body["messages"].as_array().expect("messages");
+        let assistant: Vec<_> = messages
+            .iter()
+            .filter(|m| m["role"] == "assistant")
+            .collect();
+        assert_eq!(assistant.len(), 1);
+        assert_eq!(assistant[0]["content"], JOINED);
+    }
+}
