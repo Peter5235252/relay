@@ -540,7 +540,7 @@ async fn stream_assistant(
             approval = approvals.recv(), if approvals_open => {
                 match approval {
                     Ok(request) => {
-                        let approved = ask_approval(&request.call);
+                        let approved = ask_approval(&request.call, request.preview.as_deref());
                         let _ = request.respond.send(approved);
                     }
                     Err(_) => approvals_open = false,
@@ -658,7 +658,7 @@ async fn stream_assistant(
     Ok(report)
 }
 
-fn ask_approval(call: &relay_core::ToolCall) -> bool {
+fn ask_approval(call: &relay_core::ToolCall, preview: Option<&str>) -> bool {
     eprintln!();
     eprintln!("Tool approval required: {}", call.name);
     eprintln!(
@@ -666,11 +666,31 @@ fn ask_approval(call: &relay_core::ToolCall) -> bool {
         serde_json::to_string_pretty(&call.arguments)
             .unwrap_or_else(|_| call.arguments.to_string())
     );
+    if let Some(preview) = preview {
+        eprintln!();
+        for line in preview.lines() {
+            eprintln!("{}", color_diff_line(line));
+        }
+        eprintln!();
+    }
     if !std::io::stdin().is_terminal() {
         eprintln!("Denied: no interactive terminal. Use --approval non-destructive or all.");
         return false;
     }
     output::confirm_stderr("Run this tool?", false)
+}
+
+/// Color one unified-diff line: green additions, red removals.
+fn color_diff_line(line: &str) -> String {
+    if line.starts_with("+++") || line.starts_with("---") {
+        output::bold(line)
+    } else if line.starts_with('+') {
+        output::green(line)
+    } else if line.starts_with('-') {
+        output::red(line)
+    } else {
+        line.to_owned()
+    }
 }
 
 // MARK: Slash commands

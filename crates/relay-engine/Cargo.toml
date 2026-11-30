@@ -15,12 +15,15 @@ relay-store.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
 getrandom = "0.3"
+globset.workspace = true
 hex = "0.4"
+ignore.workspace = true
 keyring.workspace = true
 regex = "1"
 reqwest.workspace = true
 ring = "0.17"
 serde_json.workspace = true
+similar.workspace = true
 smol.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -34,6 +37,9 @@ tar.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 zip.workspace = true
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

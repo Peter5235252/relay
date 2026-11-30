@@ -233,6 +233,11 @@ async fn run() -> Result<(), String> {
                         }
                         "turn.tool_call" => {
                             let call = event.params.get("call");
+                            if let Some(preview) =
+                                event.params.get("preview").and_then(Value::as_str)
+                            {
+                                eprintln!("\n[approval] proposed change:\n{preview}");
+                            }
                             eprintln!(
                                 "\n[tool] {} {}",
                                 call.and_then(|call| call.get("name"))

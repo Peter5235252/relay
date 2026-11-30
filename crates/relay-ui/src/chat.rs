@@ -972,6 +972,7 @@ impl RelayApp {
             (
                 req.call.name.clone(),
                 tool_arg_summary(&req.call.name, &req.call.arguments),
+                req.preview.clone(),
             )
         });
 
@@ -1046,7 +1047,7 @@ impl RelayApp {
                                 ),
                         )
                     })
-                    .when_some(pending, |this, (name, arg)| {
+                    .when_some(pending, |this, (name, arg, preview)| {
                         let detail = if arg.is_empty() { name.clone() } else { format!("{name}: {arg}") };
                         this.child(
                             div()
@@ -1066,6 +1067,43 @@ impl RelayApp {
                                                 .child(div().text_sm().font_semibold().child("Tool approval required"))
                                                 .child(div().text_xs().text_color(theme.muted_foreground).child(SharedString::from(detail))),
                                         )
+                                        .when_some(preview, |this, preview| {
+                                            // Colored unified diff in a height-capped,
+                                            // scrollable monospace block.
+                                            let add = theme.success;
+                                            let del = theme.danger;
+                                            let fg = theme.foreground;
+                                            let muted = theme.muted_foreground;
+                                            this.child(
+                                                div()
+                                                    .id("approval-preview")
+                                                    .max_h(px(220.))
+                                                    .overflow_y_scroll()
+                                                    .rounded(theme.radius)
+                                                    .border_1()
+                                                    .border_color(theme.border)
+                                                    .bg(theme.background)
+                                                    .px_2()
+                                                    .py_1()
+                                                    .text_xs()
+                                                    .font_family(theme.mono_font_family.clone())
+                                                    .children(preview.lines().map(|line| {
+                                                        let color = if line.starts_with("+++") || line.starts_with("---") {
+                                                            muted
+                                                        } else if line.starts_with('+') {
+                                                            add
+                                                        } else if line.starts_with('-') {
+                                                            del
+                                                        } else {
+                                                            fg
+                                                        };
+                                                        div()
+                                                            .whitespace_nowrap()
+                                                            .text_color(color)
+                                                            .child(SharedString::from(line.to_owned()))
+                                                    })),
+                                            )
+                                        })
                                         .child(
                                             h_flex()
                                                 .gap_2()
@@ -1591,7 +1629,13 @@ fn tool_arg_summary(name: &str, args: &serde_json::Value) -> String {
             .unwrap_or("")
             .trim()
             .to_owned(),
-        "read_file" | "list_dir" | "write_file" => args
+        "grep" | "glob" => args
+            .get("pattern")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned(),
+        "read_file" | "list_dir" | "write_file" | "edit_file" => args
             .get("path")
             .and_then(|v| v.as_str())
             .unwrap_or("")

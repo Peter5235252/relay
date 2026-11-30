@@ -162,7 +162,7 @@ not only their own turns. Clients should filter by `conversation_id` or
 | `turn.tool_result` | `turn_id`, `conversation_id`, `id`, `name`, `output` |
 | `turn.notice` | `turn_id`, `conversation_id`, `message` (e.g. agent iteration limit reached; not persisted) |
 | `turn.completed` | the full `TurnResult` |
-| `approval.requested` | `turn_id`, `conversation_id`, `approval_id`, `call` |
+| `approval.requested` | `turn_id`, `conversation_id`, `approval_id`, `call`, `preview` |
 | `approval.expired` | `approval_id` |
 | `conversations.changed` | `conversation_id`, `action` (`created`, `renamed`, `deleted`, `archived`, `pinned`, `message`) |
 | `settings.changed` | `settings` |
@@ -190,6 +190,9 @@ returns error `-32005` if it expires.
 Tool approval is opt-in through settings. When the engine needs approval it
 emits `approval.requested`; answer with `approval.respond`. If no client answers
 within 120 seconds, the daemon denies the call and emits `approval.expired`.
+For `edit_file` and `write_file`, `preview` is a unified diff of the proposed
+change (capped at 200 lines / 16 KiB), or the error the edit would fail with;
+it is `null` for every other tool.
 
 Cancellation is cooperative: `chat.cancel` cancels the provider stream and tool
 loop, and the final `TurnResult` has `cancelled: true`.

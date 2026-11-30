@@ -1224,7 +1224,11 @@ impl Daemon {
     }
 
     fn request_approval(self: &Arc<Self>, turn: &Turn, request: streaming::ApprovalRequest) {
-        let streaming::ApprovalRequest { call, respond } = request;
+        let streaming::ApprovalRequest {
+            call,
+            preview,
+            respond,
+        } = request;
         let approval_id = format!(
             "{}-{}",
             turn.id,
@@ -1246,6 +1250,7 @@ impl Daemon {
                 "conversation_id": turn.conversation_id,
                 "approval_id": approval_id,
                 "call": call,
+                "preview": preview,
             }),
         );
 

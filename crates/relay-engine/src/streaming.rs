@@ -23,6 +23,9 @@ use tokio_util::sync::CancellationToken;
 /// Approval request sent to the UI for a tool call.
 pub struct ApprovalRequest {
     pub call: ToolCall,
+    /// Unified diff (or error message) for `edit_file` / `write_file`, so the
+    /// user sees what will change before approving.
+    pub preview: Option<String>,
     pub respond: oneshot::Sender<bool>,
 }
 
@@ -257,7 +260,7 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
     if mode == AgentMode::Plan
         && !matches!(
             call.name.as_str(),
-            "read_file" | "list_dir" | "web_search" | "fetch_url"
+            "read_file" | "list_dir" | "grep" | "glob" | "web_search" | "fetch_url"
         )
     {
         return "error: tool not allowed in Plan mode".to_owned();
@@ -272,6 +275,9 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
                 .trim();
             if path.is_empty() {
                 return "error: missing path".to_owned();
+            }
+            if let Err(e) = crate::fs_tools::check_symlink_escape(path) {
+                return e;
             }
             let offset = call.arguments.get("offset").and_then(|v| v.as_u64());
             let limit = call.arguments.get("limit").and_then(|v| v.as_u64());
@@ -289,6 +295,9 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
                 .unwrap_or(".")
                 .trim();
             let path = if path.is_empty() { "." } else { path };
+            if let Err(e) = crate::fs_tools::check_symlink_escape(path) {
+                return e;
+            }
             match std::fs::read_dir(path) {
                 Ok(rd) => rd
                     .filter_map(|e| e.ok())
@@ -342,6 +351,26 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
                 Ok(_) => "written".to_owned(),
                 Err(e) => format!("error: {e}"),
             }
+        }
+        "edit_file" => {
+            if mode == AgentMode::Plan {
+                return "error: edit_file not allowed in Plan mode".to_owned();
+            }
+            crate::fs_tools::run_edit_file(&call.arguments)
+        }
+        "grep" | "glob" => {
+            let args = call.arguments.clone();
+            let is_grep = call.name == "grep";
+            let token = cancel.clone();
+            tokio::task::spawn_blocking(move || {
+                if is_grep {
+                    crate::fs_tools::run_grep(&args, &token)
+                } else {
+                    crate::fs_tools::run_glob(&args, &token)
+                }
+            })
+            .await
+            .unwrap_or_else(|e| format!("error: search failed: {e}"))
         }
         "web_search" => {
             let query = call
@@ -740,7 +769,13 @@ async fn run_agent_loop<P: TurnProvider>(
             tool_calls.retain(|c| {
                 matches!(
                     c.name.as_str(),
-                    "read_file" | "list_dir" | "delegate" | "web_search" | "fetch_url"
+                    "read_file"
+                        | "list_dir"
+                        | "grep"
+                        | "glob"
+                        | "delegate"
+                        | "web_search"
+                        | "fetch_url"
                 ) || c.name.starts_with("mcp__")
             });
         }
@@ -804,9 +839,11 @@ async fn run_agent_loop<P: TurnProvider>(
                 let mut allowed = should_auto_approve(mode, approval, &call.name, &call.arguments);
                 if !allowed {
                     let (tx, rx) = oneshot::channel();
+                    let preview = crate::fs_tools::approval_preview(call);
                     let _ = approval_tx
                         .send(ApprovalRequest {
                             call: call.clone(),
+                            preview,
                             respond: tx,
                         })
                         .await;
@@ -1219,6 +1256,131 @@ mod tests {
         let assistant = &reqs[1].messages[reqs[1].messages.len() - 2];
         assert_eq!(assistant.role, Role::Assistant);
         assert_eq!(assistant.tool_calls.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_edit_file_approval_carries_diff_preview() {
+        let (dir, path) = temp_file("editprev", "alpha\nbeta\ngamma\n");
+        let provider = Scripted::new(vec![
+            tool_turn(
+                "c1",
+                "edit_file",
+                serde_json::json!({"path": path, "old_string": "beta", "new_string": "BETA"}),
+            ),
+            vec![StreamEvent::Text("done".into())],
+        ]);
+        let started = launch(
+            &provider,
+            opts(AgentMode::Build, ToolApproval::NonDestructive, 8),
+        );
+        let mut previews = Vec::new();
+        let (events, _) = drive(started, |req, _| {
+            previews.push(req.preview.clone());
+            let _ = req.respond.send(true);
+        })
+        .await;
+        assert_eq!(previews.len(), 1);
+        let p = previews[0].as_deref().unwrap();
+        assert!(p.contains("-beta") && p.contains("+BETA"), "{p}");
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            "alpha\nBETA\ngamma\n"
+        );
+        assert!(results(&events)[0].1.contains("1 replacement"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn agent_edit_file_denied_leaves_file_and_plan_filters_it() {
+        let (dir, path) = temp_file("editdeny", "one\n");
+        let args = serde_json::json!({"path": path, "old_string": "one", "new_string": "two"});
+        let provider = Scripted::new(vec![
+            tool_turn("c1", "edit_file", args.clone()),
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let started = launch(&provider, opts(AgentMode::Build, ToolApproval::None, 8));
+        let (_, _) = drive(started, |req, _| {
+            let _ = req.respond.send(false);
+        })
+        .await;
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+        // Plan mode drops the call entirely.
+        let provider = Scripted::new(vec![tool_turn("c1", "edit_file", args)]);
+        let started = launch(&provider, opts(AgentMode::Plan, ToolApproval::None, 8));
+        let (events, _) = drive(started, |req, _| {
+            let _ = req.respond.send(true);
+        })
+        .await;
+        assert!(results(&events).is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "one\n");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn read_file_and_list_dir_refuse_symlinks_to_protected_paths() {
+        let d = tempfile::Builder::new()
+            .prefix("relay-sl")
+            .tempdir()
+            .unwrap();
+        let ssh = d.path().join(".ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(ssh.join("id_rsa"), "KEY").unwrap();
+        let link_dir = d.path().join("innocent");
+        let link_file = d.path().join("x");
+        std::os::unix::fs::symlink(&ssh, &link_dir).unwrap();
+        std::os::unix::fs::symlink(ssh.join("id_rsa"), &link_file).unwrap();
+        let tok = CancellationToken::new();
+        async fn run(name: &str, p: &std::path::Path, tok: &CancellationToken) -> String {
+            let c = call(name, serde_json::json!({"path": p.to_str().unwrap()}));
+            run_local_tool(&c, AgentMode::Plan, tok).await
+        }
+        let r = run("read_file", &link_file, &tok).await;
+        assert!(r.contains("resolves to a protected location"), "{r}");
+        let r = run("list_dir", &link_dir, &tok).await;
+        assert!(r.contains("resolves to a protected location"), "{r}");
+        // Real paths still work (they would have needed explicit approval).
+        assert_eq!(run("read_file", &ssh.join("id_rsa"), &tok).await, "KEY");
+        assert_eq!(run("list_dir", &ssh, &tok).await, "id_rsa");
+    }
+
+    #[tokio::test]
+    async fn plan_mode_runs_search_tools_but_rejects_edit_file() {
+        let (dir, path) = temp_file("plansearch", "needle\n");
+        let tok = CancellationToken::new();
+        let dirs = dir.to_str().unwrap();
+        let r = run_local_tool(
+            &call(
+                "grep",
+                serde_json::json!({"pattern": "needle", "path": dirs}),
+            ),
+            AgentMode::Plan,
+            &tok,
+        )
+        .await;
+        assert!(r.contains("f.txt:1: needle"), "{r}");
+        let r = run_local_tool(
+            &call(
+                "glob",
+                serde_json::json!({"pattern": "*.txt", "path": dirs}),
+            ),
+            AgentMode::Plan,
+            &tok,
+        )
+        .await;
+        assert_eq!(r, "f.txt");
+        let r = run_local_tool(
+            &call(
+                "edit_file",
+                serde_json::json!({"path": path, "old_string": "needle", "new_string": "x"}),
+            ),
+            AgentMode::Plan,
+            &tok,
+        )
+        .await;
+        assert!(r.starts_with("error:") && r.contains("Plan mode"), "{r}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "needle\n");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -69,6 +69,29 @@ pub enum Tool {
         path: String,
         content: String,
     },
+    EditFile {
+        path: String,
+        old_string: String,
+        new_string: String,
+        #[serde(default)]
+        replace_all: bool,
+    },
+    Grep {
+        pattern: String,
+        #[serde(default)]
+        path: Option<String>,
+        #[serde(default)]
+        glob: Option<String>,
+        #[serde(default)]
+        case_insensitive: bool,
+        #[serde(default)]
+        max_results: Option<u32>,
+    },
+    Glob {
+        pattern: String,
+        #[serde(default)]
+        path: Option<String>,
+    },
     /// Delegate a subtask to another configured model/provider (including local).
     Delegate {
         model: String,
@@ -83,6 +106,9 @@ impl Tool {
             Tool::ListDir { .. } => "list_dir",
             Tool::RunCommand { .. } => "run_command",
             Tool::WriteFile { .. } => "write_file",
+            Tool::EditFile { .. } => "edit_file",
+            Tool::Grep { .. } => "grep",
+            Tool::Glob { .. } => "glob",
             Tool::Delegate { .. } => "delegate",
         }
     }
@@ -90,12 +116,15 @@ impl Tool {
     pub fn available(mode: AgentMode) -> Vec<&'static str> {
         match mode {
             // Plan is read-only for local filesystem/commands, but delegation is allowed.
-            AgentMode::Plan => vec!["read_file", "list_dir", "delegate"],
+            AgentMode::Plan => vec!["read_file", "list_dir", "grep", "glob", "delegate"],
             AgentMode::Build => vec![
                 "read_file",
                 "list_dir",
+                "grep",
+                "glob",
                 "run_command",
                 "write_file",
+                "edit_file",
                 "delegate",
             ],
         }
@@ -313,9 +342,22 @@ pub fn should_auto_approve(
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
         !is_sensitive_path(path)
     };
+    // grep/glob search a directory tree; `path` defaults to ".". The walk
+    // itself also skips sensitive entries, but an explicitly sensitive root
+    // must still go through a prompt.
+    let search_ok = || {
+        let path = args
+            .get("path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+            .unwrap_or(".");
+        !is_sensitive_path(path)
+    };
     match mode {
         AgentMode::Plan => match name {
             "read_file" | "list_dir" => path_ok(),
+            "grep" | "glob" => search_ok(),
             "delegate" | "web_search" => true,
             _ => false,
         },
@@ -324,6 +366,7 @@ pub fn should_auto_approve(
             ToolApproval::None => false,
             ToolApproval::NonDestructive => match name {
                 "read_file" | "list_dir" => path_ok(),
+                "grep" | "glob" => search_ok(),
                 "web_search" => true,
                 "run_command" => {
                     let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
@@ -438,6 +481,87 @@ mod tests {
         ] {
             assert!(!is_sensitive_path(p), "should not be sensitive: {p}");
         }
+    }
+
+    #[test]
+    fn new_tools_are_registered_per_mode() {
+        let plan = Tool::available(AgentMode::Plan);
+        assert!(plan.contains(&"grep") && plan.contains(&"glob"));
+        assert!(!plan.contains(&"edit_file"));
+        let build = Tool::available(AgentMode::Build);
+        assert!(build.contains(&"edit_file") && build.contains(&"grep"));
+        let names = |m| {
+            tool_specs(m)
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+        };
+        let plan = names(AgentMode::Plan);
+        assert!(plan.contains(&"grep".to_owned()) && plan.contains(&"glob".to_owned()));
+        assert!(!plan.contains(&"edit_file".to_owned()));
+        let build = names(AgentMode::Build);
+        assert!(build.contains(&"edit_file".to_owned()));
+    }
+
+    #[test]
+    fn auto_approve_search_and_edit_tools() {
+        let ok = json!({"pattern": "x", "path": "src"});
+        let bad = json!({"pattern": "x", "path": "/home/u/.ssh"});
+        let none = json!({"pattern": "x"});
+        let empty = json!({"pattern": "x", "path": "  "});
+        for tool in ["grep", "glob"] {
+            for (mode, policy) in [
+                (AgentMode::Plan, ToolApproval::None),
+                (AgentMode::Build, ToolApproval::NonDestructive),
+            ] {
+                assert!(should_auto_approve(mode, policy, tool, &ok), "{tool} ok");
+                assert!(
+                    should_auto_approve(mode, policy, tool, &none),
+                    "{tool} default path"
+                );
+                assert!(
+                    should_auto_approve(mode, policy, tool, &empty),
+                    "{tool} empty path"
+                );
+                assert!(
+                    !should_auto_approve(mode, policy, tool, &bad),
+                    "{tool} sensitive"
+                );
+            }
+            assert!(!should_auto_approve(
+                AgentMode::Build,
+                ToolApproval::None,
+                tool,
+                &ok
+            ));
+        }
+        let edit = json!({"path": "a.txt", "old_string": "a", "new_string": "b"});
+        for policy in [ToolApproval::None, ToolApproval::NonDestructive] {
+            assert!(!should_auto_approve(
+                AgentMode::Build,
+                policy,
+                "edit_file",
+                &edit
+            ));
+            assert!(!should_auto_approve(
+                AgentMode::Build,
+                policy,
+                "write_file",
+                &edit
+            ));
+        }
+        assert!(!should_auto_approve(
+            AgentMode::Plan,
+            ToolApproval::All,
+            "edit_file",
+            &edit
+        ));
+        assert!(should_auto_approve(
+            AgentMode::Build,
+            ToolApproval::All,
+            "edit_file",
+            &edit
+        ));
     }
 
     #[test]
@@ -571,6 +695,33 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
                 "required": ["path"]
             }),
         },
+        ToolSpec {
+            name: "grep".into(),
+            description: "Search file contents with a Rust regex (read-only). Prefer this over run_command with grep/rg. Respects .gitignore, skips hidden files, binary files and files over 2 MB, and never searches credential files. Returns lines as `path:line_number: text`.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type":"string","description":"Regular expression (Rust regex syntax)"},
+                    "path": {"type":"string","description":"File or directory to search (default \".\")"},
+                    "glob": {"type":"string","description":"Only search files whose name matches this glob, e.g. \"*.rs\""},
+                    "case_insensitive": {"type":"boolean","description":"Match case-insensitively (default false)"},
+                    "max_results": {"type":"integer","minimum":1,"maximum":1000,"description":"Maximum matching lines to return (default 100, max 1000)"}
+                },
+                "required": ["pattern"]
+            }),
+        },
+        ToolSpec {
+            name: "glob".into(),
+            description: "Find files by glob pattern such as \"**/*.rs\" (read-only). Prefer this over run_command with find/ls. Respects .gitignore, skips hidden files and credential files. Returns sorted paths relative to the search root (at most 500).".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type":"string","description":"Glob pattern, e.g. \"**/*.rs\" or \"src/*.toml\""},
+                    "path": {"type":"string","description":"Root directory to search (default \".\")"}
+                },
+                "required": ["pattern"]
+            }),
+        },
         web_search_spec(),
         fetch_url_spec(),
     ];
@@ -588,8 +739,22 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
             }),
         });
         specs.push(ToolSpec {
+            name: "edit_file".into(),
+            description: "Edit an existing text file by replacing `old_string` with `new_string`. Prefer this over write_file when changing an existing file. `old_string` must match the file exactly (including whitespace) and occur exactly once, so include enough surrounding context to be unique, unless `replace_all` is true. Requires user approval unless auto-approved.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type":"string","description":"Path of the file to edit"},
+                    "old_string": {"type":"string","description":"Exact text to replace (non-empty)"},
+                    "new_string": {"type":"string","description":"Replacement text (must differ from old_string)"},
+                    "replace_all": {"type":"boolean","description":"Replace every occurrence instead of requiring a unique match (default false)"}
+                },
+                "required": ["path","old_string","new_string"]
+            }),
+        });
+        specs.push(ToolSpec {
             name: "write_file".into(),
-            description: "Write text content to a file (creates or overwrites). Requires user approval unless auto-approved.".into(),
+            description: "Write text content to a file (creates or overwrites the whole file). To change part of an existing file prefer edit_file, which is safer and cheaper. Requires user approval unless auto-approved.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {

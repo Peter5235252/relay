@@ -10,6 +10,7 @@
 
 pub mod agent;
 pub mod bundled;
+pub mod fs_tools;
 pub mod keys;
 pub mod local;
 pub mod mcp;
