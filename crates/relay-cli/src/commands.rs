@@ -1474,7 +1474,7 @@ async fn bundled_command(ctx: &mut CliContext, command: BundledCommand) -> Resul
         BundledCommand::Prepare { variant, yes } => {
             let variant = bundled::BundledVariant::from_id(&variant)
                 .ok_or_else(|| "variant must be standard or uncensored".to_owned())?;
-            if bundled::probe_running().await {
+            if bundled::probe_running_variant(variant).await {
                 println!(
                     "Bundled server is already running at {}.",
                     bundled::endpoint()
@@ -1552,6 +1552,7 @@ async fn bundled_status(ctx: &CliContext) -> Value {
         .map(|state| state.status())
         .unwrap_or_default();
     let running = bundled::probe_running().await;
+    let running_variant = bundled::running_variant().await;
     json!({
         "variant": variant.id(),
         "name": variant.display_name(),
@@ -1559,6 +1560,7 @@ async fn bundled_status(ctx: &CliContext) -> Value {
         "model_path": bundled::model_path_for(variant).map(|path| path.display().to_string()),
         "llama_server": bundled::llama_server_path().map(|path| path.display().to_string()),
         "running": running,
+        "running_variant": running_variant.map(|running| running.id()),
         "endpoint": bundled::endpoint(),
         "message": status.message,
         "error": status.error,

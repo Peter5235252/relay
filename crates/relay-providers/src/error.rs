@@ -30,13 +30,13 @@ pub enum ProviderError {
     },
 
     /// The provider returned a non-success status.
-    #[error("{provider} returned HTTP {status}: {message}")]
+    #[error("{provider} returned {}", status_text(*status, message))]
     Status {
         /// Provider that was called.
         provider: Provider,
         /// HTTP status code.
         status: u16,
-        /// Redacted and truncated error body.
+        /// Short plain-text detail from the error body; may be empty.
         message: String,
     },
 
@@ -87,9 +87,46 @@ pub enum ProviderError {
     Cancelled,
 }
 
+/// `HTTP 501 Not Implemented: detail`, omitting whatever is unknown or empty.
+fn status_text(status: u16, message: &str) -> String {
+    let mut text = format!("HTTP {status}");
+    if let Some(reason) = reqwest::StatusCode::from_u16(status)
+        .ok()
+        .and_then(|code| code.canonical_reason())
+    {
+        text.push(' ');
+        text.push_str(reason);
+    }
+    let message = message.trim();
+    if !message.is_empty() {
+        text.push_str(": ");
+        text.push_str(message);
+    }
+    text
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn status_errors_include_the_reason_phrase() {
+        let error = ProviderError::Status {
+            provider: Provider::OpenAiCompatible,
+            status: 501,
+            message: "Unsupported method".into(),
+        };
+        assert_eq!(
+            error.to_string(),
+            "Local endpoint returned HTTP 501 Not Implemented: Unsupported method"
+        );
+        let bare = ProviderError::Status {
+            provider: Provider::Anthropic,
+            status: 529,
+            message: String::new(),
+        };
+        assert_eq!(bare.to_string(), "Anthropic returned HTTP 529");
+    }
 
     #[test]
     fn missing_key_error_names_the_provider() {

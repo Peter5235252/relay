@@ -311,3 +311,36 @@ async fn cancellation_stops_a_pending_request() {
     .expect_err("cancelled");
     assert!(matches!(error, ProviderError::Cancelled));
 }
+
+#[tokio::test]
+async fn html_error_page_becomes_a_concise_status_message() {
+    let page = "<!DOCTYPE HTML>\n<html lang=\"en\">\n<head>\n<meta charset=\"utf-8\">\n\
+        <style type=\"text/css\">:root { color-scheme: light dark; }</style>\n\
+        <title>Error response</title>\n</head>\n<body>\n<h1>Error response</h1>\n\
+        <p>Error code: 501</p>\n<p>Message: Unsupported method ('POST').</p>\n</body>\n</html>";
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .respond_with(ResponseTemplate::new(501).set_body_raw(page, "text/html"))
+        .mount(&server)
+        .await;
+
+    let error = collect(
+        request(
+            ModelSelection::openai_compatible("local"),
+            &format!("{}/v1", server.uri()),
+            "",
+        ),
+        CancellationToken::new(),
+    )
+    .await
+    .expect_err("expected status error");
+
+    let text = error.to_string();
+    assert_eq!(
+        text,
+        "Local endpoint returned HTTP 501 Not Implemented: \
+         Error response Error code: 501 Message: Unsupported method ('POST')."
+    );
+    assert!(!text.contains('<') && !text.contains('\n'));
+}

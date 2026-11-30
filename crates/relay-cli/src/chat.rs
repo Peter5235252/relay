@@ -2106,7 +2106,7 @@ pub async fn ensure_model_ready(
     assume_yes: bool,
 ) -> Result<(), CliError> {
     if let Some(variant) = bundled::BundledVariant::from_model_slug(&model.slug) {
-        let running = bundled::probe_running().await;
+        let running = bundled::probe_running_variant(variant).await;
         let need_download = !bundled::downloaded(variant);
         let need_server = bundled::llama_server_path().is_none();
         if !running && (need_download || need_server) {
@@ -2192,7 +2192,7 @@ pub async fn prepare_bundled(
     variant: bundled::BundledVariant,
     context_size: u32,
 ) -> Result<(), String> {
-    if bundled::probe_running().await {
+    if bundled::probe_running_variant(variant).await {
         apply_bundled_settings(ctx, variant)?;
         return Ok(());
     }

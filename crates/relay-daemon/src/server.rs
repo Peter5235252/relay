@@ -1273,7 +1273,7 @@ impl Daemon {
         download: bool,
     ) -> Result<(), RpcError> {
         if let Some(variant) = bundled::BundledVariant::from_model_slug(&model.slug) {
-            let running = bundled::probe_running().await;
+            let running = bundled::probe_running_variant(variant).await;
             if !running {
                 let installed =
                     bundled::downloaded(variant) && bundled::llama_server_path().is_some();
@@ -1295,7 +1295,9 @@ impl Daemon {
                 .lock()
                 .map(|state| state.status())
                 .unwrap_or_default();
-            if !status.ready && !bundled::probe_running().await {
+            if !(status.ready && status.active_variant.as_deref() == Some(variant.id()))
+                && !bundled::probe_running_variant(variant).await
+            {
                 return Err(RpcError::model_not_ready(status.error.unwrap_or_else(
                     || "the bundled model did not become ready".to_owned(),
                 )));

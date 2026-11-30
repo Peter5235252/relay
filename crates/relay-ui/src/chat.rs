@@ -901,24 +901,38 @@ impl RelayApp {
                 }
 
                 if let Some(error) = error {
-                    block = block.child(
-                        h_flex()
-                            .gap_2()
-                            .items_start()
-                            .rounded(theme.radius)
-                            .border_1()
-                            .border_color(theme.danger)
-                            .px_3()
-                            .py_2()
-                            .child(Icon::new(IconName::CircleAlert).text_color(theme.danger))
-                            .child(
-                                div()
-                                    .text_sm()
-                                    .text_color(theme.danger)
-                                    .whitespace_normal()
-                                    .child(SharedString::from(error)),
-                            ),
-                    );
+                    // The card never grows past its column: the text wraps inside
+                    // it, and a very long error scrolls instead of taking over
+                    // the transcript.
+                    block =
+                        block.child(
+                            h_flex()
+                                .w_full()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .gap_2()
+                                .items_start()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(theme.danger)
+                                .px_3()
+                                .py_2()
+                                .child(div().flex_shrink_0().child(
+                                    Icon::new(IconName::CircleAlert).text_color(theme.danger),
+                                ))
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("error-{}", message.id)))
+                                        .flex_1()
+                                        .min_w_0()
+                                        .max_h(px(160.))
+                                        .overflow_y_scroll()
+                                        .text_sm()
+                                        .text_color(theme.danger)
+                                        .whitespace_normal()
+                                        .child(SharedString::from(error)),
+                                ),
+                        );
                 }
 
                 let mut meta: Vec<String> = Vec::new();

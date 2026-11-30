@@ -7,6 +7,7 @@
 mod app;
 mod bundled;
 mod chat;
+mod close;
 mod fonts;
 mod keys;
 mod mcp;

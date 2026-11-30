@@ -145,6 +145,7 @@ pub struct RelayApp {
     settings_subscription: Option<Subscription>,
     bundled: Arc<Mutex<crate::bundled::BundledState>>,
     bundled_applied: bool,
+    close_guard: crate::close::CloseGuard,
     bundled_needs_refresh: bool,
     pub(crate) pending_approval: Option<crate::streaming::ApprovalRequest>,
     pub(crate) pending_bundled_download: Option<crate::bundled::BundledVariant>,
@@ -248,6 +249,7 @@ impl RelayApp {
             reasoning_subscription: None,
             approval_subscription: None,
             settings_subscription: None,
+            close_guard: crate::close::CloseGuard::new(bundled.clone()),
             bundled,
             bundled_applied: false,
             bundled_needs_refresh: false,
@@ -258,6 +260,7 @@ impl RelayApp {
         };
 
         app.attach_subscriptions(window, cx);
+        app.close_guard.install(window, cx);
         // Bundled model is prepared lazily (on demand) to keep idle RAM low.
         app.spawn_bundled_watcher(cx);
         app.spawn_memory_summarizer();
@@ -955,6 +958,32 @@ impl RelayApp {
 
     // MARK: Sending
 
+    /// Check that a bundled model's own server is ready before anything is
+    /// sent, and point the local endpoint at it. Returns false (with a notice
+    /// and the download banner) when it is not; the endpoint is never taken
+    /// from a server that is ready for a different variant.
+    fn bundled_preflight(&mut self, model: &ModelSelection, cx: &mut Context<Self>) -> bool {
+        let Some(variant) = Self::bundled_variant_for_slug(&model.slug) else {
+            return true;
+        };
+        let status = self.bundled.lock().map(|s| s.status()).unwrap_or_default();
+        match crate::bundled::route_send(&status, variant) {
+            crate::bundled::SendRoute::Ready { endpoint } => {
+                self.settings.local_base_url = endpoint;
+                self.settings.local_model = variant.id().to_owned();
+                self.settings.bundled_model_variant = variant.id().to_owned();
+                self.persist_settings();
+                true
+            }
+            crate::bundled::SendRoute::NotReady { notice } => {
+                self.pending_bundled_download = Some(variant);
+                self.notice = Some(notice);
+                cx.notify();
+                false
+            }
+        }
+    }
+
     /// Send the composer contents to the selected model.
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.stream.is_some() {
@@ -965,43 +994,15 @@ impl RelayApp {
             return;
         }
         let prompt = self.chat.composer.read(cx).value().trim().to_owned();
-        let pending_attachments = self.pending_attachments.take();
-        if prompt.is_empty() && pending_attachments.is_empty() {
+        // Attachments stay staged until the message is saved, so any refusal
+        // below leaves the composer and the attachments exactly as they were.
+        if prompt.is_empty() && self.pending_attachments.is_empty() {
             return;
         }
 
         let model = self.current_model();
-        if let Some(variant) = Self::bundled_variant_for_slug(&model.slug) {
-            let status = self.bundled.lock().map(|s| s.status()).unwrap_or_default();
-            let ready_for_variant =
-                status.ready && status.active_variant.as_deref() == Some(variant.id());
-            if !ready_for_variant {
-                self.pending_bundled_download = Some(variant);
-                cx.notify();
-                let msg = if let Some(err) = status.error {
-                    format!("Bundled model unavailable: {err}")
-                } else {
-                    let st = self.bundled.lock().map(|s| s.status()).unwrap_or_default();
-                    format!(
-                        "Bundled model is preparing: {}",
-                        if st.message.is_empty() {
-                            "downloading/starting…".into()
-                        } else {
-                            st.message
-                        }
-                    )
-                };
-                self.notice = Some(msg);
-                cx.notify();
-                return;
-            }
-            // ensure endpoint/model point to active bundled server
-            if let Some(endpoint) = status.endpoint.clone() {
-                self.settings.local_base_url = endpoint;
-                self.settings.local_model = variant.id().to_owned();
-                self.settings.bundled_model_variant = variant.id().to_owned();
-                self.persist_settings();
-            }
+        if !self.bundled_preflight(&model, cx) {
+            return;
         }
         if model.provider.requires_api_key() && keys::resolve(model.provider).is_none() {
             self.notice = Some(format!(
@@ -1030,7 +1031,10 @@ impl RelayApp {
             },
         };
 
-        let user = ChatMessage::user_blocks(attachments::user_blocks(&prompt, pending_attachments));
+        let user = ChatMessage::user_blocks(attachments::user_blocks(
+            &prompt,
+            self.pending_attachments.items().to_vec(),
+        ));
         let outcome = match self.store.append_message(&conversation_id, &user) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -1045,6 +1049,8 @@ impl RelayApp {
             self.conversation_title = title;
         }
         self.messages.push(user);
+        // The message is saved: now the attachments are spent.
+        self.pending_attachments.take();
         self.chat
             .composer
             .update(cx, |c, cx| c.set_value(String::new(), window, cx));
@@ -1132,6 +1138,10 @@ impl RelayApp {
         let Some(conversation_id) = self.conversation_id.clone() else {
             return;
         };
+        let model = self.current_model();
+        if !self.bundled_preflight(&model, cx) {
+            return;
+        }
         if let Err(error) = self
             .store
             .update_message_text(&conversation_id, &message_id, &new_text)
@@ -1495,48 +1505,55 @@ impl Render for RelayApp {
                 }
             }))
             .child(
-                TitleBar::new().child(
-                    h_flex()
-                        .gap_2()
-                        .items_center()
-                        .child(
-                            div()
-                                .size_5()
-                                .rounded(theme.radius)
-                                .bg(theme.primary)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_bold()
-                                .text_color(theme.primary_foreground)
-                                .child("R"),
-                        )
-                        .child(div().text_sm().font_semibold().child("Relay"))
-                        .when(self.is_offline(), |this| {
-                            this.child(
+                TitleBar::new()
+                    .on_close_window({
+                        // Linux draws its own close button; route it through the
+                        // same check as the window manager's close request.
+                        let close_guard = self.close_guard.clone();
+                        move |_, window, cx| close_guard.close_from_title_bar(window, cx)
+                    })
+                    .child(
+                        h_flex()
+                            .gap_2()
+                            .items_center()
+                            .child(
                                 div()
+                                    .size_5()
+                                    .rounded(theme.radius)
+                                    .bg(theme.primary)
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
                                     .text_xs()
-                                    .text_color(gpui_kit::rgb(0xef4444))
-                                    .child("Offline"),
+                                    .font_bold()
+                                    .text_color(theme.primary_foreground)
+                                    .child("R"),
                             )
-                        })
-                        .child(
-                            gpui_kit::component::button::Button::new("toggle-sidebar")
-                                .ghost()
-                                .small()
-                                .icon(Icon::new(if sidebar_collapsed {
-                                    IconName::PanelLeft
-                                } else {
-                                    IconName::PanelLeftClose
-                                }))
-                                .tooltip("Toggle sidebar (Ctrl+B)")
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.sidebar_collapsed = !this.sidebar_collapsed;
-                                    cx.notify();
-                                })),
-                        ),
-                ),
+                            .child(div().text_sm().font_semibold().child("Relay"))
+                            .when(self.is_offline(), |this| {
+                                this.child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(gpui_kit::rgb(0xef4444))
+                                        .child("Offline"),
+                                )
+                            })
+                            .child(
+                                gpui_kit::component::button::Button::new("toggle-sidebar")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(if sidebar_collapsed {
+                                        IconName::PanelLeft
+                                    } else {
+                                        IconName::PanelLeftClose
+                                    }))
+                                    .tooltip("Toggle sidebar (Ctrl+B)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.sidebar_collapsed = !this.sidebar_collapsed;
+                                        cx.notify();
+                                    })),
+                            ),
+                    ),
             )
             .child(
                 h_flex()

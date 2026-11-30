@@ -7,7 +7,7 @@ use tokio_util::sync::CancellationToken;
 
 use relay_core::{Provider, Usage};
 
-use crate::http::{join_url, next_chunk, number_u32, remote_message};
+use crate::http::{join_url, next_chunk, number_u32, remote_message, status_error};
 use crate::ndjson::NdjsonDecoder;
 use crate::request::ChatRequest;
 use crate::{OLLAMA_BASE_URL, ProviderError, StreamEvent, emit};
@@ -122,15 +122,7 @@ pub(crate) async fn stream(
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        let mut msg = remote_message(&body);
-        if status == 404 || body.to_lowercase().contains("not found") {
-            msg = format!("{msg} — install it with `ollama pull <model>`");
-        }
-        return Err(ProviderError::Status {
-            provider: Provider::Ollama,
-            status,
-            message: msg,
-        });
+        return Err(ollama_status_error(status, &body));
     }
 
     let mut stream = Box::pin(response.bytes_stream());
@@ -250,6 +242,30 @@ fn field_u32(value: &Value, key: &str) -> u32 {
     value.get(key).and_then(number_u32).unwrap_or(0)
 }
 
+/// A non-success Ollama response, with an install hint for missing models.
+fn ollama_status_error(status: u16, body: &str) -> ProviderError {
+    let error = status_error(Provider::Ollama, status, body, None);
+    if !(status == 404 || body.to_lowercase().contains("not found")) {
+        return error;
+    }
+    let ProviderError::Status {
+        provider, message, ..
+    } = error
+    else {
+        return error;
+    };
+    let hint = "install it with `ollama pull <model>`";
+    ProviderError::Status {
+        provider,
+        status,
+        message: if message.is_empty() {
+            hint.to_owned()
+        } else {
+            format!("{message} — {hint}")
+        },
+    }
+}
+
 /// List installed Ollama models.
 pub(crate) async fn list_models(
     http: &Client,
@@ -268,15 +284,7 @@ pub(crate) async fn list_models(
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        let mut msg = remote_message(&body);
-        if status == 404 || body.to_lowercase().contains("not found") {
-            msg = format!("{msg} — install it with `ollama pull <model>`");
-        }
-        return Err(ProviderError::Status {
-            provider: Provider::Ollama,
-            status,
-            message: msg,
-        });
+        return Err(ollama_status_error(status, &body));
     }
     let value: Value = response
         .json()

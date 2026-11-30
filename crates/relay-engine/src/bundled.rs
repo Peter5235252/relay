@@ -133,6 +133,8 @@ pub struct BundledStatus {
 pub struct BundledState {
     pub status: BundledStatus,
     child: Option<Child>,
+    /// Variant the spawned `child` was started with.
+    child_variant: Option<BundledVariant>,
 }
 
 impl BundledState {
@@ -166,16 +168,112 @@ pub fn llama_server_path() -> Option<PathBuf> {
     base_dir().and_then(|dir| find_llama_server(&dir))
 }
 
-/// Whether the bundled server is already answering on its fixed port.
+/// Whether *some* server is already answering on the bundled port. It says
+/// nothing about which model is loaded; use [`probe_running_variant`] before
+/// sending a chat anywhere.
 pub async fn probe_running() -> bool {
-    let client = reqwest::Client::new();
-    client
-        .get(format!("http://127.0.0.1:{PORT}/v1/models"))
+    probe_models(PORT).await.is_some()
+}
+
+/// Whether a healthy server on the bundled port is confirmed to be running
+/// `variant`'s model. A server that names the other variant, or no known model
+/// at all, does not count.
+pub async fn probe_running_variant(variant: BundledVariant) -> bool {
+    running_variant().await == Some(variant)
+}
+
+/// The variant the server on the bundled port reports serving, if it is
+/// healthy and names one of the bundled models.
+pub async fn running_variant() -> Option<BundledVariant> {
+    variant_in_answer(&probe_models(PORT).await?)
+}
+
+/// Body of a healthy `GET /v1/models` answer on `port`, or `None` when nothing
+/// healthy is listening there.
+async fn probe_models(port: u16) -> Option<String> {
+    let response = reqwest::Client::new()
+        .get(format!("http://127.0.0.1:{port}/v1/models"))
         .timeout(Duration::from_secs(2))
         .send()
         .await
-        .map(|response| response.status().is_success())
-        .unwrap_or(false)
+        .ok()?;
+    if !response.status().is_success() {
+        return None;
+    }
+    Some(response.text().await.unwrap_or_default())
+}
+
+/// The bundled variant a `/v1/models` answer names, if any. llama-server
+/// reports the model file it loaded, so the variant is recognized by its gguf
+/// file name.
+fn variant_in_answer(body: &str) -> Option<BundledVariant> {
+    BundledVariant::all()
+        .into_iter()
+        .find(|variant| body.contains(variant.gguf_name()))
+}
+
+/// Whether a `/v1/models` answer confirms `variant` is the loaded model. An
+/// answer naming only the other variant, or no bundled model at all (a custom
+/// alias, another program), is not a confirmation.
+fn models_answer_matches(body: &str, variant: BundledVariant) -> bool {
+    variant_in_answer(body) == Some(variant)
+}
+
+/// Outcome of looking for a server that is already running on the port.
+#[derive(Debug, PartialEq, Eq)]
+enum Adoption {
+    /// Nothing healthy is listening; the caller should start its own server.
+    NotRunning,
+    /// A healthy server for this variant is running and now backs the state.
+    Reused,
+    /// A healthy server is running but is not confirmed to serve this variant.
+    WrongModel,
+}
+
+/// Reuse a healthy server that Relay did not start in this session (for
+/// example one left running by an earlier session) instead of spawning a
+/// second copy of the model. The state records no child for it, so closing
+/// Relay never offers to shut it down.
+async fn adopt_running(
+    state: &Arc<Mutex<BundledState>>,
+    variant: BundledVariant,
+    port: u16,
+) -> Adoption {
+    let Some(body) = probe_models(port).await else {
+        return Adoption::NotRunning;
+    };
+    let Ok(mut s) = state.lock() else {
+        return Adoption::NotRunning;
+    };
+    if !models_answer_matches(&body, variant) {
+        // Never leave a previous variant's endpoint looking usable for this one.
+        s.status.ready = false;
+        s.status.endpoint = None;
+        s.status.active_variant = None;
+        s.status.error = Some(format!(
+            "Port {port} is already used by a local model server that is not running {}. \
+             Stop it, then try again.",
+            variant.display_name()
+        ));
+        s.status.message = "Bundled model failed to start".into();
+        return Adoption::WrongModel;
+    }
+    s.status.ready = true;
+    s.status.endpoint = Some(format!("http://127.0.0.1:{port}/v1"));
+    s.status.active_variant = Some(variant.id().to_owned());
+    s.status.message = format!("{} ready (already running)", variant.display_name());
+    s.status.error = None;
+    s.status.progress = None;
+    Adoption::Reused
+}
+
+/// The variant of a `llama-server` this process spawned and that is still
+/// alive, if any. `None` when no server was started here (including when one
+/// was reused from an earlier session) or the spawned process already exited.
+pub fn spawned_server(state: &Arc<Mutex<BundledState>>) -> Option<BundledVariant> {
+    let mut s = state.lock().ok()?;
+    let alive = matches!(s.child.as_mut()?.try_wait(), Ok(None));
+    if alive { s.child_variant } else { None }
 }
 
 /// OpenAI-compatible endpoint used by the bundled server.
@@ -337,16 +435,21 @@ async fn ensure_llama_server(
     Err("llama-server not found after extraction".to_owned())
 }
 
-async fn wait_for_server(port: u16) -> bool {
-    let url = format!("http://127.0.0.1:{port}/v1/models");
-    let client = reqwest::Client::new();
+/// Wait for the server this process just spawned to serve `variant`. Gives up
+/// early when the spawned process exits (for example because another server
+/// already owns the port), so a foreign server is never mistaken for ours.
+async fn wait_for_server(state: &Arc<Mutex<BundledState>>, variant: BundledVariant) -> bool {
     for _ in 0..180 {
-        if let Ok(resp) = client
-            .get(&url)
-            .timeout(Duration::from_secs(2))
-            .send()
-            .await
-            && resp.status().is_success()
+        let alive = state
+            .lock()
+            .ok()
+            .and_then(|mut s| s.child.as_mut().map(|c| matches!(c.try_wait(), Ok(None))))
+            .unwrap_or(false);
+        if !alive {
+            return false;
+        }
+        if let Some(body) = probe_models(PORT).await
+            && models_answer_matches(&body, variant)
         {
             return true;
         }
@@ -361,6 +464,7 @@ pub fn stop_child(state: &Arc<Mutex<BundledState>>) {
             let _ = c.kill();
             let _ = c.wait();
         }
+        s.child_variant = None;
         s.status.ready = false;
         s.status.endpoint = None;
         s.status.active_variant = None;
@@ -381,6 +485,12 @@ pub async fn ensure_ready(
     }
     // Stop existing server if switching or not ready.
     stop_child(&state);
+
+    // A healthy server from an earlier session owns the port: reuse it rather
+    // than loading the model a second time.
+    if adopt_running(&state, variant, PORT).await != Adoption::NotRunning {
+        return;
+    }
 
     let Some(dir) = base_dir() else {
         if let Ok(mut s) = state.lock() {
@@ -452,6 +562,7 @@ pub async fn ensure_ready(
         Ok(child) => {
             if let Ok(mut s) = state.lock() {
                 s.child = Some(child);
+                s.child_variant = Some(variant);
             }
         }
         Err(e) => {
@@ -463,7 +574,7 @@ pub async fn ensure_ready(
         }
     }
 
-    if wait_for_server(PORT).await {
+    if wait_for_server(&state, variant).await {
         let endpoint = format!("http://127.0.0.1:{PORT}/v1");
         if let Ok(mut s) = state.lock() {
             s.status.ready = true;
@@ -491,4 +602,197 @@ pub async fn ensure_ready_default(state: Arc<Mutex<BundledState>>, context_size:
 
 pub fn stop(state: &Arc<Mutex<BundledState>>) {
     stop_child(state);
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    /// Serve `body` with the given status line to every connection.
+    async fn fake_server(status: &'static str, body: &'static str) -> u16 {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    return;
+                };
+                let mut buffer = [0_u8; 1024];
+                let _ = socket.read(&mut buffer).await;
+                let reply = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(reply.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            }
+        });
+        port
+    }
+
+    fn free_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener.local_addr().expect("addr").port()
+    }
+
+    fn answer_naming(variant: BundledVariant) -> String {
+        format!(r#"{{"data":[{{"id":"/m/{}"}}]}}"#, variant.gguf_name())
+    }
+
+    #[test]
+    fn models_answer_confirms_only_the_named_variant() {
+        for (running, other) in [
+            (BundledVariant::Standard, BundledVariant::Uncensored),
+            (BundledVariant::Uncensored, BundledVariant::Standard),
+        ] {
+            let body = answer_naming(running);
+            assert!(models_answer_matches(&body, running));
+            assert!(!models_answer_matches(&body, other));
+        }
+    }
+
+    #[test]
+    fn models_answer_without_a_bundled_model_is_not_confirmed() {
+        for variant in BundledVariant::all() {
+            assert!(!models_answer_matches(
+                r#"{"data":[{"id":"custom"}]}"#,
+                variant
+            ));
+            assert!(!models_answer_matches("", variant));
+        }
+    }
+
+    #[test]
+    fn variant_in_answer_names_the_running_variant() {
+        assert_eq!(
+            variant_in_answer(&answer_naming(BundledVariant::Uncensored)),
+            Some(BundledVariant::Uncensored)
+        );
+        assert_eq!(
+            variant_in_answer(&answer_naming(BundledVariant::Standard)),
+            Some(BundledVariant::Standard)
+        );
+        assert_eq!(variant_in_answer("{}"), None);
+    }
+
+    #[tokio::test]
+    async fn healthy_server_is_reused_without_a_child() {
+        let body = Box::leak(answer_naming(BundledVariant::Standard).into_boxed_str());
+        let port = fake_server("200 OK", body).await;
+        let state = Arc::new(Mutex::new(BundledState::default()));
+        let outcome = adopt_running(&state, BundledVariant::Standard, port).await;
+        assert_eq!(outcome, Adoption::Reused);
+        let status = state.lock().expect("lock").status();
+        assert!(status.ready);
+        assert_eq!(
+            status.endpoint.as_deref(),
+            Some(format!("http://127.0.0.1:{port}/v1").as_str())
+        );
+        assert_eq!(
+            status.active_variant.as_deref(),
+            Some(BundledVariant::Standard.id())
+        );
+        // Not spawned here, so closing Relay must not offer to stop it.
+        assert_eq!(spawned_server(&state), None);
+    }
+
+    #[tokio::test]
+    async fn server_with_the_other_model_is_not_adopted() {
+        let port = fake_server(
+            "200 OK",
+            "{\"data\":[{\"id\":\"NVIDIA-Nemotron-3.5-Bolt-E4B-Uncensored-AD-Q4_K_M-00001-of-00001.gguf\"}]}",
+        )
+        .await;
+        let state = Arc::new(Mutex::new(BundledState::default()));
+        // A stale "ready for Standard" must not survive the refusal.
+        {
+            let mut s = state.lock().expect("lock");
+            s.status.ready = true;
+            s.status.endpoint = Some(format!("http://127.0.0.1:{port}/v1"));
+            s.status.active_variant = Some(BundledVariant::Standard.id().to_owned());
+        }
+        let outcome = adopt_running(&state, BundledVariant::Standard, port).await;
+        assert_eq!(outcome, Adoption::WrongModel);
+        let status = state.lock().expect("lock").status();
+        assert!(!status.ready);
+        assert!(status.endpoint.is_none() && status.active_variant.is_none());
+        assert!(status.error.is_some());
+    }
+
+    #[tokio::test]
+    async fn server_naming_no_bundled_model_is_not_adopted() {
+        let port = fake_server("200 OK", r#"{"data":[{"id":"alias"}]}"#).await;
+        let state = Arc::new(Mutex::new(BundledState::default()));
+        let outcome = adopt_running(&state, BundledVariant::Standard, port).await;
+        assert_eq!(outcome, Adoption::WrongModel);
+        assert!(!state.lock().expect("lock").status().ready);
+    }
+
+    #[tokio::test]
+    async fn adopting_the_other_variants_server_is_refused_both_ways() {
+        for (running, wanted) in [
+            (BundledVariant::Standard, BundledVariant::Uncensored),
+            (BundledVariant::Uncensored, BundledVariant::Standard),
+        ] {
+            let body = Box::leak(answer_naming(running).into_boxed_str());
+            let port = fake_server("200 OK", body).await;
+            let state = Arc::new(Mutex::new(BundledState::default()));
+            assert_eq!(
+                adopt_running(&state, wanted, port).await,
+                Adoption::WrongModel
+            );
+            assert_eq!(adopt_running(&state, running, port).await, Adoption::Reused);
+        }
+    }
+
+    #[tokio::test]
+    async fn unhealthy_or_absent_server_is_not_reused() {
+        let state = Arc::new(Mutex::new(BundledState::default()));
+        let loading = fake_server("503 Service Unavailable", "{}").await;
+        assert_eq!(
+            adopt_running(&state, BundledVariant::Standard, loading).await,
+            Adoption::NotRunning
+        );
+        assert_eq!(
+            adopt_running(&state, BundledVariant::Standard, free_port()).await,
+            Adoption::NotRunning
+        );
+        assert!(!state.lock().expect("lock").status().ready);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_server_tracks_a_live_child_and_stop_clears_it() {
+        let state = Arc::new(Mutex::new(BundledState::default()));
+        assert_eq!(spawned_server(&state), None);
+        let child = Command::new("sleep")
+            .arg("30")
+            .spawn()
+            .expect("spawn sleep");
+        {
+            let mut s = state.lock().expect("lock");
+            s.child = Some(child);
+            s.child_variant = Some(BundledVariant::Standard);
+        }
+        assert_eq!(spawned_server(&state), Some(BundledVariant::Standard));
+        stop(&state);
+        assert_eq!(spawned_server(&state), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn spawned_server_ignores_an_exited_child() {
+        let state = Arc::new(Mutex::new(BundledState::default()));
+        let mut child = Command::new("true").spawn().expect("spawn true");
+        child.wait().expect("wait");
+        {
+            let mut s = state.lock().expect("lock");
+            s.child = Some(child);
+            s.child_variant = Some(BundledVariant::Standard);
+        }
+        assert_eq!(spawned_server(&state), None);
+    }
 }

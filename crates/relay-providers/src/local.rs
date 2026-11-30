@@ -9,7 +9,7 @@ use tokio_util::sync::CancellationToken;
 use relay_core::{Provider, Usage};
 
 use crate::http::{
-    join_url, json_headers, next_chunk, pointer_u32, remote_message, secret_header, send_json,
+    join_url, json_headers, next_chunk, pointer_u32, secret_header, send_json, status_error,
     value_message,
 };
 use crate::request::{ApiKey, ChatRequest};
@@ -273,11 +273,12 @@ pub(crate) async fn list_models(
     if !response.status().is_success() {
         let status = response.status().as_u16();
         let body = response.text().await.unwrap_or_default();
-        return Err(ProviderError::Status {
-            provider: Provider::OpenAiCompatible,
+        return Err(status_error(
+            Provider::OpenAiCompatible,
             status,
-            message: remote_message(&body),
-        });
+            &body,
+            None,
+        ));
     }
     let value: Value = response
         .json()
