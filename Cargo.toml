@@ -15,7 +15,7 @@ default-members = ["crates/relay-ui", "crates/relay-cli"]
 version = "0.1.10"
 edition = "2024"
 rust-version = "1.90"
-license = "Apache-2.0"
+license = "MIT"
 authors = ["Relay Contributors"]
 repository = "https://github.com/Peter5235252/relay"
 

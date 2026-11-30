@@ -217,8 +217,9 @@ impl RelayApp {
                             .text_xs()
                             .text_color(theme.muted_foreground)
                             .child(SharedString::from(format!(
-                                "Relay {} · Apache-2.0",
-                                relay_core::VERSION
+                                "Relay {} · {}",
+                                relay_core::VERSION,
+                                relay_core::LICENSE
                             ))),
                     ),
             )

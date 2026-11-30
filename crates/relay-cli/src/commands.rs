@@ -1875,7 +1875,7 @@ fn about(json: bool) -> Result<(), String> {
         return output::json(&json!({
             "name": "Relay CLI",
             "version": env!("CARGO_PKG_VERSION"),
-            "license": "Apache-2.0",
+            "license": relay_core::LICENSE,
             "repository": relay_core::PROJECT_URL,
             "description": "The Relay desktop app's capability set without the window.",
         }));
@@ -1887,7 +1887,7 @@ fn about(json: bool) -> Result<(), String> {
     println!("tools, MCP servers, presets, and cross-session memory as the Relay");
     println!("desktop app. It links the shared relay-engine and never embeds GPUI.");
     println!();
-    println!("License:    Apache-2.0");
+    println!("License:    {}", relay_core::LICENSE);
     println!("Repository: {}", relay_core::PROJECT_URL);
     println!();
     println!("Privacy:");

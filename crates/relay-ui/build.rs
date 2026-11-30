@@ -14,7 +14,10 @@ fn main() {
         "Relay — one conversation, every frontier model",
     );
     resource.set("CompanyName", "Relay contributors");
-    resource.set("LegalCopyright", "Apache-2.0");
+    resource.set(
+        "LegalCopyright",
+        "Copyright (c) 2026 Cseman Péter. MIT License.",
+    );
     resource.set("OriginalFilename", "relay.exe");
     resource.set("FileVersion", env!("CARGO_PKG_VERSION"));
     resource.set("ProductVersion", env!("CARGO_PKG_VERSION"));

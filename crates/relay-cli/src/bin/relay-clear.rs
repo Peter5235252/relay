@@ -6,6 +6,7 @@
 use std::io::Write as _;
 
 fn main() {
+    relay_core::pipe::install_quiet_exit();
     #[cfg(windows)]
     {
         let _ = enable_ansi_support::enable_ansi_support();

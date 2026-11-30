@@ -248,7 +248,12 @@ pub fn parse() -> Result<Command, ExitCode> {
             Err(ExitCode::from(2))
         }
         Err(error) => {
-            let _ = error.print();
+            // `--help | head`: clap reports the closed pipe instead of panicking.
+            if let Err(io_error) = error.print()
+                && let Some(code) = relay_core::pipe::broken_pipe_status(&io_error)
+            {
+                return Err(ExitCode::from(code));
+            }
             Err(ExitCode::from(u8::try_from(error.exit_code()).unwrap_or(2)))
         }
     }

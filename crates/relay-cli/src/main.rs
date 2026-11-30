@@ -26,6 +26,9 @@ fn restrict_umask() {
 fn restrict_umask() {}
 
 fn main() -> ExitCode {
+    // First, so the line editor's panic hook (installed later) wraps it and
+    // restores the terminal before this one exits on a closed stdout.
+    relay_core::pipe::install_quiet_exit();
     #[cfg(windows)]
     {
         // Windows 11 consoles need virtual-terminal processing enabled before

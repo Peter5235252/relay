@@ -26,6 +26,7 @@ mod content;
 mod conversation;
 mod error;
 mod model;
+pub mod pipe;
 pub mod platform;
 mod preset;
 mod prompt;
@@ -63,6 +64,9 @@ pub use usage::{
 
 /// Crate version, useful for the About panel and diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Relay's own license (SPDX id), from the workspace package metadata.
+pub const LICENSE: &str = env!("CARGO_PKG_LICENSE");
 
 /// The public project URL shown in the app.
 pub const PROJECT_URL: &str = "https://github.com/Peter5235252/relay";

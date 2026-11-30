@@ -12,6 +12,7 @@ use serde_json::{Value, json};
 
 #[tokio::main]
 async fn main() -> ExitCode {
+    relay_core::pipe::install_quiet_exit();
     match run().await {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {

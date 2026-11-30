@@ -1340,7 +1340,7 @@ impl SettingsView {
                     )
                     .child(div().text_2xl().font_semibold().child("Relay"))
                     .child(div().text_sm().text_color(theme.muted_foreground).child(
-                        SharedString::from(format!("Version {} · Apache-2.0", relay_core::VERSION)),
+                        SharedString::from(format!("Version {} · {}", relay_core::VERSION, relay_core::LICENSE)),
                     )),
             )
             .child(section(
@@ -1364,8 +1364,8 @@ impl SettingsView {
                         &theme,
                     ))
                     .child(check_item(
-                        "Open source, Apache-2.0",
-                        "The full source is public, with an express patent grant.",
+                        "Open source, MIT",
+                        "The full source is public under the permissive MIT license.",
                         &theme,
                     ))
                     .child(check_item(

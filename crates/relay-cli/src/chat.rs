@@ -1871,9 +1871,10 @@ async fn run_slash(
         "status" => commands::status(ctx, false).await?,
         "about" => {
             println!(
-                "Relay CLI {} · {} · Apache-2.0",
+                "Relay CLI {} · {} · {}",
                 env!("CARGO_PKG_VERSION"),
-                relay_core::PROJECT_URL
+                relay_core::PROJECT_URL,
+                relay_core::LICENSE
             );
         }
         other => return Err(format!("Unknown command: /{other}. Type /help.")),

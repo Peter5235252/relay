@@ -5,7 +5,7 @@ pkgrel=1
 pkgdesc="Memory-safe Rust desktop agentic chat client unifying Gemini, Claude, GPT, Ollama and local models"
 arch=('x86_64')
 url="https://github.com/Peter5235252/relay"
-license=('Apache-2.0')
+license=('MIT')
 depends=('gcc-libs' 'glibc' 'fontconfig' 'freetype2' 'libx11' 'libxcb' 'libxkbcommon' 'libxkbcommon-x11' 'wayland' 'mesa' 'vulkan-icd-loader' 'alsa-lib' 'glib2' 'gtk3' 'openssl')
 makedepends=('rust' 'cargo' 'clang' 'cmake' 'pkgconf')
 source=("git+$url.git#tag=v$pkgver")
