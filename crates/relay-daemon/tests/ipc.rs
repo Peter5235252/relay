@@ -227,37 +227,61 @@ async fn rejects_a_wrong_token() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// Wrap SSE `data:` lines in an HTTP response.
+fn sse_response(chunks: &[&str]) -> String {
+    let mut body = String::from(concat!(
+        "HTTP/1.1 200 OK\r\n",
+        "Content-Type: text/event-stream\r\n",
+        "Cache-Control: no-cache\r\n",
+        "Connection: close\r\n",
+        "\r\n",
+    ));
+    for chunk in chunks {
+        body.push_str("data: ");
+        body.push_str(chunk);
+        body.push_str("\n\n");
+    }
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
 /// A minimal OpenAI-compatible SSE endpoint used to exercise the turn pipeline
-/// without a network provider or an API key.
-async fn fake_openai(delay: Duration) -> String {
+/// without a network provider or an API key. It answers the Nth connection
+/// with the Nth scripted response (the last one repeats), after `delay`.
+async fn fake_openai_script(delay: Duration, responses: Vec<String>) -> String {
     let listener = TcpListener::bind(("127.0.0.1", 0))
         .await
         .expect("bind fake endpoint");
     let address = listener.local_addr().expect("fake endpoint address");
     tokio::spawn(async move {
-        let Ok((mut socket, _)) = listener.accept().await else {
-            return;
-        };
-        let mut buffer = [0u8; 8192];
-        let _ = socket.read(&mut buffer).await;
-        if !delay.is_zero() {
-            tokio::time::sleep(delay).await;
+        let mut served = 0usize;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let index = served.min(responses.len() - 1);
+            served += 1;
+            let response = responses[index].clone();
+            tokio::spawn(async move {
+                let mut buffer = [0u8; 65536];
+                let _ = socket.read(&mut buffer).await;
+                if !delay.is_zero() {
+                    tokio::time::sleep(delay).await;
+                }
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
         }
-        let body = concat!(
-            "HTTP/1.1 200 OK\r\n",
-            "Content-Type: text/event-stream\r\n",
-            "Cache-Control: no-cache\r\n",
-            "Connection: close\r\n",
-            "\r\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}\n\n",
-            "data: {\"choices\":[{\"delta\":{\"content\":\" from the daemon.\"}}],",
-            "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
-            "data: [DONE]\n\n"
-        );
-        let _ = socket.write_all(body.as_bytes()).await;
-        let _ = socket.shutdown().await;
     });
     format!("http://{address}/v1")
+}
+
+async fn fake_openai(delay: Duration) -> String {
+    let response = sse_response(&[
+        "{\"choices\":[{\"delta\":{\"content\":\"Hello\"}}]}",
+        concat!(
+            "{\"choices\":[{\"delta\":{\"content\":\" from the daemon.\"}}],",
+            "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}"
+        ),
+    ]);
+    fake_openai_script(delay, vec![response]).await
 }
 
 fn local_settings(endpoint: &str) -> AppSettings {
@@ -399,6 +423,178 @@ async fn reports_unknown_methods_and_models() {
         .await
         .expect("status");
     assert_eq!(unknown["active_turns"], json!(0));
+
+    stop(&mut client, handle).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn text_and_image_attachments_reach_the_stored_user_message() {
+    let endpoint = fake_openai(Duration::ZERO).await;
+    let dir = runtime_dir("attach");
+    let handle = start_daemon(&dir, local_settings(&endpoint)).await;
+    let mut client = connect(&dir).await;
+
+    let result = client
+        .call(
+            "chat.send",
+            json!({
+                "message": "Summarize these",
+                "model": "local/test-model",
+                "attachments": [
+                    {"type": "image", "media_type": "image/png", "data": "iVBORw0KGgo=", "name": "a.png"},
+                    {"type": "text", "text": "--- notes.txt ---\nhello notes"},
+                ],
+            }),
+        )
+        .await
+        .expect("chat.send with attachments");
+    let conversation_id = result["conversation_id"].as_str().expect("conversation id");
+    let stored = client
+        .call(
+            "conversations.get",
+            json!({"conversation_id": conversation_id}),
+        )
+        .await
+        .expect("stored conversation");
+    let blocks = stored["messages"][0]["blocks"]
+        .as_array()
+        .expect("user blocks");
+    let kinds: Vec<_> = blocks.iter().map(|block| block["type"].clone()).collect();
+    assert_eq!(kinds, [json!("text"), json!("image"), json!("text")]);
+    assert_eq!(blocks[0]["text"], json!("Summarize these"));
+    assert_eq!(blocks[2]["text"], json!("--- notes.txt ---\nhello notes"));
+
+    // An attachment alone is a valid message.
+    let result = client
+        .call(
+            "chat.send",
+            json!({
+                "model": "local/test-model",
+                "attachments": [{"type": "text", "text": "--- only.txt ---\nx"}],
+            }),
+        )
+        .await
+        .expect("attachment-only message");
+    assert_eq!(result["text"], json!("Hello from the daemon."));
+
+    stop(&mut client, handle).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_attachments_are_rejected_before_anything_is_created() {
+    let dir = runtime_dir("attach-bad");
+    let handle = start_daemon(&dir, AppSettings::default()).await;
+    let mut client = connect(&dir).await;
+
+    let nine: Vec<Value> = (0..9)
+        .map(|i| json!({"type": "text", "text": format!("--- {i}.txt ---\nx")}))
+        .collect();
+    let error = client
+        .call(
+            "chat.start",
+            json!({"message": "hi", "model": "local/test-model", "attachments": nine}),
+        )
+        .await
+        .expect_err("too many attachments");
+    assert!(error.contains("too many attachments (max 8)"), "{error}");
+
+    let error = client
+        .call(
+            "chat.start",
+            json!({
+                "message": "hi",
+                "model": "local/test-model",
+                "attachments": [{"type": "tool_result", "id": "1", "output": "x"}],
+            }),
+        )
+        .await
+        .expect_err("unsupported block");
+    assert!(error.contains("unsupported attachment"), "{error}");
+
+    let big = "a".repeat(2 * 1024 * 1024 + 1);
+    let error = client
+        .call(
+            "chat.start",
+            json!({
+                "message": "hi",
+                "model": "local/test-model",
+                "attachments": [{"type": "text", "text": big}],
+            }),
+        )
+        .await
+        .expect_err("oversized text");
+    assert!(error.contains("too large"), "{error}");
+
+    let error = client
+        .call("chat.start", json!({"model": "local/test-model"}))
+        .await
+        .expect_err("empty request");
+    assert!(error.contains("message or attachment required"), "{error}");
+
+    let listed = client
+        .call("conversations.list", json!({}))
+        .await
+        .expect("list conversations");
+    assert_eq!(listed["conversations"].as_array().map(Vec::len), Some(0));
+
+    stop(&mut client, handle).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn usage_merges_across_requests_and_failed_tools_are_flagged() {
+    // First request: the model asks to read a file that does not exist.
+    let first = sse_response(&[concat!(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+        "\"function\":{\"name\":\"read_file\",",
+        "\"arguments\":\"{\\\"path\\\":\\\"/nonexistent/relay-ipc-test.txt\\\"}\"}}]}}],",
+        "\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":8,\"total_tokens\":18}}"
+    )]);
+    // Second request: a final answer with a larger prompt but fewer outputs.
+    let second = sse_response(&[concat!(
+        "{\"choices\":[{\"delta\":{\"content\":\"Could not read it.\"}}],",
+        "\"usage\":{\"prompt_tokens\":20,\"completion_tokens\":3,\"total_tokens\":23}}"
+    )]);
+    let endpoint = fake_openai_script(Duration::ZERO, vec![first, second]).await;
+    let dir = runtime_dir("tools");
+    let settings = AppSettings {
+        tool_approval: relay_core::ToolApproval::All,
+        ..local_settings(&endpoint)
+    };
+    let handle = start_daemon(&dir, settings).await;
+    let mut client = connect(&dir).await;
+
+    let mut tool_results = Vec::new();
+    let mut usage_events = Vec::new();
+    let result = client
+        .call_with_events(
+            "chat.send",
+            json!({"message": "read it", "model": "local/test-model"}),
+            |event| match event.method.as_str() {
+                "turn.tool_result" => tool_results.push(event.params.clone()),
+                "turn.usage" => usage_events.push(event.params["usage"].clone()),
+                _ => {}
+            },
+        )
+        .await
+        .expect("chat.send with a tool loop");
+
+    assert_eq!(tool_results.len(), 1, "{tool_results:?}");
+    assert_eq!(tool_results[0]["is_error"], json!(true), "{tool_results:?}");
+    assert!(
+        tool_results[0]["output"]
+            .as_str()
+            .is_some_and(|output| output.starts_with("error:")),
+        "{tool_results:?}"
+    );
+    // Largest value of each counter across both requests, not the last report.
+    assert_eq!(result["usage"]["input_tokens"], json!(20));
+    assert_eq!(result["usage"]["output_tokens"], json!(8));
+    let last = usage_events.last().expect("usage event");
+    assert_eq!(last["input_tokens"], json!(20));
+    assert_eq!(last["output_tokens"], json!(8));
 
     stop(&mut client, handle).await;
     let _ = std::fs::remove_dir_all(dir);

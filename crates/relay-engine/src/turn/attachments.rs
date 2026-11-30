@@ -30,6 +30,8 @@ pub enum AttachmentError {
     UnsupportedBinary,
     /// The message already has [`MAX_ATTACHMENTS`] attachments.
     TooMany,
+    /// A content block that is neither an image nor a text file.
+    UnsupportedBlock,
 }
 
 impl fmt::Display for AttachmentError {
@@ -44,6 +46,9 @@ impl fmt::Display for AttachmentError {
             ),
             Self::UnsupportedBinary => f.write_str("unsupported binary file"),
             Self::TooMany => write!(f, "too many attachments (max {MAX_ATTACHMENTS})"),
+            Self::UnsupportedBlock => {
+                f.write_str("unsupported attachment (expected image or text)")
+            }
         }
     }
 }
@@ -76,6 +81,43 @@ impl Attachment {
     /// Whether this attachment is an image.
     pub fn is_image(&self) -> bool {
         matches!(self, Self::Image(_))
+    }
+
+    /// Interpret a content block a client sent as an attachment.
+    ///
+    /// Images and text blocks are accepted, subject to the same size cap as
+    /// files ([`MAX_ATTACHMENT_BYTES`] of decoded image data or text). Text
+    /// is kept as sent; a leading `--- name ---` line supplies the name.
+    pub fn from_block(block: ContentBlock) -> Result<Self, AttachmentError> {
+        match block {
+            ContentBlock::Image(image) => {
+                if image.data.is_empty() {
+                    return Err(AttachmentError::Empty);
+                }
+                if image.data.len() > MAX_ATTACHMENT_BYTES.div_ceil(3) * 4 {
+                    return Err(AttachmentError::TooLarge);
+                }
+                Ok(Self::Image(image))
+            }
+            ContentBlock::Text { text } => {
+                if text.trim().is_empty() {
+                    return Err(AttachmentError::Empty);
+                }
+                if text.len() > MAX_ATTACHMENT_BYTES {
+                    return Err(AttachmentError::TooLarge);
+                }
+                let name = text
+                    .lines()
+                    .next()
+                    .and_then(|line| line.strip_prefix("--- "))
+                    .and_then(|line| line.strip_suffix(" ---"))
+                    .filter(|name| !name.is_empty())
+                    .unwrap_or("attachment")
+                    .to_owned();
+                Ok(Self::Text { name, text })
+            }
+            _ => Err(AttachmentError::UnsupportedBlock),
+        }
     }
 
     /// The content block for a user message.
@@ -144,6 +186,18 @@ pub fn detect_image_media_type(bytes: &[u8], path: &Path) -> Option<String> {
         Some("webp") => Some("image/webp".to_owned()),
         _ => None,
     }
+}
+
+/// Interpret the blocks a client sent as attachments, enforcing
+/// [`MAX_ATTACHMENTS`] and the per-attachment size cap.
+pub fn attachments_from_blocks(
+    blocks: impl IntoIterator<Item = ContentBlock>,
+) -> Result<Vec<Attachment>, AttachmentError> {
+    let mut pending = PendingAttachments::new();
+    for block in blocks {
+        pending.push(Attachment::from_block(block)?)?;
+    }
+    Ok(pending.take())
 }
 
 /// Attachments waiting to go on the next user message. Enforces
@@ -355,5 +409,51 @@ mod tests {
         let blocks = user_blocks("   \n", [text]);
         assert_eq!(blocks.len(), 1);
         assert!(user_blocks("", []).is_empty());
+    }
+
+    #[test]
+    fn client_blocks_become_attachments_with_the_same_caps() {
+        let image = ContentBlock::image(ImageAttachment::from_bytes("image/png", b"png", None));
+        let text = ContentBlock::text("--- notes.md ---\nhi");
+        let list = attachments_from_blocks([image, text]).expect("ok");
+        assert_eq!(list.len(), 2);
+        assert!(list[0].is_image());
+        assert_eq!(list[1].name(), Some("notes.md"));
+        assert_eq!(
+            Attachment::from_block(ContentBlock::text("plain"))
+                .unwrap()
+                .name(),
+            Some("attachment")
+        );
+
+        let too_many = (0..=MAX_ATTACHMENTS).map(|_| ContentBlock::text("x"));
+        assert_eq!(
+            attachments_from_blocks(too_many),
+            Err(AttachmentError::TooMany)
+        );
+        assert_eq!(
+            Attachment::from_block(ContentBlock::text("  ")),
+            Err(AttachmentError::Empty)
+        );
+        let big = ContentBlock::text("a".repeat(MAX_ATTACHMENT_BYTES + 1));
+        assert_eq!(Attachment::from_block(big), Err(AttachmentError::TooLarge));
+        let big_image = ContentBlock::image(ImageAttachment::from_bytes(
+            "image/png",
+            &vec![0u8; MAX_ATTACHMENT_BYTES + 3],
+            None,
+        ));
+        assert_eq!(
+            Attachment::from_block(big_image),
+            Err(AttachmentError::TooLarge)
+        );
+        let call = ContentBlock::ToolResult {
+            id: "1".into(),
+            output: "o".into(),
+            is_error: false,
+        };
+        assert_eq!(
+            Attachment::from_block(call),
+            Err(AttachmentError::UnsupportedBlock)
+        );
     }
 }

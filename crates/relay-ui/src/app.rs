@@ -28,6 +28,8 @@ use relay_core::{
     AppSettings, ChatMessage, ContentBlock, ConversationSummary, ModelSelection, PersonalityPreset,
     Provider, ReasoningEffort, ReasoningKind, Role,
 };
+use relay_engine::turn::attachments::{self, AttachmentError, PendingAttachments};
+use relay_engine::turn::{self, TurnAccumulator, TurnOutcome, TurnUpdate};
 use relay_providers::StreamEvent;
 use relay_store::Store;
 use tokio::runtime::Handle;
@@ -91,6 +93,8 @@ impl ChatState {
 struct ActiveStream {
     conversation_id: String,
     message_id: String,
+    /// Folds stream events into the assistant message for this turn.
+    acc: TurnAccumulator,
     cancel: CancellationToken,
     _task: Task<()>,
 }
@@ -105,8 +109,8 @@ pub struct RelayApp {
     pub(crate) conversation_id: Option<String>,
     pub(crate) conversation_title: String,
     pub(crate) messages: Vec<ChatMessage>,
-    /// Images staged in the composer but not yet sent.
-    pub(crate) pending_attachments: Vec<relay_core::ContentBlock>,
+    /// Files staged in the composer but not yet sent.
+    pub(crate) pending_attachments: PendingAttachments,
     /// Model used when no conversation has been saved yet.
     pub(crate) draft_model: String,
     pub(crate) sidebar: SidebarState,
@@ -194,7 +198,7 @@ impl RelayApp {
             conversation_id: None,
             conversation_title: "New chat".to_owned(),
             messages: Vec::new(),
-            pending_attachments: Vec::new(),
+            pending_attachments: PendingAttachments::new(),
             draft_model: initial_model,
             sidebar: SidebarState {
                 search,
@@ -944,7 +948,7 @@ impl RelayApp {
             return;
         }
         let prompt = self.chat.composer.read(cx).value().trim().to_owned();
-        let pending_attachments = std::mem::take(&mut self.pending_attachments);
+        let pending_attachments = self.pending_attachments.take();
         if prompt.is_empty() && pending_attachments.is_empty() {
             return;
         }
@@ -1009,12 +1013,7 @@ impl RelayApp {
             },
         };
 
-        let mut blocks = Vec::new();
-        if !prompt.is_empty() {
-            blocks.push(ContentBlock::text(prompt.clone()));
-        }
-        blocks.extend(pending_attachments);
-        let user = ChatMessage::user_blocks(blocks);
+        let user = ChatMessage::user_blocks(attachments::user_blocks(&prompt, pending_attachments));
         let outcome = match self.store.append_message(&conversation_id, &user) {
             Ok(outcome) => outcome,
             Err(error) => {
@@ -1038,26 +1037,14 @@ impl RelayApp {
     }
 
     pub(crate) fn attach_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
-        for path in paths {
-            match read_file_attachment(&path) {
-                Ok(block) => {
-                    if self.pending_attachments.len() >= 8 {
-                        self.notice = Some("Too many attachments (max 8).".to_owned());
-                        break;
-                    }
-                    self.pending_attachments.push(block);
-                }
-                Err(error) => {
-                    self.notice = Some(format!("{}: {error}", path.display()));
-                }
-            }
+        if let Some(notice) = attach_paths(&mut self.pending_attachments, &paths) {
+            self.notice = Some(notice);
         }
         cx.notify();
     }
 
     pub(crate) fn remove_pending_attachment(&mut self, index: usize, cx: &mut Context<Self>) {
-        if index < self.pending_attachments.len() {
-            self.pending_attachments.remove(index);
+        if self.pending_attachments.remove(index).is_some() {
             cx.notify();
         }
     }
@@ -1178,7 +1165,8 @@ impl RelayApp {
             "generating reply"
         );
 
-        let assistant = ChatMessage::assistant(model.slug.clone(), Vec::new(), None);
+        let acc = TurnAccumulator::for_model(&model);
+        let assistant = acc.message().clone();
         let message_id = assistant.id.clone();
         let text_state = cx.new(|cx| TextViewState::markdown("", cx));
         let thinking_state = cx.new(|cx| TextViewState::markdown("", cx));
@@ -1252,6 +1240,7 @@ impl RelayApp {
         self.stream = Some(ActiveStream {
             conversation_id,
             message_id,
+            acc,
             cancel,
             _task: task,
         });
@@ -1272,56 +1261,43 @@ impl RelayApp {
         else {
             return;
         };
-        match event {
-            StreamEvent::Text(chunk) => {
-                self.messages[index].append_text(&chunk);
+        let Some(stream) = self
+            .stream
+            .as_mut()
+            .filter(|stream| stream.message_id == message_id)
+        else {
+            return;
+        };
+        let update = stream.acc.apply(&event);
+        if !matches!(update, TurnUpdate::Notice(_) | TurnUpdate::Done { .. }) {
+            // The accumulator owns the message; mirror it for rendering.
+            self.messages[index] = stream.acc.message().clone();
+        }
+        match update {
+            TurnUpdate::Text(chunk) => {
                 if let Some(state) = self.chat.text_states.get(message_id) {
-                    state.update(cx, |state, cx| state.push_str(&chunk, cx));
+                    state.update(cx, |state, cx| state.push_str(chunk, cx));
                 }
                 self.chat.scroll.scroll_to_bottom();
                 cx.notify();
             }
-            StreamEvent::Thinking(chunk) => {
-                let provider = self.messages[index]
-                    .model
-                    .as_deref()
-                    .map(models::resolve)
-                    .map(|model| model.provider.id())
-                    .unwrap_or("model");
-                self.messages[index].append_thinking(&chunk, provider);
+            TurnUpdate::Thinking(chunk) => {
                 if let Some(state) = self.chat.thinking_states.get(message_id) {
-                    state.update(cx, |state, cx| state.push_str(&chunk, cx));
+                    state.update(cx, |state, cx| state.push_str(chunk, cx));
                 }
                 self.chat.scroll.scroll_to_bottom();
                 cx.notify();
             }
-            StreamEvent::Usage(usage) => {
-                self.messages[index].usage = Some(usage);
-                cx.notify();
-            }
-            StreamEvent::Done { .. } => {}
-            StreamEvent::Notice(message) => {
-                self.notice = Some(message);
-                cx.notify();
-            }
-            StreamEvent::ToolCall(call) => {
-                self.messages[index].blocks.push(ContentBlock::ToolUse {
-                    id: call.id,
-                    name: call.name,
-                    arguments: call.arguments,
-                });
-                cx.notify();
-            }
-            StreamEvent::ToolResult { id, output, .. } => {
-                // replace matching ToolUse "running" concept by adding a ToolResult block
-                self.messages[index].blocks.push(ContentBlock::ToolResult {
-                    id,
-                    output,
-                    is_error: false,
-                });
+            TurnUpdate::Usage(_) | TurnUpdate::ToolCall(_) => cx.notify(),
+            TurnUpdate::ToolResult { .. } => {
                 self.chat.scroll.scroll_to_bottom();
                 cx.notify();
             }
+            TurnUpdate::Notice(notice) => {
+                self.notice = Some(notice.to_owned());
+                cx.notify();
+            }
+            TurnUpdate::Done { .. } => {}
         }
     }
 
@@ -1340,6 +1316,8 @@ impl RelayApp {
             let _ = req.respond.send(false);
         }
         let cancelled = stream.cancel.is_cancelled();
+        let conversation_id = stream.conversation_id.clone();
+        let finished = stream.acc.finish(TurnOutcome { error, cancelled });
 
         let Some(index) = self
             .messages
@@ -1350,28 +1328,20 @@ impl RelayApp {
             return;
         };
 
-        if let Some(error) = error
-            && !cancelled
-        {
-            self.messages[index].error = Some(error);
-        }
-
-        let has_content = !self.messages[index].text().trim().is_empty()
-            || !self.messages[index].thinking().trim().is_empty()
-            || self.messages[index].error.is_some();
-
-        if has_content {
-            let message = self.messages[index].clone();
-            if let Err(error) = self.store.append_message(&stream.conversation_id, &message) {
+        if finished.should_persist() {
+            if let Err(error) =
+                turn::persist_finished_turn(&self.store, &conversation_id, &finished)
+            {
                 tracing::warn!(%error, "could not save assistant message");
             }
+            self.messages[index] = finished.message;
         } else {
             self.messages.remove(index);
             self.chat.text_states.remove(message_id);
             self.chat.thinking_states.remove(message_id);
         }
 
-        if let Ok(summary) = self.store.conversation(&stream.conversation_id) {
+        if let Ok(summary) = self.store.conversation(&conversation_id) {
             self.conversation_title = summary.title;
         }
         self.refresh_conversations(cx);
@@ -1568,55 +1538,61 @@ pub(crate) fn approval_labels() -> Vec<SharedString> {
     ]
 }
 
-fn read_file_attachment(path: &std::path::Path) -> Result<relay_core::ContentBlock, String> {
-    let bytes = std::fs::read(path).map_err(|error| error.to_string())?;
-    if bytes.is_empty() {
-        return Err("empty file".to_owned());
+/// Stage files from the attach picker or a drop. Returns a notice for the
+/// composer when a file was rejected or the cap was hit; files before the
+/// problem stay staged.
+fn attach_paths(pending: &mut PendingAttachments, paths: &[std::path::PathBuf]) -> Option<String> {
+    let mut notice = None;
+    for path in paths {
+        match pending.add_path(path) {
+            Ok(()) => {}
+            Err(AttachmentError::TooMany) => {
+                notice = Some(AttachmentError::TooMany.to_string());
+                break;
+            }
+            Err(error) => notice = Some(format!("{}: {error}", path.display())),
+        }
     }
-    if bytes.len() > 2 * 1024 * 1024 {
-        return Err("file too large (max 2 MB)".to_owned());
-    }
-    let name = path
-        .file_name()
-        .and_then(|value| value.to_str())
-        .map(str::to_owned)
-        .unwrap_or_else(|| "attachment".to_owned());
-    if let Some(media_type) = detect_image_media_type(&bytes, path) {
-        return Ok(relay_core::ContentBlock::image(
-            relay_core::ImageAttachment::from_bytes(media_type, &bytes, Some(name)),
-        ));
-    }
-    match String::from_utf8(bytes) {
-        Ok(text) => Ok(relay_core::ContentBlock::text(format!(
-            "--- {name} ---\n{text}"
-        ))),
-        Err(_) => Err("unsupported binary file".to_owned()),
-    }
+    notice
 }
 
-fn detect_image_media_type(bytes: &[u8], path: &std::path::Path) -> Option<String> {
-    if bytes.starts_with(&[0x89, 0x50, 0x4E, 0x47]) {
-        return Some("image/png".to_owned());
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use relay_engine::turn::attachments::MAX_ATTACHMENTS;
+
+    fn file(dir: &tempfile::TempDir, name: &str, bytes: &[u8]) -> std::path::PathBuf {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write");
+        path
     }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg".to_owned());
+
+    #[test]
+    fn attach_paths_stages_good_files_and_reports_bad_ones() {
+        let dir = tempfile::tempdir().expect("dir");
+        let mut pending = PendingAttachments::new();
+        let paths = [
+            file(&dir, "a.txt", b"hello"),
+            file(&dir, "empty.txt", b""),
+            file(&dir, "p.png", &[0x89, b'P', b'N', b'G', 0]),
+        ];
+        let notice = attach_paths(&mut pending, &paths).expect("notice for the empty file");
+        assert!(notice.contains("empty.txt") && notice.contains("empty file"));
+        assert_eq!(pending.len(), 2);
+        assert!(!pending.items()[0].is_image());
+        assert!(pending.items()[1].is_image());
     }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif".to_owned());
-    }
-    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return Some("image/webp".to_owned());
-    }
-    match path
-        .extension()
-        .and_then(|value| value.to_str())
-        .map(|value| value.to_ascii_lowercase())
-        .as_deref()
-    {
-        Some("png") => Some("image/png".to_owned()),
-        Some("jpg") | Some("jpeg") => Some("image/jpeg".to_owned()),
-        Some("gif") => Some("image/gif".to_owned()),
-        Some("webp") => Some("image/webp".to_owned()),
-        _ => None,
+
+    #[test]
+    fn attach_paths_stops_at_the_cap() {
+        let dir = tempfile::tempdir().expect("dir");
+        let path = file(&dir, "a.txt", b"x");
+        let paths = vec![path; MAX_ATTACHMENTS + 2];
+        let mut pending = PendingAttachments::new();
+        let notice = attach_paths(&mut pending, &paths).expect("cap notice");
+        assert_eq!(pending.len(), MAX_ATTACHMENTS);
+        assert_eq!(notice, "too many attachments (max 8)");
+        assert_eq!(attach_paths(&mut pending, &[]), None);
     }
 }

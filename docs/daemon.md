@@ -134,6 +134,22 @@ Turn params for `chat.start` and `chat.send`:
 }
 ```
 
+`attachments` accepts up to 8 content blocks per message. Two kinds are
+supported:
+
+- `{"type": "image", ...}` as shown above.
+- `{"type": "text", "text": "..."}` for a text file. The daemon stores the text
+  as sent, so frame it the way the CLI and desktop app do, as
+  `--- name ---\n<contents>`.
+
+Images and text blocks are each limited to 2 MB (decoded image bytes, or text
+bytes). Attachments follow the `message` text in the stored user message, in
+the order sent. The daemon never reads files by path, so there are no
+path-based attachments. Any other block type, an empty block, an oversized
+block, or more than 8 blocks is rejected with `-32602` before anything is
+created or stored. A request needs a non-blank `message` or at least one
+attachment.
+
 Omit `conversation_id` to create a conversation. `model` defaults to the
 conversation's model, then to the app default. A conversation can have only one
 active turn; a second `chat.start` for it returns error `-32003`.
@@ -157,9 +173,9 @@ not only their own turns. Clients should filter by `conversation_id` or
 | `turn.started` | `turn_id`, `conversation_id`, `model` |
 | `turn.text` | `turn_id`, `conversation_id`, `delta` |
 | `turn.thinking` | `turn_id`, `conversation_id`, `delta` |
-| `turn.usage` | `turn_id`, `conversation_id`, `usage` |
+| `turn.usage` | `turn_id`, `conversation_id`, `usage` (merged across every usage report so far in the turn) |
 | `turn.tool_call` | `turn_id`, `conversation_id`, `call` |
-| `turn.tool_result` | `turn_id`, `conversation_id`, `id`, `name`, `output` |
+| `turn.tool_result` | `turn_id`, `conversation_id`, `id`, `name`, `output`, `is_error` (`true` when the tool failed, was denied, or was cancelled) |
 | `turn.notice` | `turn_id`, `conversation_id`, `message` (e.g. agent iteration limit reached; not persisted) |
 | `turn.completed` | the full `TurnResult` |
 | `approval.requested` | `turn_id`, `conversation_id`, `approval_id`, `call`, `preview` |

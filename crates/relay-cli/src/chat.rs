@@ -844,6 +844,21 @@ fn ensure_conversation(ctx: &mut CliContext, session: &mut ChatSession) -> Resul
     Ok(())
 }
 
+/// One stderr line for a finished tool call: a green check, or a red cross
+/// when the tool failed, was denied, or was cancelled.
+fn tool_result_line(name: &str, output: &str, is_error: bool) -> String {
+    let glyph = if is_error {
+        output::err::red("✗")
+    } else {
+        output::err::green("✓")
+    };
+    format!(
+        "  {glyph} {}: {}",
+        output::err::cyan(name),
+        output::err::dim(&output::truncate(output, 300))
+    )
+}
+
 async fn stream_assistant(
     ctx: &mut CliContext,
     session: &mut ChatSession,
@@ -934,16 +949,16 @@ async fn stream_assistant(
                             spinner.show(&format!("Running {}…", call.name));
                         }
                     }
-                    TurnUpdate::ToolResult { name, output, .. } => {
+                    TurnUpdate::ToolResult {
+                        name,
+                        output,
+                        is_error,
+                        ..
+                    } => {
                         spinner.pause();
                         live.break_line();
                         if !silent {
-                            eprintln!(
-                                "  {} {}: {}",
-                                output::err::green("✓"),
-                                output::err::cyan(name),
-                                output::err::dim(&output::truncate(output, 300))
-                            );
+                            eprintln!("{}", tool_result_line(name, output, is_error));
                             spinner.show("Thinking…");
                         }
                     }
@@ -2692,5 +2707,19 @@ mod save_and_exit_tests {
             .expect("full");
         assert!(error.contains("too many attachments"), "{error}");
         assert_eq!(session.pending_attachments.len(), MAX_ATTACHMENTS);
+    }
+}
+
+#[cfg(test)]
+mod tool_result_line_tests {
+    use super::*;
+
+    #[test]
+    fn failed_tools_get_a_cross_and_successes_a_check() {
+        let ok = tool_result_line("read_file", "contents", false);
+        assert!(ok.contains('✓') && !ok.contains('✗'), "{ok}");
+        let failed = tool_result_line("run_command", "error: denied by user", true);
+        assert!(failed.contains('✗') && !failed.contains('✓'), "{failed}");
+        assert!(failed.contains("run_command") && failed.contains("denied by user"));
     }
 }

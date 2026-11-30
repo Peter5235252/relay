@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant};
 
 use relay_core::{
-    AppSettings, ChatMessage, ContentBlock, ConversationSummary, ModelSelection, Provider, Usage,
+    AppSettings, ChatMessage, ContentBlock, ConversationSummary, ModelSelection, Provider,
 };
+use relay_engine::turn::attachments;
+use relay_engine::turn::{self, TurnAccumulator, TurnOutcome, TurnUpdate};
 use relay_engine::{agent, bundled, keys, mcp, streaming};
-use relay_providers::StreamEvent;
 use relay_store::Store;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -897,7 +898,16 @@ impl Daemon {
         self: &Arc<Self>,
         params: Option<Value>,
     ) -> Result<(Arc<Turn>, String), RpcError> {
-        let params: StartTurnParams = parse_params(params)?;
+        let mut params: StartTurnParams = parse_params(params)?;
+        // Validate the message before any side effect (conversation creation,
+        // model switch) so a bad request leaves nothing behind.
+        let attachments =
+            attachments::attachments_from_blocks(std::mem::take(&mut params.attachments))
+                .map_err(|error| RpcError::invalid_params(format!("attachments: {error}")))?;
+        let blocks = attachments::user_blocks(&params.message, attachments);
+        if blocks.is_empty() {
+            return Err(RpcError::invalid_params("message or attachment required"));
+        }
         let mut settings = self.load_settings();
 
         if let Some(model) = &params.model
@@ -976,14 +986,7 @@ impl Daemon {
             active.insert(conversation.id.clone(), turn_id.clone());
         }
 
-        let result = self.start_turn_inner(
-            &turn_id,
-            &conversation,
-            &model,
-            &settings,
-            &params.message,
-            params.attachments,
-        );
+        let result = self.start_turn_inner(&turn_id, &conversation, &model, &settings, blocks);
         if result.is_err()
             && let Ok(mut active) = self.conversation_turns.lock()
         {
@@ -998,24 +1001,8 @@ impl Daemon {
         conversation: &ConversationSummary,
         model: &ModelSelection,
         settings: &AppSettings,
-        message: &str,
-        attachments: Vec<ContentBlock>,
+        blocks: Vec<ContentBlock>,
     ) -> Result<Arc<Turn>, RpcError> {
-        let mut blocks = Vec::new();
-        if !message.trim().is_empty() {
-            blocks.push(ContentBlock::text(message));
-        }
-        for block in attachments {
-            if matches!(block, ContentBlock::Image(_)) {
-                blocks.push(block);
-            }
-        }
-        if blocks.is_empty() {
-            return Err(RpcError::invalid_params(
-                "message or image attachment required",
-            ));
-        }
-
         let user = ChatMessage::user_blocks(blocks);
         self.store
             .append_message(&conversation.id, &user)
@@ -1073,74 +1060,53 @@ impl Daemon {
         } = started;
         turn.attach_cancel(cancel);
 
-        let mut message = ChatMessage::assistant(model.slug.clone(), Vec::new(), None);
-        let mut text = String::new();
-        let mut thinking = String::new();
-        let mut usage: Option<Usage> = None;
+        let mut acc = TurnAccumulator::for_model(&model);
         let mut approvals_open = true;
 
         loop {
             tokio::select! {
                 event = events.recv() => {
-                    match event {
-                        Ok(StreamEvent::Text(chunk)) => {
-                            text.push_str(&chunk);
-                            message.append_text(&chunk);
+                    let Ok(event) = event else { break };
+                    match acc.apply(&event) {
+                        TurnUpdate::Text(delta) => {
                             self.broadcast("turn.text", json!({
                                 "turn_id": turn.id,
                                 "conversation_id": turn.conversation_id,
-                                "delta": chunk,
+                                "delta": delta,
                             }));
                         }
-                        Ok(StreamEvent::Thinking(chunk)) => {
-                            thinking.push_str(&chunk);
-                            message.append_thinking(&chunk, model.provider.id());
+                        TurnUpdate::Thinking(delta) => {
                             self.broadcast("turn.thinking", json!({
                                 "turn_id": turn.id,
                                 "conversation_id": turn.conversation_id,
-                                "delta": chunk,
+                                "delta": delta,
                             }));
                         }
-                        Ok(StreamEvent::Usage(next)) => {
-                            if let Some(existing) = &mut usage {
-                                existing.merge_max(next);
-                            } else {
-                                usage = Some(next);
-                            }
-                            message.usage = usage;
+                        TurnUpdate::Usage(usage) => {
                             self.broadcast("turn.usage", json!({
                                 "turn_id": turn.id,
                                 "conversation_id": turn.conversation_id,
                                 "usage": usage,
                             }));
                         }
-                        Ok(StreamEvent::ToolCall(call)) => {
-                            message.blocks.push(ContentBlock::ToolUse {
-                                id: call.id.clone(),
-                                name: call.name.clone(),
-                                arguments: call.arguments.clone(),
-                            });
+                        TurnUpdate::ToolCall(call) => {
                             self.broadcast("turn.tool_call", json!({
                                 "turn_id": turn.id,
                                 "conversation_id": turn.conversation_id,
                                 "call": call,
                             }));
                         }
-                        Ok(StreamEvent::ToolResult { id, name, output }) => {
-                            message.blocks.push(ContentBlock::ToolResult {
-                                id: id.clone(),
-                                output: output.clone(),
-                                is_error: false,
-                            });
+                        TurnUpdate::ToolResult { id, name, output, is_error } => {
                             self.broadcast("turn.tool_result", json!({
                                 "turn_id": turn.id,
                                 "conversation_id": turn.conversation_id,
                                 "id": id,
                                 "name": name,
                                 "output": output,
+                                "is_error": is_error,
                             }));
                         }
-                        Ok(StreamEvent::Notice(notice)) => {
+                        TurnUpdate::Notice(notice) => {
                             // Transient: broadcast only, never stored in the
                             // conversation (it must not reach the model).
                             self.broadcast("turn.notice", json!({
@@ -1149,8 +1115,7 @@ impl Daemon {
                                 "message": notice,
                             }));
                         }
-                        Ok(StreamEvent::Done { .. }) => {}
-                        Err(_) => break,
+                        TurnUpdate::Done { .. } => {}
                     }
                 }
                 approval = approvals.recv(), if approvals_open => {
@@ -1164,35 +1129,26 @@ impl Daemon {
 
         let error = error.recv().await.ok();
         let cancelled = turn.cancel_requested.load(Ordering::Relaxed);
-        let reported_error = if cancelled { None } else { error.clone() };
-        if let Some(error) = &reported_error {
-            message.error = Some(error.clone());
-        }
-        let cost = usage.and_then(|usage| model.estimate_cost(&usage));
-
+        let finished = acc.finish(TurnOutcome { error, cancelled });
         let mut result = TurnResult {
             turn_id: turn.id.clone(),
             conversation_id: turn.conversation_id.clone(),
             model: model.slug.clone(),
-            text,
-            thinking,
-            usage,
-            cost_usd: cost,
+            text: finished.text.clone(),
+            thinking: finished.thinking.clone(),
+            usage: finished.usage,
+            cost_usd: finished.cost(&model),
             cancelled,
-            error: reported_error,
+            error: finished.error.clone(),
             message_id: None,
             conversation: None,
         };
 
-        let has_content = !message.text().trim().is_empty()
-            || !message.thinking().trim().is_empty()
-            || message.error.is_some();
-        if has_content {
-            match self.store.append_message(&turn.conversation_id, &message) {
-                Ok(_) => result.message_id = Some(message.id.clone()),
-                Err(error) => {
-                    result.error = Some(format!("could not save the response: {error}"));
-                }
+        match turn::persist_finished_turn(&self.store, &turn.conversation_id, &finished) {
+            Ok(Some(_)) => result.message_id = Some(finished.message.id.clone()),
+            Ok(None) => {}
+            Err(error) => {
+                result.error = Some(format!("could not save the response: {error}"));
             }
         }
         result.conversation = self.store.conversation(&turn.conversation_id).ok();

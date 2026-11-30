@@ -16,9 +16,8 @@ use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, InteractiveElement as _, IntoElement,
     KeyDownEvent, ParentElement as _, SharedString, Styled as _, Window, div, px,
 };
-use relay_core::{
-    AgentMode, ChatMessage, ContentBlock, Role, ToolApproval, estimate_tokens, format_tokens_exact,
-};
+use relay_core::{AgentMode, ChatMessage, ContentBlock, Role, ToolApproval, format_tokens_exact};
+use relay_engine::turn::context::{context_usage, session_tokens};
 
 use crate::app::RelayApp;
 use crate::models;
@@ -240,42 +239,13 @@ impl RelayApp {
         let model = self.current_model();
         let window = relay_engine::agent::context_window(&self.settings, &model);
 
-        let mut total_in = 0u64;
-        let mut total_out = 0u64;
-        let mut estimated = 0u64;
-        let mut last_usage_index = None;
-        for (index, message) in self.messages.iter().enumerate() {
-            estimated += estimate_message_tokens(message);
-            if let Some(usage) = message.usage {
-                total_in += u64::from(usage.input_tokens);
-                total_out += u64::from(usage.output_tokens);
-                last_usage_index = Some(index);
-            }
-        }
-        let session_tokens = if total_in + total_out > 0 {
-            total_in + total_out
-        } else {
-            estimated
-        };
-        // Provider usage describes the prompt as it existed for that reply.
-        // Add any later turns so the meter still reflects the live context.
-        let used = match last_usage_index {
-            Some(index) => {
-                let usage = self.messages[index].usage.unwrap_or_default();
-                u64::from(usage.input_tokens)
-                    + u64::from(usage.output_tokens)
-                    + self.messages[index + 1..]
-                        .iter()
-                        .map(estimate_message_tokens)
-                        .sum::<u64>()
-            }
-            None => estimated,
-        };
-        let percent = if window > 0 {
-            used as f64 / f64::from(window) * 100.0
-        } else {
-            0.0
-        };
+        let meter = context_usage(&self.messages, window);
+        let totals = session_tokens(&self.messages);
+        let used = meter.used;
+        let percent = meter.percent;
+        let total_in = totals.input;
+        let total_out = totals.output;
+        let session_total = totals.total();
         let ratio = (percent / 100.0).clamp(0.0, 1.0);
         let percent_label = format!("{percent:.2}%");
         let bar_color = if percent >= 90.0 {
@@ -283,7 +253,7 @@ impl RelayApp {
         } else {
             theme.primary
         };
-        let has_usage = total_in + total_out > 0;
+        let has_usage = totals.has_reported();
 
         h_flex()
             .flex_none()
@@ -324,12 +294,12 @@ impl RelayApp {
             .child(div().child(SharedString::from(if has_usage {
                 format!(
                     "Session {} tokens · {} in / {} out",
-                    format_tokens_exact(session_tokens),
+                    format_tokens_exact(session_total),
                     format_tokens_exact(total_in),
                     format_tokens_exact(total_out)
                 )
             } else {
-                format!("Session {} tokens", format_tokens_exact(session_tokens))
+                format!("Session {} tokens", format_tokens_exact(session_total))
             })))
     }
 
@@ -622,12 +592,17 @@ impl RelayApp {
                         }
                     })
                     .collect();
-                let tool_results: std::collections::HashMap<String, String> = message
+                let tool_results: std::collections::HashMap<String, (String, bool)> = message
                     .blocks
                     .iter()
                     .filter_map(|b| {
-                        if let ContentBlock::ToolResult { id, output, .. } = b {
-                            Some((id.clone(), output.clone()))
+                        if let ContentBlock::ToolResult {
+                            id,
+                            output,
+                            is_error,
+                        } = b
+                        {
+                            Some((id.clone(), (output.clone(), *is_error)))
                         } else {
                             None
                         }
@@ -748,7 +723,8 @@ impl RelayApp {
                         let result = tool_results.get(id);
                         let running = result.is_none();
                         let arg_summary = tool_arg_summary(name, args);
-                        let out_text = result.cloned().unwrap_or_default();
+                        let failed = result.is_some_and(|(_, is_error)| *is_error);
+                        let out_text = result.map(|(output, _)| output.clone()).unwrap_or_default();
                         let short_out = truncate_preview(&out_text, 600);
                         tools_col = tools_col.child(
                             div()
@@ -781,11 +757,15 @@ impl RelayApp {
                                                     this.child(Spinner::new().xsmall())
                                                 })
                                                 .when(!running, |this| {
-                                                    this.child(
+                                                    this.child(if failed {
+                                                        Icon::new(IconName::CircleAlert)
+                                                            .small()
+                                                            .text_color(theme.danger)
+                                                    } else {
                                                         Icon::new(IconName::CircleCheck)
                                                             .small()
-                                                            .text_color(theme.success),
-                                                    )
+                                                            .text_color(theme.success)
+                                                    })
                                                 })
                                                 .when(!arg_summary.is_empty(), |this| {
                                                     this.child(
@@ -1344,28 +1324,22 @@ impl RelayApp {
                                             ),
                                     )
                                     .when(!self.pending_attachments.is_empty(), |this| {
-                                        let staged: Vec<(usize, relay_core::ContentBlock)> = self
+                                        let staged: Vec<(usize, relay_engine::turn::attachments::Attachment)> = self
                                             .pending_attachments
+                                            .items()
                                             .iter()
                                             .cloned()
                                             .enumerate()
                                             .collect();
                                         let thumbs: Vec<_> = staged
                                             .into_iter()
-                                            .map(|(index, block)| {
-                                                let label = match &block {
-                                                    relay_core::ContentBlock::Image(image) => {
-                                                        image.name.clone().unwrap_or_else(|| "image".to_owned())
-                                                    }
-                                                    relay_core::ContentBlock::Text { text } => text
-                                                        .lines()
-                                                        .next()
-                                                        .unwrap_or("text file")
-                                                        .to_owned(),
-                                                    _ => "attachment".to_owned(),
-                                                };
-                                                let preview = match &block {
-                                                    relay_core::ContentBlock::Image(image) => {
+                                            .map(|(index, attachment)| {
+                                                let label = attachment
+                                                    .name()
+                                                    .map(str::to_owned)
+                                                    .unwrap_or_else(|| "image".to_owned());
+                                                let preview = match &attachment {
+                                                    relay_engine::turn::attachments::Attachment::Image(image) => {
                                                         let cached = self.cached_image(
                                                             &image.media_type,
                                                             &image.data,
@@ -1551,25 +1525,6 @@ fn suggestion(
                 ),
         )
         .into_any_element()
-}
-
-fn estimate_message_tokens(message: &ChatMessage) -> u64 {
-    let mut tokens = u64::from(estimate_tokens(&message.text())) + 4;
-    for block in &message.blocks {
-        match block {
-            ContentBlock::ToolUse { arguments, .. } => {
-                tokens += u64::from(estimate_tokens(&arguments.to_string()));
-            }
-            ContentBlock::ToolResult { output, .. } => {
-                tokens += u64::from(estimate_tokens(output));
-            }
-            ContentBlock::Image(_) => {
-                tokens += 1024;
-            }
-            _ => {}
-        }
-    }
-    tokens
 }
 
 fn tool_arg_summary(name: &str, args: &serde_json::Value) -> String {
