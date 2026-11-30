@@ -58,6 +58,7 @@ enum Request {
 
 enum Reply {
     Line(Line),
+    /// `Err` carries why the editor became unavailable (probe or runtime).
     Edit(Result<Edit, String>),
 }
 
@@ -156,16 +157,66 @@ pub async fn read_line() -> Result<Option<String>, String> {
 
 // MARK: Line editor
 
-/// Turn the line editor on when stdin and stdout are terminals.
+/// Environment variable that disables the line editor (plain input).
+pub const NO_EDITOR_ENV: &str = "RELAY_NO_EDITOR";
+
+const UNAVAILABLE_NOTE: &str = "line editor unavailable in this terminal; using plain input (set RELAY_NO_EDITOR=1 to silence)";
+
+/// Is `RELAY_NO_EDITOR` set to a real value (anything non-empty except "0")?
+fn env_opts_out(value: Option<&str>) -> bool {
+    value.is_some_and(|value| {
+        let value = value.trim();
+        !value.is_empty() && value != "0"
+    })
+}
+
+/// What the REPL should do about the line editor.
+#[derive(Debug, PartialEq, Eq)]
+enum Decision {
+    /// Plain cooked-mode input, silently (opted out or not a usable terminal).
+    Plain,
+    /// Use the editor.
+    Editor,
+    /// Plain input because the editor turned out not to work here; say so.
+    Fallback,
+}
+
+/// Pure decision logic. `probe` is the raw-mode probe result once it has run
+/// (`None` before the first use of the editor).
+fn decide_editor(
+    env: Option<&str>,
+    flag_no_editor: bool,
+    term: Option<&str>,
+    stdin_tty: bool,
+    stdout_tty: bool,
+    probe: Option<bool>,
+) -> Decision {
+    if flag_no_editor || env_opts_out(env) || !stdin_tty || !stdout_tty || term == Some("dumb") {
+        return Decision::Plain;
+    }
+    match probe {
+        Some(false) => Decision::Fallback,
+        Some(true) | None => Decision::Editor,
+    }
+}
+
+/// Turn the line editor on when stdin and stdout are terminals and the user
+/// has not opted out (`--no-editor`, `RELAY_NO_EDITOR`).
 ///
 /// `history` is the in-memory recall list, oldest first (see
 /// [`slash::seed_history`]); it is never written to disk. Returns whether the
-/// editor will be used.
-pub fn configure_editor(history: Vec<String>, data: CompletionData) -> bool {
-    let interactive = std::io::stdin().is_terminal()
-        && std::io::stdout().is_terminal()
-        && std::env::var("TERM").map_or(true, |term| term != "dumb");
-    if !interactive {
+/// editor will be tried; the first read still probes that the terminal can
+/// really enter raw mode and falls back to plain input if not.
+pub fn configure_editor(history: Vec<String>, data: CompletionData, no_editor: bool) -> bool {
+    let decision = decide_editor(
+        std::env::var(NO_EDITOR_ENV).ok().as_deref(),
+        no_editor,
+        std::env::var("TERM").ok().as_deref(),
+        std::io::stdin().is_terminal(),
+        std::io::stdout().is_terminal(),
+        None,
+    );
+    if decision != Decision::Editor {
         return false;
     }
     update_completion(data);
@@ -201,13 +252,12 @@ pub async fn edit_line(prompt: &str) -> Result<Option<Edit>, String> {
     match next_reply(EDIT, || Request::Edit(prompt.to_owned())).await? {
         Reply::Edit(Ok(edit)) => Ok(Some(edit)),
         Reply::Edit(Err(error)) => {
+            // The input thread already restored the terminal. From here on
+            // every prompt uses plain input; nothing is left outstanding
+            // (`next_reply` cleared it when this reply arrived).
             EDITOR_ENABLED.store(false, Ordering::SeqCst);
-            eprintln!(
-                "{}",
-                output::err::dim(&format!(
-                    "line editor unavailable ({error}); using plain input"
-                ))
-            );
+            tracing::warn!(%error, "line editor disabled");
+            eprintln!("{}", output::err::dim(UNAVAILABLE_NOTE));
             Ok(None)
         }
         // A stale plain read finished; it is the user's line.
@@ -245,13 +295,56 @@ fn install_panic_hook() {
     // what guarantees the terminal is usable for the panic message and after.
     let previous = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        let _ = crossterm::terminal::disable_raw_mode();
-        // Bracketed paste off, cursor visible.
-        let mut stdout = std::io::stdout();
-        let _ = stdout.write_all(b"\x1b[?2004l\x1b[?25h");
-        let _ = stdout.flush();
+        reset_terminal_modes();
         previous(info);
     }));
+}
+
+/// Raw mode off, bracketed paste off, cursor visible.
+fn reset_terminal_modes() {
+    let _ = crossterm::terminal::disable_raw_mode();
+    let mut stdout = std::io::stdout();
+    let _ = stdout.write_all(b"\x1b[?2004l\x1b[?25h");
+    let _ = stdout.flush();
+}
+
+/// Can the terminal really enter raw mode? Runs on the input thread before
+/// the editor's first use and always restores the previous mode.
+///
+/// Some terminals accept the request without error yet never switch modes;
+/// a read-back of the real mode catches the ones that visibly did not change.
+fn probe_raw_mode() -> Result<(), String> {
+    crossterm::terminal::enable_raw_mode().map_err(|error| format!("raw mode: {error}"))?;
+    let effective = raw_mode_in_effect();
+    let _ = crossterm::terminal::disable_raw_mode();
+    match effective {
+        Ok(true) => Ok(()),
+        Ok(false) => Err("raw mode did not take effect".to_owned()),
+        Err(error) => Err(format!("cannot read terminal mode: {error}")),
+    }
+}
+
+/// Read the terminal state back and check line buffering and echo are off.
+#[cfg(unix)]
+fn raw_mode_in_effect() -> Result<bool, String> {
+    use rustix::termios::{LocalModes, tcgetattr};
+    let attrs = tcgetattr(std::io::stdin()).map_err(|error| error.to_string())?;
+    Ok(!attrs
+        .local_modes
+        .intersects(LocalModes::ICANON | LocalModes::ECHO))
+}
+
+/// Read the console input mode back and check line input and echo are off.
+#[cfg(windows)]
+fn raw_mode_in_effect() -> Result<bool, String> {
+    use crossterm_winapi::{ConsoleMode, Handle};
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    let handle = Handle::current_in_handle().map_err(|error| error.to_string())?;
+    let mode = ConsoleMode::from(handle)
+        .mode()
+        .map_err(|error| error.to_string())?;
+    Ok(mode & (ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT) == 0)
 }
 
 /// Disables raw mode when dropped, even if the editor unwinds.
@@ -319,6 +412,7 @@ fn build_editor(
 fn edit_read(editor: &mut Option<Reedline>, prompt: &str) -> Result<Edit, String> {
     let continued = continued_lines();
     if editor.is_none() {
+        probe_raw_mode()?;
         let setup = SETUP
             .lock()
             .ok()
@@ -348,7 +442,11 @@ fn edit_read(editor: &mut Option<Reedline>, prompt: &str) -> Result<Edit, String
             Ok(Signal::CtrlC(_)) => return Ok(Edit::Interrupted),
             Ok(Signal::CtrlD) => return Ok(Edit::Eof),
             Ok(_) => {}
-            Err(error) => return Err(error.to_string()),
+            Err(error) => {
+                // reedline may have left bracketed paste on or the cursor hidden.
+                reset_terminal_modes();
+                return Err(error.to_string());
+            }
         }
     }
 }
@@ -493,6 +591,62 @@ mod tests {
     #![allow(clippy::expect_used, clippy::unwrap_used)]
     use super::*;
     use reedline::{SearchDirection, SearchQuery};
+
+    fn decide(
+        env: Option<&str>,
+        flag: bool,
+        term: Option<&str>,
+        tty: bool,
+        probe: Option<bool>,
+    ) -> Decision {
+        decide_editor(env, flag, term, tty, tty, probe)
+    }
+
+    #[test]
+    fn env_opt_out_accepts_any_value_but_empty_and_zero() {
+        assert!(!env_opts_out(None));
+        assert!(!env_opts_out(Some("")));
+        assert!(!env_opts_out(Some("  ")));
+        assert!(!env_opts_out(Some("0")));
+        assert!(env_opts_out(Some("1")));
+        assert!(env_opts_out(Some("true")));
+    }
+
+    #[test]
+    fn editor_decision_covers_flag_env_term_tty_and_probe() {
+        let xterm = Some("xterm-256color");
+        assert_eq!(decide(None, false, xterm, true, None), Decision::Editor);
+        assert_eq!(decide(None, false, None, true, None), Decision::Editor);
+        assert_eq!(
+            decide(None, false, xterm, true, Some(true)),
+            Decision::Editor
+        );
+        assert_eq!(
+            decide(None, false, xterm, true, Some(false)),
+            Decision::Fallback
+        );
+        assert_eq!(decide(Some("1"), false, xterm, true, None), Decision::Plain);
+        assert_eq!(
+            decide(Some("0"), false, xterm, true, None),
+            Decision::Editor
+        );
+        assert_eq!(decide(Some(""), false, xterm, true, None), Decision::Editor);
+        assert_eq!(decide(None, true, xterm, true, None), Decision::Plain);
+        // Opt-outs stay silent even if a probe had failed.
+        assert_eq!(
+            decide(Some("1"), false, xterm, true, Some(false)),
+            Decision::Plain
+        );
+        assert_eq!(
+            decide(None, false, Some("dumb"), true, None),
+            Decision::Plain
+        );
+        assert_eq!(decide(None, false, xterm, false, None), Decision::Plain);
+        assert_eq!(
+            decide_editor(None, false, xterm, true, false, None),
+            Decision::Plain
+        );
+    }
 
     #[test]
     fn continuation_detection_looks_at_the_last_line_only() {

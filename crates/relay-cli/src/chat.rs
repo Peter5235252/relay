@@ -209,6 +209,8 @@ pub struct ChatOptions {
     pub approval: Option<ToolApproval>,
     /// Confirm downloads non-interactively.
     pub yes: bool,
+    /// Never use the line editor (plain input), like `RELAY_NO_EDITOR=1`.
+    pub no_editor: bool,
     /// Emit a JSON result instead of the rendered answer.
     pub json: bool,
     /// Reasoning display override.
@@ -272,7 +274,8 @@ pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), 
 
     // Restores the terminal on every way out of the REPL (return, `?`, unwind).
     let _terminal = crate::input::TerminalGuard;
-    let editor = crate::input::configure_editor(history_seed(ctx), completion_data(ctx));
+    let editor =
+        crate::input::configure_editor(history_seed(ctx), completion_data(ctx), options.no_editor);
 
     loop {
         if editor {

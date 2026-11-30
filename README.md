@@ -167,6 +167,12 @@ relay-cli models
 lists every flag, and `/help` inside the interactive client lists slash
 commands such as `/temperature`, `/max-output`, and `/instructions`.
 
+On a terminal the interactive client uses a line editor (history, tab
+completion, multi-line input). If the terminal cannot enter raw mode the client
+notices at startup and falls back to plain line input. To force plain input, run
+`relay-cli chat --no-editor` or set `RELAY_NO_EDITOR=1` (any non-empty value
+except `0`).
+
 ## Daemon and IPC clients
 
 `relay --daemon` runs the same engine without a window and serves it over local

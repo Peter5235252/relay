@@ -5643,6 +5643,7 @@ version = "0.1.10"
 dependencies = [
  "chrono",
  "crossterm",
+ "crossterm_winapi",
  "enable-ansi-support",
  "reedline",
  "relay-core",

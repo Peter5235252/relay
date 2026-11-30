@@ -402,6 +402,10 @@ fn parse_chat(args: &[String]) -> Result<(ChatOptions, Option<String>), String> 
                 options.yes = true;
                 index += 1;
             }
+            "--no-editor" => {
+                options.no_editor = true;
+                index += 1;
+            }
             "--json" => {
                 options.json = true;
                 index += 1;
@@ -1008,6 +1012,7 @@ Chat options:
   -a, --approval <policy>   none | non-destructive | all
   -y, --yes                 Confirm installs/downloads non-interactively
       --json                Machine-readable output
+      --no-editor           Plain line input instead of the line editor
       --thinking            Show reasoning summaries (--show-thinking)
       --no-thinking         Hide reasoning summaries (--hide-thinking)
 
@@ -1019,6 +1024,7 @@ desktop app.
 Environment:
   RELAY_DATA_DIR       Override the data directory
   RELAY_MASTER_KEY     Master key for encrypted storage (64 hex chars)
+  RELAY_NO_EDITOR      Any value except 0 disables the line editor (plain input)
   RUST_LOG             Optional tracing filter
 "
 }
@@ -1035,6 +1041,8 @@ inserts a newline, pasted multi-line text stays one message. End a line with \\
 to continue it on the next line.
 While Relay is responding, Ctrl+C stops the response and keeps partial text.
 At the prompt, Ctrl+C clears the line (or exits when it is empty); Ctrl+D exits.
+If the line editor misbehaves in your terminal, use --no-editor or set
+RELAY_NO_EDITOR=1 (any value except 0) for plain line input.
 ",
         commands = crate::slash::help_lines()
     )
