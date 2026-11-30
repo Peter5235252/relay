@@ -11,7 +11,7 @@ behind a single interface. The desktop app is built with
   OpenAI-compatible endpoints.
 - Conversation history with full-text search, grouped sidebar.
 - Per-conversation model selection and app-global reasoning effort.
-- Chat and Work mode toggles.
+- Chat and Work mode toggles (merging in next release).
 - Settings, cross-session memory, custom instructions, and personality presets.
 - Markdown transcript, usage and cost tracking, Markdown export.
 - SQLCipher-encrypted conversation history, local full-text search.
