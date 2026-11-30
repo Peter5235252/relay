@@ -11,7 +11,10 @@ behind a single interface. The desktop app is built with
   OpenAI-compatible endpoints.
 - Conversation history with full-text search, grouped sidebar.
 - Per-conversation model selection and app-global reasoning effort.
-- Chat and Work mode toggles (merging in next release).
+- Plan/Build agent modes with tool approval policies.
+- Chat and Work modes (being removed in the next release: every conversation
+  becomes agentic, and Plan/Build alone decides what tools can do; see
+  [the plan](docs/always-agentic-plan.md)).
 - Settings, cross-session memory, custom instructions, and personality presets.
 - Markdown transcript, usage and cost tracking, Markdown export.
 - SQLCipher-encrypted conversation history, local full-text search.
