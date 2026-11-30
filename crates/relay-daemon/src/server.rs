@@ -1506,10 +1506,48 @@ impl Listener {
     }
 }
 
+/// Longest usable Unix socket path in bytes (`sun_path` minus the NUL).
+#[cfg(all(
+    unix,
+    any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    )
+))]
+const MAX_SOCKET_PATH: usize = 103;
+#[cfg(all(
+    unix,
+    not(any(
+        target_os = "macos",
+        target_os = "freebsd",
+        target_os = "openbsd",
+        target_os = "netbsd",
+        target_os = "dragonfly"
+    ))
+))]
+const MAX_SOCKET_PATH: usize = 107;
+
+#[cfg(unix)]
+fn check_socket_path_len(path: &Path, max: usize) -> Result<(), String> {
+    let len = path.as_os_str().len();
+    if len > max {
+        return Err(format!(
+            "socket path {} is {len} bytes, over the {max}-byte limit; \
+             set RELAY_DAEMON_DIR to a shorter directory",
+            path.display()
+        ));
+    }
+    Ok(())
+}
+
 async fn create_listener(dir: &Path) -> Result<(Listener, Endpoint), String> {
     #[cfg(unix)]
     {
         let path = socket_path(dir);
+        check_socket_path_len(&path, MAX_SOCKET_PATH)?;
         if path.exists() {
             match std::os::unix::net::UnixStream::connect(&path) {
                 Ok(_) => {
@@ -1567,5 +1605,19 @@ async fn create_listener(dir: &Path) -> Result<(Listener, Endpoint), String> {
                 address: address.to_string(),
             },
         ))
+    }
+}
+
+#[cfg(all(test, unix))]
+mod socket_path_tests {
+    use super::check_socket_path_len;
+    use std::path::Path;
+
+    #[test]
+    fn rejects_overlong_socket_paths() {
+        assert!(check_socket_path_len(Path::new("/tmp/a.sock"), 103).is_ok());
+        let long = format!("/tmp/{}", "x".repeat(120));
+        let error = check_socket_path_len(Path::new(&long), 103).unwrap_err();
+        assert!(error.contains("RELAY_DAEMON_DIR"), "{error}");
     }
 }

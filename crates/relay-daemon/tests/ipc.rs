@@ -16,8 +16,15 @@ use tokio::task::JoinHandle;
 
 const TOKEN: &str = "test-token";
 
-fn runtime_dir(label: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("relay-daemon-{label}-{}", uuid::Uuid::new_v4()));
+fn runtime_dir(_label: &str) -> PathBuf {
+    // Unix socket paths are limited to ~104 bytes on macOS, and its temp_dir is
+    // far too deep, so keep the directory short and rooted at /tmp.
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    #[cfg(unix)]
+    let base = PathBuf::from("/tmp");
+    #[cfg(not(unix))]
+    let base = std::env::temp_dir();
+    let dir = base.join(format!("rd-{}", &id[..8]));
     std::fs::create_dir_all(&dir).expect("create runtime dir");
     dir
 }
