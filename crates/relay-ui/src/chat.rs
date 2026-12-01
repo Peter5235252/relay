@@ -381,7 +381,7 @@ impl RelayApp {
                     .text_2xl()
                     .font_semibold()
                     .text_center()
-                    .child("One conversation, every frontier model."),
+                    .child("Put your models to work in a folder."),
             )
             .child(
                 div()
@@ -390,8 +390,9 @@ impl RelayApp {
                     .text_center()
                     .text_color(theme.muted_foreground)
                     .child(
-                        "Ask once, then switch between Gemini, Claude, GPT, Ollama, and local \
-                         endpoints without losing the thread. Your history stays on this machine.",
+                        "The agent works in the folder shown below. Plan looks around and \
+                         proposes; Build makes changes and asks before anything risky. Your \
+                         history stays encrypted on this machine.",
                     ),
             )
             .when(!keys_ready && !local_ready, |this| {
@@ -432,40 +433,11 @@ impl RelayApp {
                     .gap_3()
                     .justify_center()
                     .max_w(px(660.))
-                    .children([
-                        suggestion(
-                            "Compare the tradeoffs between SQLite FTS5 and a Tantivy sidecar for \
-                             full-text search over 200,000 notes.",
-                            "Compare search backends",
-                            "Weigh setup, ranking, and maintenance.",
-                            &theme,
-                            cx,
-                        ),
-                        suggestion(
-                            "Explain why this Rust function fails to compile and show the smallest \
-                             fix: fn first<'a>(items: &'a [String]) -> &'a str { &items[0] }",
-                            "Debug a Rust lifetime error",
-                            "Get a precise diagnosis and a fix.",
-                            &theme,
-                            cx,
-                        ),
-                        suggestion(
-                            "Design a three-day Kyoto itinerary for a first-time visitor who likes \
-                             walking, temples, and small restaurants, with a budget per day.",
-                            "Plan a slow weekend in Kyoto",
-                            "Ask for a realistic, opinionated plan.",
-                            &theme,
-                            cx,
-                        ),
-                        suggestion(
-                            "Write a short, vivid opening for a science-fiction novel set aboard a \
-                             generation ship whose inhabitants have forgotten the destination.",
-                            "Draft a story opening",
-                            "Try a creative brief with a strong voice.",
-                            &theme,
-                            cx,
-                        ),
-                    ]),
+                    .children(
+                        crate::welcome::cards(self.folder_kind)
+                            .iter()
+                            .map(|card| suggestion(card, &theme, cx)),
+                    ),
             )
     }
 
@@ -1628,14 +1600,14 @@ impl RelayApp {
 }
 
 fn suggestion(
-    prompt: &'static str,
-    title: &'static str,
-    detail: &'static str,
+    card: &'static crate::welcome::Card,
     theme: &gpui_kit::component::Theme,
     cx: &mut Context<RelayApp>,
 ) -> AnyElement {
+    use crate::welcome::CardAction;
+    let (prompt, mode, action) = (card.prompt, card.mode, card.action);
     div()
-        .id(title)
+        .id(card.title)
         .w(px(306.))
         .rounded(theme.radius_lg)
         .border_1()
@@ -1644,18 +1616,41 @@ fn suggestion(
         .p_3()
         .cursor_pointer()
         .hover(|style| style.border_color(theme.primary))
-        .on_click(cx.listener(move |this, _, window, cx| {
-            this.set_prompt(prompt.to_owned(), window, cx);
+        .on_click(cx.listener(move |this, _, window, cx| match action {
+            CardAction::FillPrompt => {
+                this.set_agent_mode(mode, cx);
+                this.set_prompt(prompt.to_owned(), window, cx);
+            }
+            CardAction::ChooseFolder => this.open_workspace_picker(window, cx),
         }))
         .child(
             v_flex()
                 .gap_1()
-                .child(div().text_sm().font_medium().child(title))
+                .child(
+                    h_flex()
+                        .gap_2()
+                        .justify_between()
+                        .items_start()
+                        .child(div().text_sm().font_medium().child(card.title))
+                        .when(action == CardAction::FillPrompt, |this| {
+                            this.child(
+                                div()
+                                    .flex_none()
+                                    .rounded(theme.radius)
+                                    .border_1()
+                                    .border_color(theme.border)
+                                    .px_1p5()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .child(mode.label()),
+                            )
+                        }),
+                )
                 .child(
                     div()
                         .text_xs()
                         .text_color(theme.muted_foreground)
-                        .child(detail),
+                        .child(card.detail),
                 ),
         )
         .into_any_element()

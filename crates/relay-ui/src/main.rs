@@ -19,6 +19,7 @@ mod streaming;
 mod terminal;
 mod theme;
 mod vault;
+mod welcome;
 mod workspace_folder;
 
 use std::process::ExitCode;

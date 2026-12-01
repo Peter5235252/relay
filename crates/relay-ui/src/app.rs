@@ -128,6 +128,8 @@ pub struct RelayApp {
     /// Folder the agent tools work in for the open conversation (or the
     /// draft). Saved on the conversation when the first message is sent.
     pub(crate) workspace_folder: std::path::PathBuf,
+    /// What kind of folder `workspace_folder` is; cached so rendering does no IO.
+    pub(crate) folder_kind: crate::welcome::FolderKind,
     pub(crate) sidebar: SidebarState,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) bulk_select_mode: bool,
@@ -217,6 +219,7 @@ impl RelayApp {
             pending_attachments: PendingAttachments::new(),
             draft_model: initial_model,
             workspace_folder: PathBuf::new(),
+            folder_kind: crate::welcome::FolderKind::default(),
             sidebar: SidebarState {
                 search,
                 scroll: gpui_kit::ScrollHandle::new(),
@@ -571,10 +574,11 @@ impl RelayApp {
         self.conversation_id = Some(summary.id.clone());
         self.conversation_title = summary.title.clone();
         self.draft_model = summary.model_slug.clone();
-        self.workspace_folder = crate::workspace_folder::effective_folder(
+        let folder = crate::workspace_folder::effective_folder(
             summary.workspace.as_deref(),
             relay_core::platform::home_dir().as_deref(),
         );
+        self.apply_workspace_folder(folder);
         self.messages = messages;
         self.chat.clear_caches();
         self.build_render_caches(cx);
@@ -775,11 +779,18 @@ impl RelayApp {
     }
 
     pub(crate) fn toggle_agent_mode(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        self.settings.agent_mode = match self.settings.agent_mode {
+        let mode = match self.settings.agent_mode {
             relay_core::AgentMode::Plan => relay_core::AgentMode::Build,
             relay_core::AgentMode::Build => relay_core::AgentMode::Plan,
         };
-        self.persist_settings();
+        self.set_agent_mode(mode, cx);
+    }
+
+    pub(crate) fn set_agent_mode(&mut self, mode: relay_core::AgentMode, cx: &mut Context<Self>) {
+        if self.settings.agent_mode != mode {
+            self.settings.agent_mode = mode;
+            self.persist_settings();
+        }
         cx.notify();
     }
 
@@ -1083,11 +1094,19 @@ impl RelayApp {
 
     /// Start a new draft in the last folder chosen, or home if it is gone.
     fn reset_draft_workspace(&mut self) {
-        self.workspace_folder = crate::workspace_folder::draft_folder(
+        let folder = crate::workspace_folder::draft_folder(
             self.settings.last_workspace.as_deref(),
             relay_core::platform::home_dir().as_deref(),
             Path::is_dir,
         );
+        self.apply_workspace_folder(folder);
+    }
+
+    /// The one place the workspace folder changes: also refreshes its kind.
+    fn apply_workspace_folder(&mut self, folder: PathBuf) {
+        self.folder_kind =
+            crate::welcome::classify(&folder, relay_core::platform::home_dir().as_deref());
+        self.workspace_folder = folder;
     }
 
     /// Whether the conversation's folder still exists. When it does not, the
@@ -1140,7 +1159,7 @@ impl RelayApp {
             cx.notify();
             return;
         }
-        self.workspace_folder = folder;
+        self.apply_workspace_folder(folder);
         self.settings.last_workspace = Some(text);
         self.persist_settings();
         self.notice = None;
