@@ -59,6 +59,7 @@ pub(crate) fn decode_png(bytes: &[u8]) -> Result<Rgba, String> {
 
 /// Reorder straight RGBA into the ARGB32 (network byte order) that
 /// StatusNotifierItem pixmaps use.
+#[cfg(target_os = "linux")]
 pub(crate) fn rgba_to_argb(mut pixels: Vec<u8>) -> Vec<u8> {
     for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.rotate_right(1);
@@ -71,6 +72,7 @@ pub(crate) fn rgba_to_argb(mut pixels: Vec<u8>) -> Vec<u8> {
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn argb_puts_alpha_first() {
         assert_eq!(

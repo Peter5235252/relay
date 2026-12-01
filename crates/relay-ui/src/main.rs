@@ -268,6 +268,8 @@ fn main() -> ExitCode {
             }
         };
         startup::mark("settings ready for the window");
+        // The first call that measures text joins the background font scan, so
+        // this step shows the scan's remaining time, not component setup.
         gpui_kit::init(cx);
         startup::mark("components initialized");
         fonts::register_for(cx, &settings);
@@ -309,7 +311,9 @@ fn main() -> ExitCode {
                         let _ = sender.try_send(lifecycle::Event::Show);
                     });
                 }
+                startup::mark("single-instance listener started");
                 lifecycle::install(app, bundled_for_lifecycle, background_setting, events, cx);
+                startup::mark("background mode installed");
                 // MCP servers start in the background once the window is
                 // up; turns see their tools as each one becomes ready.
                 mcp::init_global_background(&mcp_servers);

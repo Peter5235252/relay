@@ -28,6 +28,7 @@ pub(crate) fn start(
 ) {
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod icons;
 
 /// Helper text of the "keep running in the background" setting.

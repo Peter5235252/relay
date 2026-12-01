@@ -40,7 +40,9 @@ pub(crate) enum Event {
     /// Bring the window up (tray click, a second launch, the Dock icon).
     Show,
     Command(Command),
-    /// The tray appeared or disappeared (Linux: the watcher came or went).
+    /// The tray appeared or disappeared (the StatusNotifierWatcher came or
+    /// went). Only Linux's `ksni` backend reports this.
+    #[cfg(target_os = "linux")]
     TrayAvailability(bool),
 }
 
@@ -163,6 +165,7 @@ fn handle(event: Event, cx: &mut App) {
         }
         Event::Command(Command::StopModel) => stop_local_model(cx),
         Event::Command(Command::Quit) => request_quit(cx),
+        #[cfg(target_os = "linux")]
         Event::TrayAvailability(available) => tray_availability_changed(available, cx),
     }
 }
