@@ -678,12 +678,35 @@ async fn recording_openai() -> (String, Arc<Mutex<Vec<String>>>) {
     (format!("http://{address}/v1"), seen)
 }
 
+/// Appends every string found anywhere in a JSON value, one per line.
+fn collect_strings(value: &Value, out: &mut String) {
+    match value {
+        Value::String(text) => {
+            out.push_str(text);
+            out.push('\n');
+        }
+        Value::Array(items) => items.iter().for_each(|item| collect_strings(item, out)),
+        Value::Object(map) => map.values().for_each(|item| collect_strings(item, out)),
+        _ => {}
+    }
+}
+
+/// The decoded text of the last recorded provider request body.
+///
+/// The raw body is JSON, where Windows path separators are escaped (`\\`), so
+/// assertions must run against the decoded strings rather than the raw bytes.
 fn last_request(seen: &Arc<Mutex<Vec<String>>>) -> String {
-    seen.lock()
+    let raw = seen
+        .lock()
         .expect("log")
         .last()
         .cloned()
-        .expect("a provider request")
+        .expect("a provider request");
+    let body = raw.split_once("\r\n\r\n").map_or(raw.as_str(), |(_, b)| b);
+    let json: Value = serde_json::from_str(body).expect("request body is JSON");
+    let mut text = String::new();
+    collect_strings(&json, &mut text);
+    text
 }
 
 fn temp_workspace() -> PathBuf {
