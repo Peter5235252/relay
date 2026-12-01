@@ -130,9 +130,33 @@ Turn params for `chat.start` and `chat.send`:
       "height": 720
     }
   ],
-  "turn_id": "optional client-supplied id"
+  "turn_id": "optional client-supplied id",
+  "workspace": "optional absolute folder path"
 }
 ```
+
+`workspace` sets the turn's workspace root: relative paths in file tools resolve
+against it and commands run there. The daemon picks the root in this order:
+
+1. `workspace` from the request. It must be an existing directory.
+2. The conversation's stored folder (the `workspace` field of the conversation).
+3. The daemon process's current directory.
+
+When `workspace` is given and the turn creates a new conversation, the folder is
+stored on it. When it is given for an existing conversation whose stored folder
+differs, the stored folder is updated, so other clients (the desktop app) see the
+same folder. An absent `workspace` never changes the stored value.
+
+A `workspace` that does not exist or is not a directory, or a stored folder that
+no longer exists, fails the call with `-32602` and a message naming the folder;
+no turn starts and nothing is created or changed. Reading, searching or writing
+a path outside the root always emits `approval.requested`, unless the `tool_approval`
+setting is `all`.
+
+Conversation payloads (`conversations.list`, `conversations.get`,
+`conversations.create`, and the `conversation` in a `TurnResult`) include
+`workspace`: the stored folder as a string, or `null` when none was chosen
+(older conversations and ones created without a folder use the fallback above).
 
 `attachments` accepts up to 8 content blocks per message. Two kinds are
 supported:

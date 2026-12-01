@@ -908,6 +908,15 @@ impl Daemon {
         if blocks.is_empty() {
             return Err(RpcError::invalid_params("message or attachment required"));
         }
+        // An explicit workspace must be an existing directory; check it before
+        // anything is created or changed.
+        let explicit_workspace =
+            match params.workspace.as_deref() {
+                Some(path) => Some(open_workspace(path).map_err(|error| {
+                    RpcError::invalid_params(format!("workspace {path}: {error}"))
+                })?),
+                None => None,
+            };
         let mut settings = self.load_settings();
 
         if let Some(model) = &params.model
@@ -916,7 +925,7 @@ impl Daemon {
             return Err(RpcError::invalid_params(format!("unknown model: {model}")));
         }
 
-        let conversation = match &params.conversation_id {
+        let mut conversation = match &params.conversation_id {
             Some(id) => self.store.conversation(id).map_err(map_store)?,
             None => {
                 let model = params
@@ -926,9 +935,38 @@ impl Daemon {
                 if !agent::is_known_model(&model) {
                     return Err(RpcError::invalid_params(format!("unknown model: {model}")));
                 }
-                let id = self.store.create_conversation(&model).map_err(map_store)?;
+                let stored = explicit_workspace
+                    .as_ref()
+                    .map(|workspace| workspace.root().to_string_lossy().into_owned());
+                let id = self
+                    .store
+                    .create_conversation_in(&model, stored.as_deref())
+                    .map_err(map_store)?;
                 self.store.conversation(&id).map_err(map_store)?
             }
+        };
+
+        // Resolution order: explicit param, the conversation's stored folder,
+        // then the daemon's current directory.
+        let workspace = match explicit_workspace {
+            Some(workspace) => {
+                let root = workspace.root().to_string_lossy().into_owned();
+                if conversation.workspace.as_deref() != Some(root.as_str()) {
+                    self.store
+                        .set_conversation_workspace(&conversation.id, Some(&root))
+                        .map_err(map_store)?;
+                    conversation.workspace = Some(root);
+                }
+                Some(workspace)
+            }
+            None => match conversation.workspace.as_deref() {
+                Some(path) => Some(open_workspace(path).map_err(|error| {
+                    RpcError::invalid_params(format!(
+                        "the conversation's folder no longer exists: {path} ({error})"
+                    ))
+                })?),
+                None => relay_core::Workspace::from_current_dir(),
+            },
         };
 
         let model_slug = params
@@ -986,7 +1024,14 @@ impl Daemon {
             active.insert(conversation.id.clone(), turn_id.clone());
         }
 
-        let result = self.start_turn_inner(&turn_id, &conversation, &model, &settings, blocks);
+        let result = self.start_turn_inner(
+            &turn_id,
+            &conversation,
+            &model,
+            &settings,
+            blocks,
+            workspace,
+        );
         if result.is_err()
             && let Ok(mut active) = self.conversation_turns.lock()
         {
@@ -1002,6 +1047,7 @@ impl Daemon {
         model: &ModelSelection,
         settings: &AppSettings,
         blocks: Vec<ContentBlock>,
+        workspace: Option<relay_core::Workspace>,
     ) -> Result<Arc<Turn>, RpcError> {
         let user = ChatMessage::user_blocks(blocks);
         self.store
@@ -1010,8 +1056,6 @@ impl Daemon {
         let messages = self.store.messages(&conversation.id).map_err(map_store)?;
         let presets = self.store.presets().map_err(map_store)?;
         let memories = self.store.list_memories().map_err(map_store)?;
-        // Phase A: the workspace root is the process working directory.
-        let workspace = relay_core::Workspace::from_current_dir();
         let request = agent::prepare_request_in(
             settings,
             model,
@@ -1412,6 +1456,18 @@ struct StartTurnParams {
     attachments: Vec<ContentBlock>,
     #[serde(default)]
     turn_id: Option<String>,
+    #[serde(default)]
+    workspace: Option<String>,
+}
+
+/// Open `path` as a workspace root: it must be an existing directory.
+fn open_workspace(path: &str) -> Result<relay_core::Workspace, String> {
+    let workspace = relay_core::Workspace::new(path).map_err(|error| error.to_string())?;
+    if workspace.root().is_dir() {
+        Ok(workspace)
+    } else {
+        Err("not a directory".to_owned())
+    }
 }
 
 fn parse_params<T: DeserializeOwned>(params: Option<Value>) -> Result<T, RpcError> {

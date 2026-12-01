@@ -209,6 +209,11 @@ works); switching clears the session's per-path "always allow" approvals. The
 start banner, `/info`, and `status` show the root, and `status --json` has a
 `workspace` field.
 
+The desktop app keeps a folder per conversation (the chip in the composer;
+existing conversations use your home folder), and the CLI records its root on
+conversations it creates. The daemon's `chat.start`/`chat.send` accept an
+optional `workspace` param (see [docs/daemon.md](docs/daemon.md)).
+
 Relative paths in file tools resolve against the root, and commands run there.
 Reading, searching or writing a path outside the root (symlinks are followed)
 always asks first, unless the approval policy is `all`. Shell commands can still

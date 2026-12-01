@@ -630,3 +630,232 @@ async fn usage_merges_across_requests_and_failed_tools_are_flagged() {
     stop(&mut client, handle).await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+/// Like `fake_openai`, but records every request body it receives.
+async fn recording_openai() -> (String, Arc<Mutex<Vec<String>>>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .expect("bind fake endpoint");
+    let address = listener.local_addr().expect("fake endpoint address");
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let log = Arc::clone(&seen);
+    let response = sse_response(&["{\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}"]);
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let response = response.clone();
+            let log = Arc::clone(&log);
+            tokio::spawn(async move {
+                let mut data = Vec::new();
+                let mut buffer = [0u8; 65536];
+                // Read until the JSON body is complete (headers + content-length).
+                while let Ok(n) = socket.read(&mut buffer).await {
+                    if n == 0 {
+                        break;
+                    }
+                    data.extend_from_slice(&buffer[..n]);
+                    let text = String::from_utf8_lossy(&data).into_owned();
+                    if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                        let length = head
+                            .to_ascii_lowercase()
+                            .lines()
+                            .find_map(|line| {
+                                line.strip_prefix("content-length:")?.trim().parse().ok()
+                            })
+                            .unwrap_or(0usize);
+                        if body.len() >= length {
+                            break;
+                        }
+                    }
+                }
+                log.lock()
+                    .expect("log")
+                    .push(String::from_utf8_lossy(&data).into_owned());
+                let _ = socket.write_all(response.as_bytes()).await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+    (format!("http://{address}/v1"), seen)
+}
+
+fn last_request(seen: &Arc<Mutex<Vec<String>>>) -> String {
+    seen.lock()
+        .expect("log")
+        .last()
+        .cloned()
+        .expect("a provider request")
+}
+
+fn temp_workspace() -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("relay-ws-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::create_dir_all(&dir).expect("workspace dir");
+    std::fs::canonicalize(dir).expect("canonical workspace")
+}
+
+fn listed_count(value: &Value) -> usize {
+    value["conversations"].as_array().map_or(0, Vec::len)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_workspace_resolution() {
+    let (endpoint, seen) = recording_openai().await;
+    let dir = runtime_dir("workspace");
+    let handle = start_daemon(&dir, local_settings(&endpoint)).await;
+    let mut client = connect(&dir).await;
+    let model = "local/test-model";
+
+    // (a) An explicit folder is used and stored on the new conversation.
+    let first = temp_workspace();
+    let result = client
+        .call(
+            "chat.send",
+            json!({"message": "hi", "model": model, "workspace": first}),
+        )
+        .await
+        .expect("explicit workspace");
+    let id = result["conversation_id"].as_str().expect("id").to_owned();
+    assert!(
+        last_request(&seen).contains(&format!("Workspace root: {}", first.display())),
+        "request should name the explicit root"
+    );
+    let stored = client
+        .call("conversations.get", json!({"conversation_id": id}))
+        .await
+        .expect("get");
+    assert_eq!(
+        stored["conversation"]["workspace"],
+        json!(first.to_string_lossy())
+    );
+    let listed = client
+        .call("conversations.list", json!({}))
+        .await
+        .expect("list");
+    assert_eq!(
+        listed["conversations"][0]["workspace"],
+        json!(first.to_string_lossy())
+    );
+
+    // (b) With no param, the stored folder is used.
+    client
+        .call(
+            "chat.send",
+            json!({"conversation_id": id, "message": "again", "model": model}),
+        )
+        .await
+        .expect("stored workspace");
+    assert!(
+        last_request(&seen).contains(&format!("Workspace root: {}", first.display())),
+        "request should name the stored root"
+    );
+
+    // (a) A different explicit folder wins and updates the stored value.
+    let second = temp_workspace();
+    client
+        .call(
+            "chat.send",
+            json!({
+                "conversation_id": id, "message": "move", "model": model,
+                "workspace": second,
+            }),
+        )
+        .await
+        .expect("switch workspace");
+    assert!(last_request(&seen).contains(&format!("Workspace root: {}", second.display())));
+    let stored = client
+        .call("conversations.get", json!({"conversation_id": id}))
+        .await
+        .expect("get");
+    assert_eq!(
+        stored["conversation"]["workspace"],
+        json!(second.to_string_lossy())
+    );
+
+    // (a) An invalid explicit folder is an error and starts nothing.
+    let before = seen.lock().expect("log").len();
+    let count = listed_count(
+        &client
+            .call("conversations.list", json!({}))
+            .await
+            .expect("list"),
+    );
+    let missing = first.join("does-not-exist");
+    for params in [
+        json!({"message": "x", "model": model, "workspace": missing}),
+        json!({"conversation_id": id, "message": "x", "model": model, "workspace": missing}),
+    ] {
+        let error = client
+            .call("chat.send", params)
+            .await
+            .expect_err("missing workspace");
+        assert!(error.contains("workspace"), "{error}");
+    }
+    let file = first.join("file.txt");
+    std::fs::write(&file, "x").expect("file");
+    let error = client
+        .call(
+            "chat.send",
+            json!({"message": "x", "model": model, "workspace": file}),
+        )
+        .await
+        .expect_err("file workspace");
+    assert!(error.contains("not a directory"), "{error}");
+    assert_eq!(seen.lock().expect("log").len(), before);
+    let after = listed_count(
+        &client
+            .call("conversations.list", json!({}))
+            .await
+            .expect("list"),
+    );
+    assert_eq!(after, count);
+    let stored = client
+        .call("conversations.get", json!({"conversation_id": id}))
+        .await
+        .expect("get");
+    assert_eq!(
+        stored["conversation"]["workspace"],
+        json!(second.to_string_lossy())
+    );
+
+    // (b) A stored folder that has since disappeared is an error.
+    let gone = temp_workspace();
+    let moved = gone.with_extension("gone");
+    let result = client
+        .call(
+            "chat.send",
+            json!({"message": "hi", "model": model, "workspace": gone}),
+        )
+        .await
+        .expect("create in gone");
+    let gone_id = result["conversation_id"].as_str().expect("id").to_owned();
+    std::fs::rename(&gone, &moved).expect("move folder away");
+    let before = seen.lock().expect("log").len();
+    let error = client
+        .call(
+            "chat.send",
+            json!({"conversation_id": gone_id, "message": "x", "model": model}),
+        )
+        .await
+        .expect_err("stored folder missing");
+    assert!(error.contains("no longer exists"), "{error}");
+    assert_eq!(seen.lock().expect("log").len(), before);
+
+    // (c) With nothing stored and no param, fall back to the process directory.
+    let result = client
+        .call("chat.send", json!({"message": "hi", "model": model}))
+        .await
+        .expect("fallback");
+    let cwd = std::fs::canonicalize(std::env::current_dir().expect("cwd")).expect("canonical");
+    assert!(
+        last_request(&seen).contains(&format!("Workspace root: {}", cwd.display())),
+        "request should name the process directory"
+    );
+    let fallback_id = result["conversation_id"].as_str().expect("id");
+    let stored = client
+        .call("conversations.get", json!({"conversation_id": fallback_id}))
+        .await
+        .expect("get");
+    assert_eq!(stored["conversation"]["workspace"], Value::Null);
+
+    stop(&mut client, handle).await;
+    let _ = std::fs::remove_dir_all(dir);
+}

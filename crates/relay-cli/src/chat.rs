@@ -895,9 +895,15 @@ fn ensure_conversation(ctx: &mut CliContext, session: &mut ChatSession) -> Resul
     if session.conversation_id.is_some() {
         return Ok(());
     }
+    // Record the run's root on a new conversation; a resumed one keeps whatever
+    // folder it already has (the early return above).
+    let root = ctx
+        .workspace
+        .as_ref()
+        .map(|workspace| workspace.root().to_string_lossy().into_owned());
     let id = ctx
         .store
-        .create_conversation(&session.model_slug)
+        .create_conversation_in(&session.model_slug, root.as_deref())
         .map_err(|error| format!("could not create a conversation: {error}"))?;
     session.conversation_id = Some(id);
     Ok(())
@@ -2933,6 +2939,38 @@ mod workspace_tests {
             .expect("workspace")
             .root()
             .to_path_buf()
+    }
+
+    #[test]
+    fn new_conversations_record_the_root_but_resumed_ones_keep_theirs() {
+        let dir = tempfile::tempdir().expect("dir");
+        let other = tempfile::tempdir().expect("other");
+        let (mut ctx, _runtime) = test_context();
+        ctx.workspace = relay_core::Workspace::new(dir.path()).ok();
+        let mut fresh = session(&ctx);
+        ensure_conversation(&mut ctx, &mut fresh).expect("create");
+        let id = fresh.conversation_id.clone().expect("id");
+        assert_eq!(
+            ctx.store.conversation(&id).expect("summary").workspace,
+            Some(canonical(dir.path()).to_string_lossy().into_owned())
+        );
+
+        // Resuming under a different root leaves the stored folder alone.
+        ctx.workspace = relay_core::Workspace::new(other.path()).ok();
+        let mut resumed = open_session(
+            &ctx,
+            &ChatOptions {
+                session: Some(id.clone()),
+                ..ChatOptions::default()
+            },
+            true,
+        )
+        .expect("resume");
+        ensure_conversation(&mut ctx, &mut resumed).expect("noop");
+        assert_eq!(
+            ctx.store.conversation(&id).expect("summary").workspace,
+            Some(canonical(dir.path()).to_string_lossy().into_owned())
+        );
     }
 
     #[test]
