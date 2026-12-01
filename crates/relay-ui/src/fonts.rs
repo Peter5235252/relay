@@ -44,16 +44,67 @@ static JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrains
 static SOURCE_CODE_PRO_REGULAR: &[u8] = include_bytes!("../assets/fonts/SourceCodePro-Regular.ttf");
 static IBM_PLEX_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
 
-/// Register bundled fonts with the GPUI text system.
-pub fn register(cx: &gpui_kit::App) {
-    let fonts: Vec<Cow<'static, [u8]>> = vec![
-        Cow::Borrowed(FIRA_SANS_REGULAR),
-        Cow::Borrowed(JETBRAINS_MONO_REGULAR),
-        Cow::Borrowed(SOURCE_CODE_PRO_REGULAR),
-        Cow::Borrowed(IBM_PLEX_MONO_REGULAR),
-    ];
-    if let Err(err) = cx.text_system().add_fonts(fonts) {
-        tracing::warn!(%err, "failed to register bundled fonts");
+/// Family used when nothing else is selected; always registered.
+const FALLBACK_FAMILY: &str = "Fira Sans";
+
+/// Embedded font data for a family, if Relay bundles it. Other families
+/// (Inter, DejaVu, Fira Code, ...) come from the system.
+fn embedded_bytes(family: &str) -> Option<&'static [u8]> {
+    match family {
+        "Fira Sans" => Some(FIRA_SANS_REGULAR),
+        "JetBrains Mono" => Some(JETBRAINS_MONO_REGULAR),
+        "Source Code Pro" => Some(SOURCE_CODE_PRO_REGULAR),
+        "IBM Plex Mono" => Some(IBM_PLEX_MONO_REGULAR),
+        _ => None,
+    }
+}
+
+/// Embedded families the given selection needs: the fallback plus the chosen
+/// UI and mono fonts, when those are embedded.
+fn needed_families(ui_family: &str, mono_family: &str) -> Vec<&'static str> {
+    let mut out = vec![FALLBACK_FAMILY];
+    for family in [ui_family, mono_family] {
+        if let Some(known) = UI_FONTS
+            .iter()
+            .chain(MONO_FONTS)
+            .map(|font| font.family)
+            .find(|known| *known == family.trim())
+            && embedded_bytes(known).is_some()
+            && !out.contains(&known)
+        {
+            out.push(known);
+        }
+    }
+    out
+}
+
+/// Families already handed to the text system.
+static REGISTERED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+/// Register the embedded fonts the current settings need, skipping any that
+/// are already registered. Call again after the font settings change so a new
+/// choice takes effect without a restart.
+pub fn register_for(cx: &gpui_kit::App, settings: &relay_core::AppSettings) {
+    let Ok(mut registered) = REGISTERED.lock() else {
+        return;
+    };
+    let mut fonts: Vec<Cow<'static, [u8]>> = Vec::new();
+    let mut added = Vec::new();
+    for family in needed_families(&settings.font_family, &settings.mono_font_family) {
+        if registered.contains(&family) {
+            continue;
+        }
+        if let Some(bytes) = embedded_bytes(family) {
+            fonts.push(Cow::Borrowed(bytes));
+            added.push(family);
+        }
+    }
+    if fonts.is_empty() {
+        return;
+    }
+    match cx.text_system().add_fonts(fonts) {
+        Ok(()) => registered.extend(added),
+        Err(err) => tracing::warn!(%err, "failed to register bundled fonts"),
     }
 }
 
@@ -69,4 +120,52 @@ pub fn mono_font_labels() -> Vec<gpui_kit::SharedString> {
         .iter()
         .map(|f| gpui_kit::SharedString::from(f.family))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn defaults_need_only_the_fallback() {
+        assert_eq!(
+            needed_families("Fira Sans", "DejaVu Sans Mono"),
+            vec!["Fira Sans"]
+        );
+    }
+
+    #[test]
+    fn selected_embedded_fonts_are_added() {
+        assert_eq!(
+            needed_families("Fira Sans", "JetBrains Mono"),
+            vec!["Fira Sans", "JetBrains Mono"]
+        );
+        assert_eq!(
+            needed_families("Inter", "IBM Plex Mono"),
+            vec!["Fira Sans", "IBM Plex Mono"]
+        );
+    }
+
+    #[test]
+    fn unknown_families_register_nothing_extra() {
+        assert_eq!(needed_families("Comic Sans", "Courier"), vec!["Fira Sans"]);
+    }
+
+    #[test]
+    fn every_embedded_family_is_selectable() {
+        for family in [
+            "Fira Sans",
+            "JetBrains Mono",
+            "Source Code Pro",
+            "IBM Plex Mono",
+        ] {
+            assert!(embedded_bytes(family).is_some());
+            assert!(
+                UI_FONTS
+                    .iter()
+                    .chain(MONO_FONTS)
+                    .any(|font| font.family == family)
+            );
+        }
+    }
 }

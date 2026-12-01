@@ -12,6 +12,7 @@ mod fonts;
 mod keys;
 mod mcp;
 mod models;
+mod schedule;
 mod search;
 mod settings;
 mod sidebar;
@@ -139,9 +140,6 @@ fn main() -> ExitCode {
     let settings = store.load_settings().unwrap_or_default();
     let _appearance = settings.appearance;
 
-    // Initialize MCP servers (stdio) from settings.
-    mcp::init_global(&settings.mcp_servers);
-
     let bundled = std::sync::Arc::new(std::sync::Mutex::new(bundled::BundledState::default()));
 
     // Daemon / background mode: serve the shared engine over local IPC and
@@ -149,6 +147,9 @@ fn main() -> ExitCode {
     // runtime directory written by `relay-daemon`.
     let daemon = std::env::args().any(|a| a == "--daemon" || a == "--background");
     if daemon {
+        // The daemon needs its tools from the first request, so it starts MCP
+        // servers before serving (the window path starts them afterwards).
+        mcp::init_global(&settings.mcp_servers);
         let result = runtime.block_on(relay_daemon::run(relay_daemon::DaemonOptions {
             store,
             settings,
@@ -171,7 +172,7 @@ fn main() -> ExitCode {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
             gpui_kit::init(cx);
-            fonts::register(cx);
+            fonts::register_for(cx, &settings);
             theme::install_typography(cx, &settings);
             theme::apply_colors(&settings, cx);
 
@@ -188,15 +189,20 @@ fn main() -> ExitCode {
             let bundled = bundled.clone();
             cx.activate(true);
             let settings_for_window = settings.clone();
+            let mcp_servers = settings.mcp_servers.clone();
             match gpui_kit::open_window(options, cx, move |window, cx| {
                 theme::apply_theme(&settings_for_window, window, cx);
                 let store = store.clone();
                 let handle = handle.clone();
                 let bundled = bundled.clone();
-                cx.new(|cx| RelayApp::new(store, handle, bundled, window, cx))
+                let settings = settings_for_window.clone();
+                cx.new(|cx| RelayApp::new(store, handle, settings, bundled, window, cx))
             }) {
                 Ok((window, _)) => {
                     let _ = window.update(cx, |_, window, _| window.activate_window());
+                    // MCP servers start in the background once the window is
+                    // up; turns see their tools as each one becomes ready.
+                    mcp::init_global_background(&mcp_servers);
                 }
                 Err(error) => {
                     eprintln!("Relay could not open its window: {error}");

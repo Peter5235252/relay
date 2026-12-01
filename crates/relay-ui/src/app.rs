@@ -135,7 +135,6 @@ pub struct RelayApp {
     pub(crate) bulk_select_mode: bool,
     pub(crate) selected_conversations: HashSet<String>,
     pub(crate) renaming_conversation: Option<(String, Entity<InputState>)>,
-    pub(crate) offline: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub(crate) chat: ChatState,
     pub(crate) settings_view: Option<Entity<SettingsView>>,
     stream: Option<ActiveStream>,
@@ -151,6 +150,8 @@ pub struct RelayApp {
     settings_subscription: Option<Subscription>,
     bundled: Arc<Mutex<crate::bundled::BundledState>>,
     bundled_applied: bool,
+    /// Wakes the memory summarizer when settings or the bundled server change.
+    summarizer_wake: Arc<tokio::sync::Notify>,
     close_guard: crate::close::CloseGuard,
     bundled_needs_refresh: bool,
     pub(crate) pending_approval: Option<crate::streaming::ApprovalRequest>,
@@ -164,11 +165,11 @@ impl RelayApp {
     pub fn new(
         store: Store,
         runtime: Handle,
+        settings: AppSettings,
         bundled: Arc<Mutex<crate::bundled::BundledState>>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let settings = store.load_settings().unwrap_or_default();
         let conversations = store.list_conversations().unwrap_or_default();
         let latest = store.latest_conversation().ok().flatten();
         let presets = store
@@ -228,7 +229,6 @@ impl RelayApp {
             bulk_select_mode: false,
             selected_conversations: HashSet::new(),
             renaming_conversation: None,
-            offline: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             chat: ChatState {
                 composer,
                 model_select,
@@ -260,6 +260,7 @@ impl RelayApp {
             close_guard: crate::close::CloseGuard::new(bundled.clone()),
             bundled,
             bundled_applied: false,
+            summarizer_wake: Arc::new(tokio::sync::Notify::new()),
             bundled_needs_refresh: false,
             pending_approval: None,
             pending_bundled_download: None,
@@ -270,10 +271,9 @@ impl RelayApp {
         app.reset_draft_workspace();
         app.attach_subscriptions(window, cx);
         app.close_guard.install(window, cx);
-        // Bundled model is prepared lazily (on demand) to keep idle RAM low.
-        app.spawn_bundled_watcher(cx);
+        // Bundled model is prepared lazily (on demand) to keep idle RAM low;
+        // its status is only watched while a prepare task runs.
         app.spawn_memory_summarizer();
-        app.spawn_offline_checker();
         if let Some(summary) = latest {
             app.load_conversation_data(&summary.id, window, cx);
             app.rebuild_model_select(window, cx);
@@ -284,11 +284,15 @@ impl RelayApp {
     }
 
     fn spawn_memory_summarizer(&self) {
+        use crate::schedule::{
+            SUMMARIZER_FIRST_RUN_DELAY, SUMMARIZER_INTERVAL, SummarizerStep, summarizer_step,
+        };
         let store = self.store.clone();
         let bundled = self.bundled.clone();
-        let runtime = self.runtime.clone();
-        runtime.spawn(async move {
-            use std::time::Duration;
+        let wake = self.summarizer_wake.clone();
+        self.runtime.spawn(async move {
+            // Stay out of the way while the app starts.
+            tokio::time::sleep(SUMMARIZER_FIRST_RUN_DELAY).await;
             loop {
                 let settings = store.load_settings().unwrap_or_default();
                 let status = bundled.lock().map(|s| s.status()).unwrap_or_default();
@@ -297,47 +301,31 @@ impl RelayApp {
                 } else {
                     None
                 };
-                if let Some((endpoint, model)) =
-                    relay_engine::memory::configured_endpoint(&settings, bundled_endpoint)
-                {
-                    let _ = relay_engine::memory::maybe_summarize(
-                        &store,
-                        Some(&endpoint),
-                        &model,
-                        false,
-                    )
-                    .await;
-                    tokio::time::sleep(Duration::from_secs(3600)).await;
-                } else {
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                let configured =
+                    relay_engine::memory::configured_endpoint(&settings, bundled_endpoint);
+                match summarizer_step(configured.is_some()) {
+                    SummarizerStep::RunThenSleep => {
+                        if let Some((endpoint, model)) = configured {
+                            let _ = relay_engine::memory::maybe_summarize(
+                                &store,
+                                Some(&endpoint),
+                                &model,
+                                false,
+                            )
+                            .await;
+                        }
+                        tokio::time::sleep(SUMMARIZER_INTERVAL).await;
+                    }
+                    SummarizerStep::WaitForChange => wake.notified().await,
                 }
             }
         });
     }
 
-    fn spawn_offline_checker(&self) {
-        let flag = self.offline.clone();
-        let runtime = self.runtime.clone();
-        runtime.spawn(async move {
-            loop {
-                let client = reqwest::Client::builder()
-                    .timeout(std::time::Duration::from_secs(5))
-                    .build()
-                    .unwrap_or_default();
-                let ok = client
-                    .head("https://www.google.com")
-                    .send()
-                    .await
-                    .map(|r| r.status().is_success())
-                    .unwrap_or(false);
-                flag.store(!ok, std::sync::atomic::Ordering::Relaxed);
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
-            }
-        });
-    }
-
+    /// Whether the last cloud request failed to reach the network. Advisory
+    /// only; sending is never blocked on it.
     pub(crate) fn is_offline(&self) -> bool {
-        self.offline.load(std::sync::atomic::Ordering::Relaxed)
+        relay_providers::network::is_offline()
     }
 
     pub(crate) fn bundled_status(&self) -> crate::bundled::BundledStatus {
@@ -354,13 +342,28 @@ impl RelayApp {
         crate::bundled::BundledVariant::from_model_slug(slug)
     }
 
-    fn start_bundled_for_settings(&self) {
+    fn start_bundled_for_settings(&self, cx: &mut Context<Self>) {
         let variant = self.selected_bundled_variant();
         let ctx = self.settings.bundled_context_size;
+        self.run_bundled(variant, ctx, cx);
+    }
+
+    /// Prepare `variant` in the background and watch its status for exactly as
+    /// long as that takes. Nothing polls while the bundled model is idle.
+    fn run_bundled(
+        &self,
+        variant: crate::bundled::BundledVariant,
+        ctx: u32,
+        cx: &mut Context<Self>,
+    ) {
+        let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let bundled = self.bundled.clone();
+        let done = finished.clone();
         self.runtime.spawn(async move {
             crate::bundled::ensure_ready(bundled, variant, ctx).await;
+            done.store(true, std::sync::atomic::Ordering::Release);
         });
+        self.watch_bundled(finished, cx);
     }
 
     pub(crate) fn ensure_bundled_variant(
@@ -374,10 +377,7 @@ impl RelayApp {
             || status.endpoint.is_none();
         if needs {
             let ctx = self.settings.bundled_context_size;
-            let bundled = self.bundled.clone();
-            self.runtime.spawn(async move {
-                crate::bundled::ensure_ready(bundled, variant, ctx).await;
-            });
+            self.run_bundled(variant, ctx, cx);
             if let Ok(mut s) = self.bundled.lock()
                 && s.status.active_variant.as_deref() != Some(variant.id())
             {
@@ -390,49 +390,74 @@ impl RelayApp {
         }
     }
 
-    fn spawn_bundled_watcher(&mut self, cx: &mut Context<Self>) {
+    /// Follow the bundled status while a prepare/download/start task runs:
+    /// redraw whenever it changes, wire settings to the server once it is
+    /// ready, and stop when the task is done (ready, failed, or nothing to do).
+    fn watch_bundled(&self, finished: Arc<std::sync::atomic::AtomicBool>, cx: &mut Context<Self>) {
         let bundled = self.bundled.clone();
         cx.spawn(async move |weak_self, cx| {
+            let mut last = None;
             loop {
-                smol::Timer::after(std::time::Duration::from_secs(2)).await;
+                // Read the flag first so the status seen below is at least as
+                // new as the finished task.
+                let done = finished.load(std::sync::atomic::Ordering::Acquire);
                 let status = bundled.lock().map(|s| s.status()).unwrap_or_default();
-                if !status.ready || status.endpoint.is_none() {
-                    continue;
+                let snapshot = crate::bundled::StatusSnapshot::of(&status);
+                let changed = last.as_ref() != Some(&snapshot);
+                last = Some(snapshot);
+                let alive = weak_self
+                    .update(cx, |this, cx| {
+                        if status.ready && status.endpoint.is_some() {
+                            this.apply_ready_status(&status, cx);
+                        } else if changed {
+                            cx.notify();
+                        }
+                    })
+                    .is_ok();
+                if !alive || !crate::bundled::should_keep_polling(done) {
+                    break;
                 }
-                let endpoint = status.endpoint.clone().unwrap_or_default();
-                let active = status.active_variant.clone().unwrap_or_default();
-                let _ = weak_self.update(cx, |this, cx| {
-                    if this.bundled_applied
-                        && this.settings.local_base_url == endpoint
-                        && this.settings.local_model == active
-                    {
-                        return;
-                    }
-                    this.bundled_applied = true;
-                    let desired = this.selected_bundled_variant();
-                    // If the ready variant matches desired/selected bundled, wire settings to it.
-                    if active == desired.id()
-                        || this.settings.local_model.trim().is_empty()
-                        || crate::bundled::BundledVariant::from_id(&this.settings.local_model)
-                            .is_some()
-                    {
-                        this.settings.local_base_url = endpoint.clone();
-                        this.settings.local_model = active.clone();
-                        this.settings.bundled_model_variant = active.clone();
-                    }
-                    if !this.cloud_keys_ready && this.conversation_id.is_none() {
-                        let v = crate::bundled::BundledVariant::from_id(&active)
-                            .unwrap_or(crate::bundled::DEFAULT_VARIANT);
-                        this.draft_model = format!("local/{}", v.id());
-                        this.settings.default_model = this.draft_model.clone();
-                    }
-                    this.persist_settings();
-                    this.bundled_needs_refresh = true;
-                    cx.notify();
-                });
+                smol::Timer::after(crate::bundled::POLL_INTERVAL).await;
             }
         })
         .detach();
+    }
+
+    /// Point settings at the bundled server that just became ready.
+    fn apply_ready_status(
+        &mut self,
+        status: &crate::bundled::BundledStatus,
+        cx: &mut Context<Self>,
+    ) {
+        let endpoint = status.endpoint.clone().unwrap_or_default();
+        let active = status.active_variant.clone().unwrap_or_default();
+        if self.bundled_applied
+            && self.settings.local_base_url == endpoint
+            && self.settings.local_model == active
+        {
+            return;
+        }
+        self.bundled_applied = true;
+        let desired = self.selected_bundled_variant();
+        // If the ready variant matches desired/selected bundled, wire settings to it.
+        if active == desired.id()
+            || self.settings.local_model.trim().is_empty()
+            || crate::bundled::BundledVariant::from_id(&self.settings.local_model).is_some()
+        {
+            self.settings.local_base_url = endpoint;
+            self.settings.local_model = active.clone();
+            self.settings.bundled_model_variant = active.clone();
+        }
+        if !self.cloud_keys_ready && self.conversation_id.is_none() {
+            let v = crate::bundled::BundledVariant::from_id(&active)
+                .unwrap_or(crate::bundled::DEFAULT_VARIANT);
+            self.draft_model = format!("local/{}", v.id());
+            self.settings.default_model = self.draft_model.clone();
+        }
+        self.persist_settings();
+        self.summarizer_wake.notify_one();
+        self.bundled_needs_refresh = true;
+        cx.notify();
     }
 
     fn apply_bundled_ready(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -971,7 +996,8 @@ impl RelayApp {
         self.rebuild_model_select(window, cx);
         self.rebuild_reasoning_select(window, cx);
         self.rebuild_approval_select(window, cx);
-        self.start_bundled_for_settings();
+        self.summarizer_wake.notify_one();
+        self.start_bundled_for_settings(cx);
         window.push_notification("Settings saved", cx);
         cx.notify();
     }

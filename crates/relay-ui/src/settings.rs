@@ -335,7 +335,7 @@ impl SettingsView {
             return;
         }
         cx.emit(SettingsEvent::Saved(Box::new(self.settings.clone())));
-        crate::mcp::init_global(&self.settings.mcp_servers);
+        crate::mcp::init_global_background(&self.settings.mcp_servers);
         self.stats = self.store.stats().unwrap_or_default();
         cx.notify();
     }

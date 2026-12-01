@@ -19,6 +19,7 @@ mod gemini;
 mod http;
 mod local;
 mod ndjson;
+pub mod network;
 mod ollama;
 mod openai;
 mod request;

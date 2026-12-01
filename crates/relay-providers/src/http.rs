@@ -65,12 +65,25 @@ pub(crate) async fn send_json(
             match result {
                 Err(_) => return Err(ProviderError::Timeout { provider }),
                 Ok(Err(error)) => {
+                    // Local and self-hosted endpoints say nothing about the
+                    // machine's own connectivity.
+                    if Provider::CLOUD.contains(&provider)
+                        && crate::network::is_connection_error(&error)
+                    {
+                        crate::network::mark_offline();
+                    }
                     return Err(ProviderError::Transport {
                         provider,
                         message: redact(&error.to_string(), secret),
                     });
                 }
-                Ok(Ok(response)) => response,
+                Ok(Ok(response)) => {
+                    // Any response, even an HTTP error, proves the network works.
+                    if Provider::CLOUD.contains(&provider) {
+                        crate::network::mark_online();
+                    }
+                    response
+                }
             }
         }
     };

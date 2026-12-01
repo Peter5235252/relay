@@ -2,6 +2,37 @@
 
 pub use relay_engine::bundled::*;
 
+/// How often the UI re-reads the bundled status while a prepare/download/start
+/// task is running. Nothing polls when no such task is running.
+pub(crate) const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// Keep polling the bundled status only while the task that changes it is
+/// still running; once it finishes (ready, failed, or nothing to do) the status
+/// is final until the user triggers another prepare.
+pub(crate) fn should_keep_polling(task_finished: bool) -> bool {
+    !task_finished
+}
+
+/// The parts of a status the UI shows; a change means a redraw is due.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StatusSnapshot {
+    ready: bool,
+    message: String,
+    error: Option<String>,
+    progress: Option<u32>,
+}
+
+impl StatusSnapshot {
+    pub(crate) fn of(status: &BundledStatus) -> Self {
+        Self {
+            ready: status.ready,
+            message: status.message.clone(),
+            error: status.error.clone(),
+            progress: status.progress,
+        }
+    }
+}
+
 /// Where a chat for a bundled variant may be sent.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum SendRoute {
@@ -50,6 +81,21 @@ mod tests {
             active_variant: Some(variant.id().to_owned()),
             ..BundledStatus::default()
         }
+    }
+
+    #[test]
+    fn polling_stops_when_the_prepare_task_finishes() {
+        assert!(should_keep_polling(false));
+        assert!(!should_keep_polling(true));
+    }
+
+    #[test]
+    fn snapshots_differ_when_shown_status_changes() {
+        let mut status = BundledStatus::default();
+        let before = StatusSnapshot::of(&status);
+        assert_eq!(before, StatusSnapshot::of(&status));
+        status.progress = Some(40);
+        assert_ne!(before, StatusSnapshot::of(&status));
     }
 
     #[test]

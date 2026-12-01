@@ -7,10 +7,11 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
-use tokio::sync::oneshot;
 
 use relay_core::McpServerConfig;
 
@@ -33,11 +34,14 @@ impl Drop for McpServer {
     }
 }
 
+/// How long one request waits for the server's answer.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
 pub struct McpServer {
     name: String,
     child: Mutex<Option<Child>>,
     stdin: Mutex<Option<std::process::ChildStdin>>,
-    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Value>>>>,
+    pending: Arc<Mutex<HashMap<u64, mpsc::SyncSender<Value>>>>,
     next_id: AtomicU64,
 }
 
@@ -93,6 +97,11 @@ impl McpServer {
                     let _ = tx.send(v);
                 }
             }
+            // The server closed its stdout: wake every waiting request now
+            // instead of letting each run into its timeout.
+            if let Ok(mut map) = pending.lock() {
+                map.clear();
+            }
         });
 
         Ok(server)
@@ -100,7 +109,7 @@ impl McpServer {
 
     fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, mut rx) = oneshot::channel();
+        let (tx, rx) = mpsc::sync_channel(1);
         self.pending
             .lock()
             .map_err(|e| e.to_string())?
@@ -112,24 +121,18 @@ impl McpServer {
             writeln!(stdin, "{msg}").map_err(|e| e.to_string())?;
             stdin.flush().map_err(|e| e.to_string())?;
         }
-        // Block on response with timeout.
-        let resp = tokio::task::block_in_place(|| {
-            // Use a simple polling wait since we're sync here.
-            let start = std::time::Instant::now();
-            loop {
-                if start.elapsed() > std::time::Duration::from_secs(30) {
-                    return Err("timeout".to_owned());
+        // Block on the response, giving up after the request timeout.
+        let resp = tokio::task::block_in_place(|| rx.recv_timeout(REQUEST_TIMEOUT));
+        let resp = match resp {
+            Ok(v) => v,
+            Err(RecvTimeoutError::Timeout) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&id);
                 }
-                // try receive without blocking forever
-                match rx.try_recv() {
-                    Ok(v) => return Ok(v),
-                    Err(oneshot::error::TryRecvError::Closed) => return Err("closed".to_owned()),
-                    Err(oneshot::error::TryRecvError::Empty) => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                    }
-                }
+                return Err("timeout".to_owned());
             }
-        })?;
+            Err(RecvTimeoutError::Disconnected) => return Err("closed".to_owned()),
+        };
         if let Some(err) = resp.get("error") {
             return Err(err.to_string());
         }
@@ -205,39 +208,58 @@ impl McpServer {
     }
 }
 
+#[derive(Default)]
 pub struct McpRegistry {
     pub servers: Vec<(McpServerConfig, Arc<McpServer>)>,
     pub tools: Vec<McpTool>,
 }
 
+/// Start one configured server and discover its tools. `None` when the config
+/// is blank or the server fails to start, initialize, or is unusable.
+fn start_one(c: &McpServerConfig) -> Option<(Arc<McpServer>, Vec<McpTool>)> {
+    if c.command.trim().is_empty() {
+        return None;
+    }
+    let srv = match McpServer::start(c) {
+        Ok(srv) => srv,
+        Err(e) => {
+            eprintln!("MCP {} start failed: {e}", c.name);
+            return None;
+        }
+    };
+    if let Err(e) = srv.initialize() {
+        eprintln!("MCP {} init failed: {e}", c.name);
+        return None;
+    }
+    let tools = srv.list_tools().unwrap_or_else(|e| {
+        eprintln!("MCP {} list_tools failed: {e}", c.name);
+        Vec::new()
+    });
+    Some((srv, tools))
+}
+
 impl McpRegistry {
+    /// Start every server, concurrently, and wait for all of them. Servers and
+    /// tools keep the order of `configs`.
     pub fn load(configs: &[McpServerConfig]) -> Self {
-        let mut servers = Vec::new();
-        let mut tools = Vec::new();
-        for c in configs {
-            if c.command.trim().is_empty() {
-                continue;
-            }
-            match McpServer::start(c) {
-                Ok(srv) => {
-                    if let Err(e) = srv.initialize() {
-                        eprintln!("MCP {} init failed: {e}", c.name);
-                        continue;
-                    }
-                    match srv.list_tools() {
-                        Ok(ts) => {
-                            for t in ts {
-                                tools.push(t);
-                            }
-                        }
-                        Err(e) => eprintln!("MCP {} list_tools failed: {e}", c.name),
-                    }
-                    servers.push((c.clone(), srv));
-                }
-                Err(e) => eprintln!("MCP {} start failed: {e}", c.name),
+        let started: Vec<Option<(Arc<McpServer>, Vec<McpTool>)>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = configs
+                .iter()
+                .map(|c| scope.spawn(move || start_one(c)))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().ok().flatten())
+                .collect()
+        });
+        let mut registry = Self::default();
+        for (c, started) in configs.iter().zip(started) {
+            if let Some((srv, tools)) = started {
+                registry.tools.extend(tools);
+                registry.servers.push((c.clone(), srv));
             }
         }
-        Self { servers, tools }
+        registry
     }
 
     pub fn tool_specs(&self) -> Vec<relay_core::ToolSpec> {
@@ -269,28 +291,105 @@ impl McpRegistry {
 }
 
 // Global registry.
-static REGISTRY: std::sync::OnceLock<Arc<Mutex<Option<McpRegistry>>>> = std::sync::OnceLock::new();
+struct Global {
+    /// Bumped on every (re)initialization so a slow start from an earlier
+    /// configuration never lands in the current registry.
+    generation: u64,
+    /// Server names in configuration order, for a stable tool order.
+    order: Vec<String>,
+    registry: McpRegistry,
+}
 
+static REGISTRY: std::sync::OnceLock<Mutex<Global>> = std::sync::OnceLock::new();
+
+fn global() -> &'static Mutex<Global> {
+    REGISTRY.get_or_init(|| {
+        Mutex::new(Global {
+            generation: 0,
+            order: Vec::new(),
+            registry: McpRegistry::default(),
+        })
+    })
+}
+
+/// Replace the global registry with `configs`' servers, started concurrently,
+/// and return once all of them are ready (or have failed).
 pub fn init_global(configs: &[McpServerConfig]) {
-    let reg = McpRegistry::load(configs);
-    let cell = REGISTRY.get_or_init(|| Arc::new(Mutex::new(None)));
-    if let Ok(mut g) = cell.lock() {
-        *g = Some(reg);
+    let registry = McpRegistry::load(configs);
+    let order = configs.iter().map(|c| c.name.clone()).collect();
+    let old = if let Ok(mut g) = global().lock() {
+        g.generation += 1;
+        g.order = order;
+        std::mem::replace(&mut g.registry, registry)
+    } else {
+        return;
+    };
+    // Stops the replaced servers outside the lock.
+    drop(old);
+}
+
+/// Replace the global registry with `configs`' servers without waiting. Each
+/// server starts on its own thread and its tools become visible to
+/// [`global_tools`] as soon as it is ready; nothing blocks the caller.
+pub fn init_global_background(configs: &[McpServerConfig]) {
+    let (generation, old) = {
+        let Ok(mut g) = global().lock() else {
+            return;
+        };
+        g.generation += 1;
+        g.order = configs.iter().map(|c| c.name.clone()).collect();
+        (g.generation, std::mem::take(&mut g.registry))
+    };
+    drop(old);
+    for config in configs.iter().filter(|c| !c.command.trim().is_empty()) {
+        let config = config.clone();
+        std::thread::spawn(move || {
+            let Some((srv, tools)) = start_one(&config) else {
+                return;
+            };
+            let Ok(mut g) = global().lock() else {
+                return;
+            };
+            if g.generation != generation {
+                // Superseded while starting; dropping `srv` stops the process.
+                return;
+            }
+            g.registry.tools.extend(tools);
+            g.registry.servers.push((config, srv));
+            let order = g.order.clone();
+            let rank = |name: &str| order.iter().position(|n| n == name).unwrap_or(usize::MAX);
+            g.registry.tools.sort_by_key(|t| rank(&t.server));
+            g.registry.servers.sort_by_key(|(c, _)| rank(&c.name));
+        });
     }
 }
 
 pub fn global_tools() -> Vec<relay_core::ToolSpec> {
-    REGISTRY
-        .get()
-        .and_then(|c| c.lock().ok())
-        .and_then(|g| g.as_ref().map(|r| r.tool_specs()))
+    global()
+        .lock()
+        .map(|g| g.registry.tool_specs())
         .unwrap_or_default()
 }
 
 pub fn global_call(name: &str, args: Value) -> Option<String> {
-    REGISTRY.get().and_then(|c| {
-        c.lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|r| r.call(name, args)))
+    // Resolve the server under the lock, then call without holding it so a
+    // slow tool never blocks tool discovery or other calls.
+    let rest = name.trim_start_matches("mcp__");
+    let server_name = rest.split("__").next().unwrap_or("");
+    let server = {
+        let g = global().lock().ok()?;
+        g.registry
+            .servers
+            .iter()
+            .find(|(cfg, _)| cfg.name == server_name)
+            .map(|(_, srv)| srv.clone())
+    };
+    Some(match server {
+        Some(srv) => {
+            let tool_name = rest.split_once("__").map_or("", |(_, tool)| tool);
+            srv.call_tool(tool_name, args)
+                .unwrap_or_else(|e| format!("error: {e}"))
+        }
+        None => "error: MCP server not found".to_owned(),
     })
 }

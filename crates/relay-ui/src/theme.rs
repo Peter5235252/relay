@@ -89,6 +89,8 @@ pub fn install_typography(cx: &mut App, settings: &relay_core::AppSettings) {
 /// Apply appearance mode then reapply all user customizations.
 pub fn apply_theme(settings: &AppSettings, window: &mut Window, cx: &mut App) {
     apply_appearance(settings.appearance, window, cx);
+    // A newly chosen embedded font is registered here, so it applies live.
+    crate::fonts::register_for(cx, settings);
     install_typography(cx, settings);
     apply_colors(settings, cx);
 }
