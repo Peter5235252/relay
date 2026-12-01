@@ -238,6 +238,11 @@ pub struct AppSettings {
     /// Closing the desktop window hides Relay to the system tray instead of
     /// quitting. Ignored when no tray is available.
     pub background_on_close: bool,
+    /// Show an OS notification when a reply finishes, a tool needs approval, or
+    /// a turn fails while Relay's window is hidden or not focused.
+    pub notify_in_background: bool,
+    /// Start Relay hidden in the tray when the user logs in (desktop only).
+    pub start_at_login: bool,
     /// Sampling temperature for providers that accept it.
     pub temperature: f64,
     /// Optional output cap. Zero uses the model default.
@@ -294,6 +299,8 @@ impl Default for AppSettings {
             show_thinking: true,
             send_on_enter: true,
             background_on_close: true,
+            notify_in_background: true,
+            start_at_login: false,
             temperature: 0.7,
             max_output_tokens: 0,
             reasoning: ReasoningEffort::Medium,
@@ -470,6 +477,18 @@ mod tests {
         assert!(old.background_on_close);
         let off: AppSettings = serde_json::from_str(r#"{"background_on_close":false}"#).unwrap();
         assert!(!off.background_on_close);
+    }
+
+    #[test]
+    fn background_extras_default_for_old_settings() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(old.notify_in_background);
+        assert!(!old.start_at_login);
+        let set: AppSettings =
+            serde_json::from_str(r#"{"notify_in_background":false,"start_at_login":true}"#)
+                .unwrap();
+        assert!(!set.notify_in_background);
+        assert!(set.start_at_login);
     }
 
     #[test]

@@ -56,6 +56,10 @@ winresource = "0.1"
 sysinfo.workspace = true
 tray-icon = { version = "0.27", default-features = false }
 
+[target.'cfg(windows)'.dependencies]
+# "Start Relay at login": the HKCU Run value. Already in the tree (MIT).
+winreg = "0.56"
+
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1.1", features = ["fs", "process"] }
 

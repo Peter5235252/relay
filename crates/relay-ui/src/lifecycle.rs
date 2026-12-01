@@ -23,6 +23,7 @@ use smol::channel::{Receiver, Sender};
 
 use crate::app::RelayApp;
 use crate::bundled::{self, BundledState};
+use crate::notify;
 use crate::theme;
 use crate::tray::{self, Command, TrayHandle};
 
@@ -70,6 +71,19 @@ struct Lifecycle {
     tray: Option<TrayHandle>,
     /// Where the window was when it was last hidden.
     last_bounds: Option<WindowBounds>,
+    /// "Show notifications when Relay is in the background".
+    notifications: bool,
+    /// Relay was started with `--hidden` and has not yet learned whether the
+    /// tray exists. Settled once, in [`tray_started`].
+    hidden_start_pending: bool,
+}
+
+/// What `install` needs to know about this launch.
+pub(crate) struct InstallOptions {
+    pub(crate) background_setting: bool,
+    pub(crate) notifications: bool,
+    /// `--hidden`: keep the window away when a tray can hold Relay.
+    pub(crate) start_hidden: bool,
 }
 
 impl Global for Lifecycle {}
@@ -98,7 +112,7 @@ pub(crate) fn window_options(bounds: Option<WindowBounds>, cx: &App) -> WindowOp
 pub(crate) fn install(
     app: Entity<RelayApp>,
     bundled: Arc<Mutex<BundledState>>,
-    setting: bool,
+    options: InstallOptions,
     events: (Sender<Event>, Receiver<Event>),
     cx: &mut App,
 ) {
@@ -106,12 +120,20 @@ pub(crate) fn install(
     cx.set_global(Lifecycle {
         app,
         bundled: bundled.clone(),
-        setting,
+        setting: options.background_setting,
         tray_available: false,
         tray: None,
         last_bounds: None,
+        notifications: options.notifications,
+        hidden_start_pending: options.start_hidden,
     });
     sync_quit_mode(cx);
+
+    // A click on a notification arrives on the main thread (GPUI forwards it
+    // from the platform's delivery thread), so it needs no polling.
+    cx.on_system_notification_response(|response, cx| {
+        notification_clicked(notify::conversation_from_tag(&response.tag), cx);
+    });
 
     cx.bind_keys([KeyBinding::new(QUIT_KEYSTROKE, QuitRelay, None)]);
     cx.on_action(|_: &QuitRelay, cx| request_quit(cx));
@@ -190,6 +212,13 @@ pub(crate) fn set_background_setting(on: bool, cx: &mut App) {
     sync_quit_mode(cx);
 }
 
+/// The settings screen saved a new value for the notifications toggle.
+pub(crate) fn set_notifications_setting(on: bool, cx: &mut App) {
+    if cx.has_global::<Lifecycle>() {
+        cx.global_mut::<Lifecycle>().notifications = on;
+    }
+}
+
 /// The tray backend finished starting (or failed to).
 pub(crate) fn tray_started(tray: Option<TrayHandle>, cx: &mut App) {
     if !cx.has_global::<Lifecycle>() {
@@ -198,6 +227,99 @@ pub(crate) fn tray_started(tray: Option<TrayHandle>, cx: &mut App) {
     let available = tray.is_some();
     cx.global_mut::<Lifecycle>().tray = tray;
     tray_availability_changed(available, cx);
+    settle_hidden_start(cx);
+}
+
+/// A `--hidden` launch opened its first window only because the app entity
+/// needs one. Now that the tray's state is known: with background mode active,
+/// drop the window so only the tray remains; otherwise Relay must stay
+/// reachable, so the window is shown.
+///
+/// macOS and Windows honor `show: false`, so their window was never visible
+/// and a window to keep is recreated visible. Wayland and X11 ignore it (the
+/// window has been on screen since it opened), so there it is simply kept.
+fn settle_hidden_start(cx: &mut App) {
+    let Some(lifecycle) = cx.try_global::<Lifecycle>() else {
+        return;
+    };
+    if !lifecycle.hidden_start_pending {
+        return;
+    }
+    let hide = lifecycle.background();
+    cx.global_mut::<Lifecycle>().hidden_start_pending = false;
+    if !hide && cfg!(target_os = "linux") {
+        return;
+    }
+    for handle in cx.windows() {
+        let _ = handle.update(cx, |_, window, _| window.remove_window());
+    }
+    if !hide {
+        show_window(cx);
+    }
+}
+
+/// How visible the window is: absent (tray), present but not active, or active.
+/// "Active" is GPUI's window-active state, which follows the platform's
+/// keyboard focus for the toplevel (xdg-toplevel `activated` on Wayland), so it
+/// is best effort wherever a compositor does not report it.
+fn window_visibility(cx: &mut App) -> notify::Visibility {
+    let windows = cx.windows();
+    if windows.is_empty() {
+        return notify::Visibility::Hidden;
+    }
+    // A window that cannot be read is in the middle of an update, which means
+    // the user is working in it.
+    let active = windows.into_iter().any(|handle| {
+        handle
+            .update(cx, |_, window, _| window.is_window_active())
+            .unwrap_or(true)
+    });
+    if active {
+        notify::Visibility::Focused
+    } else {
+        notify::Visibility::Unfocused
+    }
+}
+
+/// Post a system notification for `event` when Relay is in the background and
+/// the setting is on. Returns at once: the platform delivers it off the UI
+/// thread, and a missing notification service is logged by the platform layer
+/// and otherwise ignored.
+pub(crate) fn notify(event: notify::Event<'_>, conversation_id: &str, cx: &mut App) {
+    let Some(lifecycle) = cx.try_global::<Lifecycle>() else {
+        return;
+    };
+    if !lifecycle.notifications {
+        return;
+    }
+    let visibility = window_visibility(cx);
+    if !notify::should_notify(true, visibility) {
+        return;
+    }
+    let notice = notify::compose(event, conversation_id);
+    cx.show_system_notification(gpui_kit::SystemNotification {
+        tag: notice.tag.into(),
+        title: notify::TITLE.into(),
+        body: notice.body.into(),
+        actions: Vec::new(),
+    });
+}
+
+/// The user clicked a notification: bring Relay up and, where it cannot disturb
+/// anything, show the conversation the notification was about.
+fn notification_clicked(conversation_id: Option<&str>, cx: &mut App) {
+    let Some(handle) = show_window(cx) else {
+        return;
+    };
+    let Some(id) = conversation_id else {
+        return;
+    };
+    let app = cx.global::<Lifecycle>().app.clone();
+    let _ = handle.update(cx, |_, window, cx| {
+        app.update(cx, |app, cx| {
+            app.open_conversation_from_notification(id, window, cx);
+        });
+    });
 }
 
 /// The tray appeared or went away. Without one, closing must quit again, and a

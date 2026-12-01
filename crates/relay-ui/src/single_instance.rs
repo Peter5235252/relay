@@ -61,8 +61,27 @@ fn endpoint_path(dir: &Path, key: &str) -> PathBuf {
     dir.join(format!("ui-{key}.endpoint"))
 }
 
+/// What a launch that finds a running instance does about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Intent {
+    /// A normal launch: ask the running instance to show its window.
+    Show,
+    /// A `--hidden` launch: leave the running instance alone.
+    Silent,
+}
+
+impl Intent {
+    pub(crate) fn from_flags(flags: crate::launch::Flags) -> Self {
+        if crate::launch::second_launch_shows_window(flags) {
+            Self::Show
+        } else {
+            Self::Silent
+        }
+    }
+}
+
 /// Look for a running instance for the current data directory.
-pub(crate) fn claim() -> Claim {
+pub(crate) fn claim(intent: Intent) -> Claim {
     let (dir, data_dir) = match (
         relay_daemon::default_runtime_dir(),
         relay_store::default_data_dir(),
@@ -70,7 +89,7 @@ pub(crate) fn claim() -> Claim {
         (Ok(dir), Ok(data_dir)) => (dir, data_dir),
         _ => return Claim::Unavailable,
     };
-    match claim_in(&dir, &key_for(&data_dir)) {
+    match claim_in(&dir, &key_for(&data_dir), intent) {
         Ok(claim) => claim,
         Err(error) => {
             tracing::warn!(%error, "single-instance check unavailable");
@@ -146,7 +165,7 @@ mod imp {
     /// `sun_path` holds about 104 bytes on the BSDs and macOS, 108 on Linux.
     const MAX_SOCKET_PATH: usize = 100;
 
-    pub(crate) fn claim_in(dir: &Path, key: &str) -> io::Result<Claim> {
+    pub(crate) fn claim_in(dir: &Path, key: &str, intent: Intent) -> io::Result<Claim> {
         std::fs::create_dir_all(dir)?;
         // Best effort: the daemon uses the same directory and also makes it private.
         let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
@@ -178,10 +197,11 @@ mod imp {
                     listener: Listener { listener },
                 }))
             }
-            Err(error) if error == rustix::io::Errno::WOULDBLOCK => Ok(if send_show(&socket) {
-                Claim::Handed
-            } else {
-                Claim::Unavailable
+            Err(error) if error == rustix::io::Errno::WOULDBLOCK => Ok(match intent {
+                // The lock is held, so an instance runs: nothing to ask of it.
+                Intent::Silent => Claim::Handed,
+                Intent::Show if send_show(&socket) => Claim::Handed,
+                Intent::Show => Claim::Unavailable,
             }),
             Err(error) => Err(io::Error::from(error)),
         }
@@ -234,7 +254,7 @@ mod imp {
         }
     }
 
-    pub(crate) fn claim_in(dir: &Path, key: &str) -> io::Result<Claim> {
+    pub(crate) fn claim_in(dir: &Path, key: &str, intent: Intent) -> io::Result<Claim> {
         std::fs::create_dir_all(dir)?;
         // Share mode 0 makes the open exclusive; Windows releases it when the
         // process ends, however it ends.
@@ -262,10 +282,11 @@ mod imp {
                     .raw_os_error()
                     .is_some_and(|code| HELD.contains(&code)) =>
             {
-                Ok(if send_show(&endpoint_path(dir, key)) {
-                    Claim::Handed
-                } else {
-                    Claim::Unavailable
+                Ok(match intent {
+                    // The lock is held, so an instance runs: nothing to ask of it.
+                    Intent::Silent => Claim::Handed,
+                    Intent::Show if send_show(&endpoint_path(dir, key)) => Claim::Handed,
+                    Intent::Show => Claim::Unavailable,
                 })
             }
             Err(error) => Err(error),
@@ -313,7 +334,7 @@ mod imp {
         pub(super) fn run(self, _on_show: &dyn Fn()) {}
     }
 
-    pub(crate) fn claim_in(_dir: &Path, _key: &str) -> io::Result<Claim> {
+    pub(crate) fn claim_in(_dir: &Path, _key: &str, _intent: Intent) -> io::Result<Claim> {
         Ok(Claim::Unavailable)
     }
 }
@@ -347,6 +368,19 @@ mod tests {
     }
 
     #[test]
+    fn intent_follows_the_hidden_flag() {
+        use crate::launch::Flags;
+        assert_eq!(Intent::from_flags(Flags::default()), Intent::Show);
+        assert_eq!(
+            Intent::from_flags(Flags {
+                daemon: false,
+                hidden: true
+            }),
+            Intent::Silent
+        );
+    }
+
+    #[test]
     fn show_requests_are_recognized() {
         assert!(is_show_request("show\n", None));
         assert!(is_show_request("show tok\n", Some("tok")));
@@ -377,12 +411,14 @@ mod tests {
         #[test]
         fn first_claim_is_primary_and_a_second_one_hands_over() {
             let dir = tempdir();
-            let Claim::Primary(primary) = claim_in(dir.path(), "aaaa").expect("claim") else {
+            let Claim::Primary(primary) =
+                claim_in(dir.path(), "aaaa", Intent::Show).expect("claim")
+            else {
                 panic!("expected to be primary");
             };
             let shown = serve_into_channel(primary);
 
-            let second = claim_in(dir.path(), "aaaa").expect("second claim");
+            let second = claim_in(dir.path(), "aaaa", Intent::Show).expect("second claim");
             assert!(matches!(second, Claim::Handed));
             shown
                 .recv_timeout(Duration::from_secs(5))
@@ -390,10 +426,34 @@ mod tests {
         }
 
         #[test]
+        fn a_hidden_second_launch_exits_without_showing_the_window() {
+            let dir = tempdir();
+            let Claim::Primary(primary) =
+                claim_in(dir.path(), "ffff", Intent::Show).expect("claim")
+            else {
+                panic!("expected to be primary");
+            };
+            let shown = serve_into_channel(primary);
+
+            let second = claim_in(dir.path(), "ffff", Intent::Silent).expect("second claim");
+            assert!(matches!(second, Claim::Handed));
+            // A normal launch right after still reaches the window...
+            assert!(matches!(
+                claim_in(dir.path(), "ffff", Intent::Show).expect("third claim"),
+                Claim::Handed
+            ));
+            // ...and it is the only one that did.
+            shown
+                .recv_timeout(Duration::from_secs(5))
+                .expect("the normal launch shows the window");
+            assert!(shown.recv_timeout(Duration::from_millis(200)).is_err());
+        }
+
+        #[test]
         fn different_keys_do_not_collide() {
             let dir = tempdir();
-            let first = claim_in(dir.path(), "aaaa").expect("claim");
-            let other = claim_in(dir.path(), "bbbb").expect("claim");
+            let first = claim_in(dir.path(), "aaaa", Intent::Show).expect("claim");
+            let other = claim_in(dir.path(), "bbbb", Intent::Show).expect("claim");
             assert!(matches!(first, Claim::Primary(_)));
             assert!(matches!(other, Claim::Primary(_)));
         }
@@ -406,12 +466,14 @@ mod tests {
             drop(std::os::unix::net::UnixListener::bind(&socket).expect("bind"));
             assert!(socket.exists());
 
-            let Claim::Primary(primary) = claim_in(dir.path(), "cccc").expect("claim") else {
+            let Claim::Primary(primary) =
+                claim_in(dir.path(), "cccc", Intent::Show).expect("claim")
+            else {
                 panic!("a stale socket must not block startup");
             };
             let shown = serve_into_channel(primary);
             assert!(matches!(
-                claim_in(dir.path(), "cccc").expect("claim"),
+                claim_in(dir.path(), "cccc", Intent::Show).expect("claim"),
                 Claim::Handed
             ));
             shown
@@ -423,12 +485,13 @@ mod tests {
         fn an_unreachable_owner_does_not_block_startup() {
             let dir = tempdir();
             // Hold the lock without ever listening.
-            let Claim::Primary(_held) = claim_in(dir.path(), "dddd").expect("claim") else {
+            let Claim::Primary(_held) = claim_in(dir.path(), "dddd", Intent::Show).expect("claim")
+            else {
                 panic!("expected to be primary");
             };
             std::fs::remove_file(socket_path(dir.path(), "dddd")).expect("remove socket");
             assert!(matches!(
-                claim_in(dir.path(), "dddd").expect("claim"),
+                claim_in(dir.path(), "dddd", Intent::Show).expect("claim"),
                 Claim::Unavailable
             ));
         }
@@ -437,7 +500,7 @@ mod tests {
         fn a_path_too_long_for_a_socket_is_unavailable() {
             let dir = tempdir();
             let long = dir.path().join("x".repeat(120));
-            assert!(claim_in(&long, "eeee").is_err());
+            assert!(claim_in(&long, "eeee", Intent::Show).is_err());
         }
     }
 }

@@ -856,6 +856,23 @@ impl RelayApp {
         cx.notify();
     }
 
+    /// A notification was clicked. Switching conversations ends a running turn
+    /// (see `open_conversation`), so only switch when nothing is running; the
+    /// conversation a turn notifies about is already the one on screen.
+    pub(crate) fn open_conversation_from_notification(
+        &mut self,
+        id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.is_streaming() || self.conversation_id.as_deref() == Some(id) {
+            return;
+        }
+        if self.conversations.iter().any(|item| item.id == id) {
+            self.open_conversation(id.to_owned(), window, cx);
+        }
+    }
+
     /// Start a blank conversation. Nothing is written until the first prompt.
     pub(crate) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.abandon_stream();
@@ -1181,6 +1198,7 @@ impl RelayApp {
     ) {
         // The settings screen has no folder picker; keep the app's value.
         let last_workspace = self.settings.last_workspace.take();
+        let start_at_login_before = self.settings.start_at_login;
         self.settings = settings;
         self.settings.last_workspace = last_workspace;
         self.persist_settings();
@@ -1197,6 +1215,10 @@ impl RelayApp {
         });
         theme::apply_theme(&self.settings, window, cx);
         crate::lifecycle::set_background_setting(self.settings.background_on_close, cx);
+        crate::lifecycle::set_notifications_setting(self.settings.notify_in_background, cx);
+        if self.settings.start_at_login != start_at_login_before {
+            self.sync_start_at_login(window, cx);
+        }
         self.rebuild_model_select(window, cx);
         self.rebuild_reasoning_select(window, cx);
         self.rebuild_approval_select(window, cx);
@@ -1204,6 +1226,25 @@ impl RelayApp {
         self.start_bundled_for_settings(cx);
         window.push_notification("Settings saved", cx);
         cx.notify();
+    }
+
+    /// Create or remove the OS login entry to match the saved setting. A
+    /// failure is reported and the setting is turned back off or on so the
+    /// toggle never claims something the system does not have.
+    fn sync_start_at_login(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let wanted = self.settings.start_at_login;
+        if let Err(error) = crate::autostart::sync(wanted) {
+            tracing::warn!(%error, wanted, "could not update the login entry");
+            self.settings.start_at_login = !wanted;
+            self.persist_settings();
+            window.push_notification(
+                Notification::error(format!(
+                    "Could not {} the login entry: {error}",
+                    if wanted { "create" } else { "remove" }
+                )),
+                cx,
+            );
+        }
     }
 
     pub(crate) fn persist_settings(&self) {
@@ -1599,7 +1640,19 @@ impl RelayApp {
         cx.spawn(async move |weak_self, cx| {
             while let Ok(req) = approvals.recv().await {
                 let _ = weak_self.update(cx, |this, cx| {
+                    // Only the tool's name leaves the app, never its arguments.
+                    let tool = req.call.name.clone();
                     this.pending_approval = Some(req);
+                    if let Some(stream) = &this.stream {
+                        crate::lifecycle::notify(
+                            crate::notify::Event::ApprovalRequested {
+                                title: &this.conversation_title,
+                                tool: &tool,
+                            },
+                            &stream.conversation_id,
+                            cx,
+                        );
+                    }
                     cx.notify();
                 });
             }
@@ -1727,6 +1780,24 @@ impl RelayApp {
         let cancelled = stream.cancel.is_cancelled();
         let conversation_id = stream.conversation_id.clone();
         let finished = stream.acc.finish(TurnOutcome { error, cancelled });
+        // What to tell the user once the turn is saved: a failure, or the end
+        // of the reply's last text block. A cancelled turn says nothing.
+        let outcome_note = if cancelled {
+            None
+        } else if let Some(error) = &finished.error {
+            Some(Err(error.clone()))
+        } else if finished.should_persist() {
+            Some(Ok(finished
+                .message
+                .blocks
+                .iter()
+                .rev()
+                .find_map(|block| block.as_text().filter(|text| !text.trim().is_empty()))
+                .unwrap_or_default()
+                .to_owned()))
+        } else {
+            None
+        };
 
         let Some(index) = self
             .messages
@@ -1753,6 +1824,20 @@ impl RelayApp {
             self.conversation_title = summary.title;
         }
         self.refresh_conversations(cx);
+        if let Some(note) = &outcome_note {
+            let title = self.conversation_title.clone();
+            let event = match note {
+                Ok(text) => crate::notify::Event::ReplyFinished {
+                    title: &title,
+                    text,
+                },
+                Err(error) => crate::notify::Event::TurnFailed {
+                    title: &title,
+                    error,
+                },
+            };
+            crate::lifecycle::notify(event, &conversation_id, cx);
+        }
         cx.notify();
     }
 

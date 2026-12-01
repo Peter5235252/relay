@@ -5,6 +5,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod autostart;
 mod bundled;
 mod chat;
 mod close;
@@ -12,9 +13,11 @@ mod coalesce;
 mod fonts;
 mod image_cache;
 mod keys;
+mod launch;
 mod lifecycle;
 mod mcp;
 mod models;
+mod notify;
 mod schedule;
 mod search;
 mod settings;
@@ -45,6 +48,10 @@ Options:
   --version      Print the version and exit
   --daemon       Serve the shared engine over local IPC (no window)
   --background   Alias for --daemon
+  --hidden       Start in the system tray without showing the window (used by
+                 \"Start Relay at login\"; the window opens anyway when there
+                 is no tray). A second launch with --hidden leaves a running
+                 Relay alone.
   -h, --help     Print this help and exit
 
 Environment:
@@ -102,36 +109,32 @@ fn boot() -> Result<Booted, String> {
 
 fn main() -> ExitCode {
     startup::init();
-    if let Some(argument) = std::env::args().nth(1) {
-        match argument.as_str() {
-            "--version" | "-V" => {
-                println!("relay {}", env!("CARGO_PKG_VERSION"));
-                return ExitCode::SUCCESS;
-            }
-            "--help" | "-h" => {
-                print!("{HELP}");
-                return ExitCode::SUCCESS;
-            }
-            "--daemon" | "--background" => {
-                // handled later; fall through
-            }
-            other => {
-                eprintln!("Unknown option: {other}\n\n{HELP}");
-                return ExitCode::from(2);
-            }
+    let flags = match launch::parse(std::env::args().skip(1)) {
+        Ok(launch::Parsed::Version) => {
+            println!("relay {}", env!("CARGO_PKG_VERSION"));
+            return ExitCode::SUCCESS;
         }
-    }
+        Ok(launch::Parsed::Help) => {
+            print!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(launch::Parsed::Run(flags)) => flags,
+        Err(other) => {
+            eprintln!("Unknown option: {other}\n\n{HELP}");
+            return ExitCode::from(2);
+        }
+    };
 
     startup::mark("arguments parsed");
     restrict_umask();
 
     // A second launch only asks the running window app to show itself. The
     // headless daemon is a different kind of process and is never folded in.
-    let daemon = std::env::args().any(|a| a == "--daemon" || a == "--background");
+    let daemon = flags.daemon;
     let instance = if daemon {
         None
     } else {
-        match single_instance::claim() {
+        match single_instance::claim(single_instance::Intent::from_flags(flags)) {
             single_instance::Claim::Handed => {
                 startup::mark("single-instance check: handed over to the running Relay");
                 return ExitCode::SUCCESS;
@@ -149,8 +152,12 @@ fn main() -> ExitCode {
         let _ = std::env::set_current_dir(home);
     }
 
-    let filter = tracing_subscriber::EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| "relay_ui=info,warn".into());
+    // The notification backend reports an absent notification service at warn
+    // level on every notification; that is routine, so the default filter
+    // keeps it quiet.
+    let filter = tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| {
+        "relay_ui=info,warn,gpui_linux::linux::system_notifications=error".into()
+    });
     tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
@@ -245,8 +252,12 @@ fn main() -> ExitCode {
     startup::mark("assets registered");
     // `run` connects to the display server (Wayland/X11 handshake) before it
     // calls the closure below.
+    let start_hidden = flags.hidden;
     application.run(move |cx| {
         startup::mark("UI framework running");
+        // Notifications are attributed to this identity (the Windows toast
+        // registration, the Linux notification's application name).
+        cx.set_app_identity("io.github.csemanpeter.Relay", "Relay");
         let booted = match (booted, boot_job) {
             (Some(booted), _) => Ok(booted),
             (None, Some(job)) => job
@@ -278,16 +289,37 @@ fn main() -> ExitCode {
         theme::apply_colors(&settings, cx);
         startup::mark("theme applied");
 
-        let options = lifecycle::window_options(None, cx);
+        let mut options = lifecycle::window_options(None, cx);
+        if start_hidden {
+            // Honored on macOS and Windows; see `lifecycle::settle_hidden_start`.
+            options.show = false;
+            options.focus = false;
+        }
 
         let store = store.clone();
         let handle = handle.clone();
         let bundled = bundled.clone();
         startup::mark("opening the window");
-        cx.activate(true);
+        if !start_hidden {
+            cx.activate(true);
+        }
         let settings_for_window = settings.clone();
         let mcp_servers = settings.mcp_servers.clone();
         let background_setting = settings.background_on_close;
+        let notifications = settings.notify_in_background;
+        // Keep the login entry in step with the setting (and pointing at this
+        // executable) without touching the files on the UI thread's time.
+        let start_at_login = settings.start_at_login;
+        if let Err(error) = std::thread::Builder::new()
+            .name("relay-autostart".into())
+            .spawn(move || {
+                if let Err(error) = autostart::sync(start_at_login) {
+                    tracing::warn!(%error, "could not sync the login entry");
+                }
+            })
+        {
+            tracing::warn!(%error, "could not start the login entry sync");
+        }
         let bundled_for_lifecycle = bundled.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
             // The platform window and GPU renderer exist by now.
@@ -301,7 +333,9 @@ fn main() -> ExitCode {
         }) {
             Ok((window, app)) => {
                 startup::mark("window created");
-                let _ = window.update(cx, |_, window, _| window.activate_window());
+                if !start_hidden {
+                    let _ = window.update(cx, |_, window, _| window.activate_window());
+                }
                 // Background mode: keep the app entity alive across window
                 // closes, start the tray, and let a second launch reach us.
                 let events = smol::channel::unbounded();
@@ -312,7 +346,17 @@ fn main() -> ExitCode {
                     });
                 }
                 startup::mark("single-instance listener started");
-                lifecycle::install(app, bundled_for_lifecycle, background_setting, events, cx);
+                lifecycle::install(
+                    app,
+                    bundled_for_lifecycle,
+                    lifecycle::InstallOptions {
+                        background_setting,
+                        notifications,
+                        start_hidden,
+                    },
+                    events,
+                    cx,
+                );
                 startup::mark("background mode installed");
                 // MCP servers start in the background once the window is
                 // up; turns see their tools as each one becomes ready.

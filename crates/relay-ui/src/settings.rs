@@ -738,7 +738,29 @@ impl SettingsView {
                                 this.settings.background_on_close = *checked;
                                 cx.notify();
                             })),
-                    )),
+                    ))
+                    .child(toggle_row(
+                        "Show notifications when Relay is in the background",
+                        "Notify when a reply finishes, a tool needs your approval, or a request fails while the window is hidden or not focused.",
+                        Switch::new("notify-in-background")
+                            .checked(self.settings.notify_in_background)
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.settings.notify_in_background = *checked;
+                                cx.notify();
+                            })),
+                    ))
+                    .children(crate::autostart::supported().then(|| {
+                        toggle_row(
+                            "Start Relay at login",
+                            "Starts Relay hidden in the tray when you sign in. Needs a system tray to stay out of the way; without one the window opens.",
+                            Switch::new("start-at-login")
+                                .checked(self.settings.start_at_login)
+                                .on_click(cx.listener(|this, checked, _, cx| {
+                                    this.settings.start_at_login = *checked;
+                                    cx.notify();
+                                })),
+                        )
+                    })),
             )
             .child(section(
                 "Appearance",

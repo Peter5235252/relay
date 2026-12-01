@@ -37,6 +37,13 @@ PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 MinVersion=10.0.22000
 ChangesEnvironment=yes
+; Relay can be running in the tray with no window while this installer or the
+; uninstaller runs. Let Windows' Restart Manager close it so relay.exe can be
+; replaced or removed, and do not relaunch it afterwards (the "Launch Relay"
+; page and "Start Relay at login" already cover that). The single-instance
+; check uses a lock file, not a named mutex, so AppMutex is not used.
+CloseApplications=yes
+RestartApplications=no
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
@@ -76,4 +83,17 @@ begin
     exit;
   end;
   Result := Pos(';' + Uppercase(Param) + ';', ';' + Uppercase(OrigPath) + ';') = 0;
+end;
+
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if CurUninstallStep = usPostUninstall then
+  begin
+    { Relay writes these at run time (Settings > Start Relay at login, and the
+      first notification on Windows), so they are not [Registry] entries the
+      uninstaller already knows about. Both calls are harmless when the
+      value or key does not exist. }
+    RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', 'Relay');
+    RegDeleteKeyIncludingSubkeys(HKCU, 'Software\Classes\AppUserModelId\io.github.csemanpeter.Relay');
+  end;
 end;
