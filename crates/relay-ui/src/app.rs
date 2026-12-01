@@ -1179,12 +1179,15 @@ impl RelayApp {
     ) {
         let model = self.current_model();
         let memories = self.store.list_memories().unwrap_or_default();
-        let request = relay_engine::agent::prepare_request(
+        // Phase A: the workspace root is the process working directory.
+        let workspace = relay_core::Workspace::from_current_dir();
+        let request = relay_engine::agent::prepare_request_in(
             &self.settings,
             &model,
             &self.messages,
             &self.chat.presets,
             &memories,
+            workspace.as_ref(),
         );
         tracing::debug!(
             mode = ?self.settings.agent_mode,
@@ -1205,7 +1208,7 @@ impl RelayApp {
         let started = match streaming::start(
             &self.runtime,
             request,
-            streaming::AgentOptions::from_settings(&self.settings),
+            streaming::AgentOptions::from_settings(&self.settings).with_workspace(workspace),
         ) {
             Ok(started) => started,
             Err(error) => {

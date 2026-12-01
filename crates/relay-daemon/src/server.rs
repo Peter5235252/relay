@@ -1010,11 +1010,20 @@ impl Daemon {
         let messages = self.store.messages(&conversation.id).map_err(map_store)?;
         let presets = self.store.presets().map_err(map_store)?;
         let memories = self.store.list_memories().map_err(map_store)?;
-        let request = agent::prepare_request(settings, model, &messages, &presets, &memories);
+        // Phase A: the workspace root is the process working directory.
+        let workspace = relay_core::Workspace::from_current_dir();
+        let request = agent::prepare_request_in(
+            settings,
+            model,
+            &messages,
+            &presets,
+            &memories,
+            workspace.as_ref(),
+        );
         let started = streaming::start(
             &self.runtime,
             request,
-            streaming::AgentOptions::from_settings(settings),
+            streaming::AgentOptions::from_settings(settings).with_workspace(workspace),
         )
         .map_err(|error| RpcError::internal(format!("could not start the request: {error}")))?;
 

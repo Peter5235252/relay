@@ -6,8 +6,8 @@
 //! what the GPUI task awaits.
 
 use relay_core::{
-    AgentMode, ModelSelection, Provider, RequestMessage, Role, ToolApproval, ToolCall, find_model,
-    should_auto_approve,
+    AgentMode, ModelSelection, Provider, RequestMessage, Role, ToolApproval, ToolCall, Workspace,
+    find_model, should_auto_approve,
 };
 use relay_providers::{ChatRequest, ProviderClient, StreamEvent};
 use smol::channel::{Receiver, unbounded};
@@ -192,9 +192,17 @@ async fn pump<R: AsyncRead + Unpin>(mut r: R, cap: Arc<Mutex<Capture>>) {
 }
 
 /// Run a shell command with timeout, cancellation and bounded output capture.
-async fn run_shell_command(cmd: &str, timeout: Duration, cancel: &CancellationToken) -> String {
+async fn run_shell_command(
+    cmd: &str,
+    timeout: Duration,
+    cancel: &CancellationToken,
+    workspace: Option<&Workspace>,
+) -> String {
     let mut command =
         tokio::process::Command::from(relay_core::shell_command(&relay_core::default_shell(), cmd));
+    if let Some(ws) = workspace {
+        command.current_dir(ws.root());
+    }
     command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
@@ -255,7 +263,12 @@ async fn run_shell_command(cmd: &str, timeout: Duration, cancel: &CancellationTo
     }
 }
 
-async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationToken) -> String {
+async fn run_local_tool(
+    call: &ToolCall,
+    mode: AgentMode,
+    cancel: &CancellationToken,
+    workspace: Option<&Workspace>,
+) -> String {
     // Strict Plan mode: read-only for local fs/commands.
     if mode == AgentMode::Plan
         && !matches!(
@@ -276,6 +289,9 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
             if path.is_empty() {
                 return "error: missing path".to_owned();
             }
+            let resolved = crate::fs_tools::resolve_in(workspace, path);
+            let path = resolved.to_string_lossy();
+            let path = path.as_ref();
             if let Err(e) = crate::fs_tools::check_symlink_escape(path) {
                 return e;
             }
@@ -295,6 +311,9 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
                 .unwrap_or(".")
                 .trim();
             let path = if path.is_empty() { "." } else { path };
+            let resolved = crate::fs_tools::resolve_in(workspace, path);
+            let path = resolved.to_string_lossy();
+            let path = path.as_ref();
             if let Err(e) = crate::fs_tools::check_symlink_escape(path) {
                 return e;
             }
@@ -327,7 +346,7 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
                 .map(|n| n.clamp(MIN_COMMAND_TIMEOUT_SECS, MAX_COMMAND_TIMEOUT_SECS))
                 .map(Duration::from_secs)
                 .unwrap_or(DEFAULT_COMMAND_TIMEOUT);
-            run_shell_command(cmd, timeout, cancel).await
+            run_shell_command(cmd, timeout, cancel, workspace).await
         }
         "write_file" => {
             if mode == AgentMode::Plan {
@@ -347,7 +366,11 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
                 .get("content")
                 .and_then(|v| v.as_str())
                 .unwrap_or("");
-            match std::fs::write(path, content) {
+            let target = crate::fs_tools::resolve_in(workspace, path);
+            if let Err(e) = crate::fs_tools::check_symlink_escape(&target.to_string_lossy()) {
+                return e;
+            }
+            match std::fs::write(&target, content) {
                 Ok(_) => "written".to_owned(),
                 Err(e) => format!("error: {e}"),
             }
@@ -356,17 +379,18 @@ async fn run_local_tool(call: &ToolCall, mode: AgentMode, cancel: &CancellationT
             if mode == AgentMode::Plan {
                 return "error: edit_file not allowed in Plan mode".to_owned();
             }
-            crate::fs_tools::run_edit_file(&call.arguments)
+            crate::fs_tools::run_edit_file_in(&call.arguments, workspace)
         }
         "grep" | "glob" => {
             let args = call.arguments.clone();
             let is_grep = call.name == "grep";
             let token = cancel.clone();
+            let ws = workspace.cloned();
             tokio::task::spawn_blocking(move || {
                 if is_grep {
-                    crate::fs_tools::run_grep(&args, &token)
+                    crate::fs_tools::run_grep_in(&args, &token, ws.as_ref())
                 } else {
-                    crate::fs_tools::run_glob(&args, &token)
+                    crate::fs_tools::run_glob_in(&args, &token, ws.as_ref())
                 }
             })
             .await
@@ -563,9 +587,10 @@ async fn run_tool(
     mode: AgentMode,
     delegate_ctx: &DelegateContext,
     cancel: &CancellationToken,
+    workspace: Option<&Workspace>,
 ) -> String {
     truncate_output(
-        &run_tool_inner(client, call, mode, delegate_ctx, cancel).await,
+        &run_tool_inner(client, call, mode, delegate_ctx, cancel, workspace).await,
         MAX_TOOL_OUTPUT_BYTES,
     )
 }
@@ -576,6 +601,7 @@ async fn run_tool_inner(
     mode: AgentMode,
     delegate_ctx: &DelegateContext,
     cancel: &CancellationToken,
+    workspace: Option<&Workspace>,
 ) -> String {
     if call.name.starts_with("mcp__") {
         if let Some(out) = crate::mcp::global_call(&call.name, call.arguments.clone()) {
@@ -589,7 +615,7 @@ async fn run_tool_inner(
         }
         return run_delegate(client, call, delegate_ctx, cancel).await;
     }
-    run_local_tool(call, mode, cancel).await
+    run_local_tool(call, mode, cancel, workspace).await
 }
 
 /// Everything the agent loop needs besides the request itself.
@@ -600,6 +626,10 @@ pub struct AgentOptions {
     pub delegate_ctx: DelegateContext,
     /// Maximum model turns per request. Clamped to the settings range.
     pub max_iterations: u32,
+    /// Workspace root: relative tool paths resolve against it, commands run
+    /// in it, and paths outside it are never auto-approved (except under
+    /// `ToolApproval::All`). `None` keeps the process working directory.
+    pub workspace: Option<Workspace>,
 }
 
 impl AgentOptions {
@@ -609,7 +639,14 @@ impl AgentOptions {
             approval: settings.tool_approval,
             delegate_ctx: DelegateContext::from_settings(settings),
             max_iterations: settings.max_agent_iterations,
+            workspace: None,
         }
+    }
+
+    /// Use `workspace` as the root for tool paths and commands.
+    pub fn with_workspace(mut self, workspace: Option<Workspace>) -> Self {
+        self.workspace = workspace;
+        self
     }
 }
 
@@ -714,6 +751,7 @@ async fn run_agent_loop<P: TurnProvider>(
         approval,
         delegate_ctx,
         max_iterations,
+        workspace,
     } = options;
     let max_iters = max_iterations.clamp(
         relay_core::MIN_AGENT_ITERATIONS,
@@ -836,10 +874,16 @@ async fn run_agent_loop<P: TurnProvider>(
                 cancelled = true;
                 "error: cancelled".to_owned()
             } else {
-                let mut allowed = should_auto_approve(mode, approval, &call.name, &call.arguments);
+                let mut allowed = should_auto_approve(
+                    mode,
+                    approval,
+                    &call.name,
+                    &call.arguments,
+                    workspace.as_ref(),
+                );
                 if !allowed {
                     let (tx, rx) = oneshot::channel();
-                    let preview = crate::fs_tools::approval_preview(call);
+                    let preview = crate::fs_tools::approval_preview(call, workspace.as_ref());
                     let _ = approval_tx
                         .send(ApprovalRequest {
                             call: call.clone(),
@@ -860,7 +904,15 @@ async fn run_agent_loop<P: TurnProvider>(
                 if cancelled {
                     "error: cancelled".to_owned()
                 } else if allowed {
-                    let o = run_tool(&tool_client, call, mode, &delegate_ctx, &token).await;
+                    let o = run_tool(
+                        &tool_client,
+                        call,
+                        mode,
+                        &delegate_ctx,
+                        &token,
+                        workspace.as_ref(),
+                    )
+                    .await;
                     tracing::debug!(
                         tool = %call.name,
                         preview = %o.chars().take(120).collect::<String>(),
@@ -945,6 +997,7 @@ mod tests {
             &call("read_file", serde_json::json!({"path": path})),
             AgentMode::Plan,
             &tok,
+            None,
         )
         .await;
         assert_eq!(full, "l1\nl2\nl3\nl4\nl5\n");
@@ -955,6 +1008,7 @@ mod tests {
             ),
             AgentMode::Plan,
             &tok,
+            None,
         )
         .await;
         assert_eq!(r, "[lines 2-3 of 5]\nl2\nl3\n");
@@ -962,6 +1016,7 @@ mod tests {
             &call("read_file", serde_json::json!({"path": path, "offset": 4})),
             AgentMode::Plan,
             &tok,
+            None,
         )
         .await;
         assert_eq!(r, "[lines 4-5 of 5]\nl4\nl5\n");
@@ -969,6 +1024,7 @@ mod tests {
             &call("read_file", serde_json::json!({"path": path, "offset": 99})),
             AgentMode::Plan,
             &tok,
+            None,
         )
         .await;
         assert!(r.contains("no lines in range") && r.contains("5 lines"));
@@ -985,6 +1041,7 @@ mod tests {
             &call("run_command", serde_json::json!({"command": "echo hi"})),
             AgentMode::Plan,
             &CancellationToken::new(),
+            None,
         ));
         assert!(r.starts_with("error:"));
     }
@@ -996,6 +1053,7 @@ mod tests {
             "echo hi",
             Duration::from_secs(10),
             &CancellationToken::new(),
+            None,
         )
         .await;
         assert!(r.contains("stdout:\nhi"), "{r}");
@@ -1012,6 +1070,7 @@ mod tests {
             ),
             AgentMode::Build,
             &CancellationToken::new(),
+            None,
         )
         .await;
         assert!(r.contains("timed out after 1s"), "{r}");
@@ -1029,7 +1088,7 @@ mod tests {
             t2.cancel();
         });
         let start = std::time::Instant::now();
-        let r = run_shell_command("sleep 5", Duration::from_secs(60), &tok).await;
+        let r = run_shell_command("sleep 5", Duration::from_secs(60), &tok, None).await;
         assert!(r.contains("command cancelled"), "{r}");
         assert!(start.elapsed() < Duration::from_secs(4));
     }
@@ -1041,6 +1100,7 @@ mod tests {
             "head -c 5000000 /dev/zero | tr '\\0' 'x'",
             Duration::from_secs(30),
             &CancellationToken::new(),
+            None,
         )
         .await;
         assert!(r.contains("truncated"), "{}", &r[..200.min(r.len())]);
@@ -1128,6 +1188,7 @@ mod tests {
                 local_model: String::new(),
             },
             max_iterations: max,
+            workspace: None,
         }
     }
 
@@ -1334,7 +1395,7 @@ mod tests {
         let tok = CancellationToken::new();
         async fn run(name: &str, p: &std::path::Path, tok: &CancellationToken) -> String {
             let c = call(name, serde_json::json!({"path": p.to_str().unwrap()}));
-            run_local_tool(&c, AgentMode::Plan, tok).await
+            run_local_tool(&c, AgentMode::Plan, tok, None).await
         }
         let r = run("read_file", &link_file, &tok).await;
         assert!(r.contains("resolves to a protected location"), "{r}");
@@ -1357,6 +1418,7 @@ mod tests {
             ),
             AgentMode::Plan,
             &tok,
+            None,
         )
         .await;
         assert!(r.contains("f.txt:1: needle"), "{r}");
@@ -1367,6 +1429,7 @@ mod tests {
             ),
             AgentMode::Plan,
             &tok,
+            None,
         )
         .await;
         assert_eq!(r, "f.txt");
@@ -1377,6 +1440,7 @@ mod tests {
             ),
             AgentMode::Plan,
             &tok,
+            None,
         )
         .await;
         assert!(r.starts_with("error:") && r.contains("Plan mode"), "{r}");
@@ -1667,5 +1731,206 @@ mod tests {
             .collect();
         assert_eq!(flags, [false, true]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // MARK: workspace root
+
+    fn workspace_dir() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::Builder::new()
+            .prefix("relay-ws")
+            .tempdir()
+            .unwrap();
+        let ws = Workspace::new(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    async fn local(name: &str, args: serde_json::Value, mode: AgentMode, ws: &Workspace) -> String {
+        run_local_tool(&call(name, args), mode, &CancellationToken::new(), Some(ws)).await
+    }
+
+    #[tokio::test]
+    async fn relative_paths_resolve_against_the_root() {
+        let (_dir, ws) = workspace_dir();
+        std::fs::write(ws.root().join("f.txt"), "hello").unwrap();
+        std::fs::create_dir(ws.root().join("sub")).unwrap();
+        std::fs::write(ws.root().join("sub/g.txt"), "x").unwrap();
+        let r = local(
+            "read_file",
+            serde_json::json!({"path": "f.txt"}),
+            AgentMode::Plan,
+            &ws,
+        )
+        .await;
+        assert_eq!(r, "hello");
+        let r = local(
+            "read_file",
+            serde_json::json!({"path": "f.txt", "offset": 1, "limit": 1}),
+            AgentMode::Plan,
+            &ws,
+        )
+        .await;
+        assert!(r.contains("hello"), "{r}");
+        let r = local("list_dir", serde_json::json!({}), AgentMode::Plan, &ws).await;
+        assert!(
+            r.lines().any(|l| l == "f.txt") && r.lines().any(|l| l == "sub"),
+            "{r}"
+        );
+        let r = local(
+            "list_dir",
+            serde_json::json!({"path": "sub"}),
+            AgentMode::Plan,
+            &ws,
+        )
+        .await;
+        assert_eq!(r, "g.txt");
+        // Absolute paths stay absolute.
+        let abs = ws.root().join("f.txt");
+        let r = local(
+            "read_file",
+            serde_json::json!({"path": abs.to_str().unwrap()}),
+            AgentMode::Plan,
+            &ws,
+        )
+        .await;
+        assert_eq!(r, "hello");
+        // write_file / edit_file resolve against the root too.
+        let r = local(
+            "write_file",
+            serde_json::json!({"path": "new.txt", "content": "abc"}),
+            AgentMode::Build,
+            &ws,
+        )
+        .await;
+        assert_eq!(r, "written");
+        assert_eq!(
+            std::fs::read_to_string(ws.root().join("new.txt")).unwrap(),
+            "abc"
+        );
+        let r = local(
+            "edit_file",
+            serde_json::json!({"path": "new.txt", "old_string": "b", "new_string": "B"}),
+            AgentMode::Build,
+            &ws,
+        )
+        .await;
+        assert!(r.starts_with("edited"), "{r}");
+        assert_eq!(
+            std::fs::read_to_string(ws.root().join("new.txt")).unwrap(),
+            "aBc"
+        );
+    }
+
+    #[tokio::test]
+    async fn grep_and_glob_default_to_the_root() {
+        let (_dir, ws) = workspace_dir();
+        std::fs::create_dir(ws.root().join("sub")).unwrap();
+        std::fs::write(ws.root().join("a.txt"), "needle\n").unwrap();
+        std::fs::write(ws.root().join("sub/b.txt"), "needle\n").unwrap();
+        let out = local(
+            "grep",
+            serde_json::json!({"pattern": "needle"}),
+            AgentMode::Plan,
+            &ws,
+        )
+        .await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert!(lines.contains(&"a.txt:1: needle"), "{out}");
+        assert!(lines.contains(&"sub/b.txt:1: needle"), "{out}");
+        let out = local(
+            "glob",
+            serde_json::json!({"pattern": "**/*.txt"}),
+            AgentMode::Plan,
+            &ws,
+        )
+        .await;
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines, ["a.txt", "sub/b.txt"], "{out}");
+        // A relative `path` is also relative to the root.
+        let out = local(
+            "grep",
+            serde_json::json!({"pattern": "needle", "path": "sub"}),
+            AgentMode::Plan,
+            &ws,
+        )
+        .await;
+        assert_eq!(out.trim(), "sub/b.txt:1: needle");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_runs_in_the_root() {
+        let (_dir, ws) = workspace_dir();
+        let out = local(
+            "run_command",
+            serde_json::json!({"command": "pwd"}),
+            AgentMode::Build,
+            &ws,
+        )
+        .await;
+        let got = out.lines().nth(2).unwrap_or("").to_owned();
+        assert_eq!(std::fs::canonicalize(&got).unwrap(), ws.root(), "{out}");
+        // Without a workspace the process cwd is used.
+        let out = run_local_tool(
+            &call("run_command", serde_json::json!({"command": "pwd"})),
+            AgentMode::Build,
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        let got = out.lines().nth(2).unwrap_or("").to_owned();
+        assert_eq!(
+            std::fs::canonicalize(&got).unwrap(),
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn writes_through_symlinks_to_protected_targets_are_refused() {
+        let (_dir, ws) = workspace_dir();
+        let other = tempfile::Builder::new()
+            .prefix("relay-out")
+            .tempdir()
+            .unwrap();
+        let ssh = other.path().join(".ssh");
+        std::fs::create_dir(&ssh).unwrap();
+        std::fs::write(ssh.join("id_rsa"), "secret").unwrap();
+        std::os::unix::fs::symlink(ssh.join("id_rsa"), ws.root().join("innocent")).unwrap();
+        std::os::unix::fs::symlink(&ssh, ws.root().join("dir")).unwrap();
+        for path in ["innocent", "dir/new_key"] {
+            let r = local(
+                "write_file",
+                serde_json::json!({"path": path, "content": "pwned"}),
+                AgentMode::Build,
+                &ws,
+            )
+            .await;
+            assert!(
+                r.contains("resolves to a protected location"),
+                "{path}: {r}"
+            );
+        }
+        let r = local(
+            "edit_file",
+            serde_json::json!({"path": "innocent", "old_string": "secret", "new_string": "pwned"}),
+            AgentMode::Build,
+            &ws,
+        )
+        .await;
+        assert!(r.contains("resolves to a protected location"), "{r}");
+        assert_eq!(
+            std::fs::read_to_string(ssh.join("id_rsa")).unwrap(),
+            "secret"
+        );
+        assert!(!ssh.join("new_key").exists());
+    }
+
+    #[test]
+    fn agent_options_carry_the_workspace() {
+        let (_dir, ws) = workspace_dir();
+        let o = opts(AgentMode::Build, ToolApproval::None, 3);
+        assert!(o.workspace.is_none());
+        let o = o.with_workspace(Some(ws.clone()));
+        assert_eq!(o.workspace.as_ref(), Some(&ws));
     }
 }

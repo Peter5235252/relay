@@ -226,6 +226,25 @@ const GIT_BRANCH_DENIED: &[&str] = &[
     "-u",
 ];
 
+/// Does a command argument look like a path that can leave the working
+/// directory: absolute (`/x`, `C:\x`, `\\server`), home-relative (`~`), or
+/// containing a `..` component? Also checks the value of `--flag=value`.
+fn arg_leaves_workspace(arg: &str) -> bool {
+    let strip = |s: &str| s.trim_matches(|c| c == '\'' || c == '"').to_owned();
+    let mut candidates = vec![strip(arg)];
+    if let Some((_, value)) = arg.split_once('=') {
+        candidates.push(strip(value));
+    }
+    candidates.iter().any(|a| {
+        let bytes = a.as_bytes();
+        a.starts_with('/')
+            || a.starts_with('\\')
+            || a.starts_with('~')
+            || (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+            || a.split(['/', '\\']).any(|part| part == "..")
+    })
+}
+
 /// Heuristic: is a shell command read-only enough to auto-approve?
 ///
 /// Deliberately strict: no shell metacharacters (chaining, pipes, redirects,
@@ -244,6 +263,9 @@ pub fn is_command_nondestructive(cmd: &str) -> bool {
     let words: Vec<&str> = c.split_whitespace().collect();
     let first = words[0].to_lowercase();
     let args = &words[1..];
+    if args.iter().any(|a| arg_leaves_workspace(a)) {
+        return false;
+    }
     match first.as_str() {
         "find" => !args
             .iter()
@@ -332,15 +354,24 @@ pub fn is_sensitive_path(path: &str) -> bool {
 ///
 /// `fetch_url` is never auto-approved (except by `ToolApproval::All`) because
 /// the URL can carry exfiltrated data. Callers must prompt when this is false.
+///
+/// With a `workspace`, a filesystem call whose path resolves outside the root
+/// is never auto-approved in Plan mode or under `None`/`NonDestructive`;
+/// under `ToolApproval::All` reads are approved even when outside (sensitive
+/// paths still prompt).
 pub fn should_auto_approve(
     mode: AgentMode,
     policy: ToolApproval,
     name: &str,
     args: &serde_json::Value,
+    workspace: Option<&crate::Workspace>,
 ) -> bool {
+    // `ToolApproval::All` means all, in Plan mode too.
+    let inside =
+        |path: &str| policy == ToolApproval::All || workspace.is_none_or(|ws| ws.contains(path));
     let path_ok = || {
         let path = args.get("path").and_then(|v| v.as_str()).unwrap_or("");
-        !is_sensitive_path(path)
+        !is_sensitive_path(path) && (path.trim().is_empty() || inside(path.trim()))
     };
     // grep/glob search a directory tree; `path` defaults to ".". The walk
     // itself also skips sensitive entries, but an explicitly sensitive root
@@ -352,7 +383,7 @@ pub fn should_auto_approve(
             .map(str::trim)
             .filter(|p| !p.is_empty())
             .unwrap_or(".");
-        !is_sensitive_path(path)
+        !is_sensitive_path(path) && inside(path)
     };
     match mode {
         AgentMode::Plan => match name {
@@ -421,6 +452,19 @@ mod tests {
             "cargo --version x",
             "rm x",
             "curl http://x",
+            "cat /etc/hosts",
+            "ls /",
+            "ls ~",
+            "ls ~/x",
+            "cat ../secret",
+            "ls src/../..",
+            "ls ..\\x",
+            "cat C:\\Users\\u\\x",
+            "cat c:/x",
+            "cat \\\\server\\share\\x",
+            "grep -r foo '/etc'",
+            "grep --file=/etc/passwd x",
+            "find /tmp -name x",
         ];
         for c in deny {
             assert!(!is_command_nondestructive(c), "should deny: {c:?}");
@@ -514,17 +558,20 @@ mod tests {
                 (AgentMode::Plan, ToolApproval::None),
                 (AgentMode::Build, ToolApproval::NonDestructive),
             ] {
-                assert!(should_auto_approve(mode, policy, tool, &ok), "{tool} ok");
                 assert!(
-                    should_auto_approve(mode, policy, tool, &none),
+                    should_auto_approve(mode, policy, tool, &ok, None),
+                    "{tool} ok"
+                );
+                assert!(
+                    should_auto_approve(mode, policy, tool, &none, None),
                     "{tool} default path"
                 );
                 assert!(
-                    should_auto_approve(mode, policy, tool, &empty),
+                    should_auto_approve(mode, policy, tool, &empty, None),
                     "{tool} empty path"
                 );
                 assert!(
-                    !should_auto_approve(mode, policy, tool, &bad),
+                    !should_auto_approve(mode, policy, tool, &bad, None),
                     "{tool} sensitive"
                 );
             }
@@ -532,7 +579,8 @@ mod tests {
                 AgentMode::Build,
                 ToolApproval::None,
                 tool,
-                &ok
+                &ok,
+                None
             ));
         }
         let edit = json!({"path": "a.txt", "old_string": "a", "new_string": "b"});
@@ -541,26 +589,30 @@ mod tests {
                 AgentMode::Build,
                 policy,
                 "edit_file",
-                &edit
+                &edit,
+                None
             ));
             assert!(!should_auto_approve(
                 AgentMode::Build,
                 policy,
                 "write_file",
-                &edit
+                &edit,
+                None
             ));
         }
         assert!(!should_auto_approve(
             AgentMode::Plan,
             ToolApproval::All,
             "edit_file",
-            &edit
+            &edit,
+            None
         ));
         assert!(should_auto_approve(
             AgentMode::Build,
             ToolApproval::All,
             "edit_file",
-            &edit
+            &edit,
+            None
         ));
     }
 
@@ -574,57 +626,159 @@ mod tests {
                 mode,
                 ToolApproval::NonDestructive,
                 "fetch_url",
-                &url
+                &url,
+                None
             ));
             assert!(!should_auto_approve(
                 mode,
                 ToolApproval::None,
                 "fetch_url",
-                &url
+                &url,
+                None
             ));
         }
         assert!(should_auto_approve(
             AgentMode::Build,
             ToolApproval::All,
             "fetch_url",
-            &url
+            &url,
+            None
         ));
         assert!(should_auto_approve(
             AgentMode::Plan,
             ToolApproval::None,
             "read_file",
-            &ok
+            &ok,
+            None
         ));
         assert!(!should_auto_approve(
             AgentMode::Plan,
             ToolApproval::None,
             "read_file",
-            &bad
+            &bad,
+            None
         ));
         assert!(should_auto_approve(
             AgentMode::Build,
             ToolApproval::NonDestructive,
             "list_dir",
-            &ok
+            &ok,
+            None
         ));
         assert!(!should_auto_approve(
             AgentMode::Build,
             ToolApproval::NonDestructive,
             "list_dir",
-            &bad
+            &bad,
+            None
         ));
         assert!(should_auto_approve(
             AgentMode::Build,
             ToolApproval::NonDestructive,
             "run_command",
-            &json!({"command": "git status"})
+            &json!({"command": "git status"}),
+            None
         ));
         assert!(!should_auto_approve(
             AgentMode::Build,
             ToolApproval::NonDestructive,
             "run_command",
-            &json!({"command": "ls; rm x"})
+            &json!({"command": "ls; rm x"}),
+            None
         ));
+    }
+
+    fn test_ws() -> (tempfile::TempDir, crate::Workspace) {
+        let dir = tempfile::Builder::new()
+            .prefix("relay-ap")
+            .tempdir()
+            .unwrap();
+        let ws = crate::Workspace::new(dir.path()).unwrap();
+        (dir, ws)
+    }
+
+    #[test]
+    fn out_of_root_paths_need_approval_except_under_all() {
+        let (dir, ws) = test_ws();
+        let outside = dir.path().parent().unwrap().to_str().unwrap().to_owned();
+        let inside_args = json!({"path": "src/main.rs"});
+        let abs_args = json!({"path": outside});
+        let dotdot_args = json!({"path": "sub/../../x"});
+        let ws = Some(&ws);
+        for tool in ["read_file", "list_dir", "grep", "glob"] {
+            // In-root behavior is unchanged.
+            assert!(should_auto_approve(
+                AgentMode::Plan,
+                ToolApproval::None,
+                tool,
+                &inside_args,
+                ws
+            ));
+            assert!(should_auto_approve(
+                AgentMode::Build,
+                ToolApproval::NonDestructive,
+                tool,
+                &inside_args,
+                ws
+            ));
+            for args in [&abs_args, &dotdot_args] {
+                assert!(!should_auto_approve(
+                    AgentMode::Plan,
+                    ToolApproval::None,
+                    tool,
+                    args,
+                    ws
+                ));
+                for policy in [ToolApproval::None, ToolApproval::NonDestructive] {
+                    assert!(
+                        !should_auto_approve(AgentMode::Build, policy, tool, args, ws),
+                        "{tool} {args}"
+                    );
+                }
+                assert!(should_auto_approve(
+                    AgentMode::Build,
+                    ToolApproval::All,
+                    tool,
+                    args,
+                    ws
+                ));
+                // Plan + All approves out-of-root reads, unless the path is
+                // sensitive on its own (`..` always is).
+                assert_eq!(
+                    should_auto_approve(AgentMode::Plan, ToolApproval::All, tool, args, ws),
+                    !is_sensitive_path(args["path"].as_str().unwrap()),
+                    "{tool} {args}"
+                );
+                // Without a workspace nothing changes.
+                assert!(
+                    should_auto_approve(
+                        AgentMode::Build,
+                        ToolApproval::NonDestructive,
+                        tool,
+                        &abs_args,
+                        None
+                    ) || is_sensitive_path(abs_args["path"].as_str().unwrap())
+                );
+            }
+        }
+        for tool in ["write_file", "edit_file"] {
+            for policy in [ToolApproval::None, ToolApproval::NonDestructive] {
+                assert!(!should_auto_approve(
+                    AgentMode::Build,
+                    policy,
+                    tool,
+                    &abs_args,
+                    ws
+                ));
+            }
+            assert!(should_auto_approve(
+                AgentMode::Build,
+                ToolApproval::All,
+                tool,
+                &abs_args,
+                ws
+            ));
+        }
     }
 }
 

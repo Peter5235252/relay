@@ -891,17 +891,20 @@ async fn stream_assistant(
         .store
         .list_memories()
         .map_err(|error| error.to_string())?;
-    let request = agent::prepare_request(
+    // Phase A: the workspace root is the process working directory.
+    let workspace = relay_core::Workspace::from_current_dir();
+    let request = agent::prepare_request_in(
         ctx.settings(),
         model,
         &session.messages,
         &presets,
         &memories,
+        workspace.as_ref(),
     );
     let started = streaming::start(
         &ctx.runtime,
         request,
-        streaming::AgentOptions::from_settings(ctx.settings()),
+        streaming::AgentOptions::from_settings(ctx.settings()).with_workspace(workspace.clone()),
     )
     .map_err(|error| format!("could not start the request: {error}"))?;
 
@@ -997,7 +1000,7 @@ async fn stream_assistant(
                         live.break_line();
                         let verdict = if cancelled {
                             Verdict::Deny
-                        } else if ctx.allowances.allows(&request.call) {
+                        } else if ctx.allowances.allows(&request.call, workspace.as_ref()) {
                             eprintln!(
                                 "{}",
                                 output::err::dim(&format!(
@@ -1008,9 +1011,14 @@ async fn stream_assistant(
                             Verdict::Allow
                         } else {
                             let verdict =
-                                ask_approval(&request.call, request.preview.as_deref()).await;
+                                ask_approval(
+                                &request.call,
+                                request.preview.as_deref(),
+                                workspace.as_ref(),
+                            )
+                            .await;
                             if verdict == Verdict::AllowAlways
-                                && let Some(scope) = crate::approvals::scope_for(&request.call)
+                                && let Some(scope) = crate::approvals::scope_for(&request.call, workspace.as_ref())
                             {
                                 ctx.allowances.grant(scope);
                             }
@@ -1133,9 +1141,19 @@ enum Verdict {
 }
 
 /// Ask whether a tool may run. Ctrl-C denies it and cancels the turn.
-async fn ask_approval(call: &relay_core::ToolCall, preview: Option<&str>) -> Verdict {
+async fn ask_approval(
+    call: &relay_core::ToolCall,
+    preview: Option<&str>,
+    workspace: Option<&relay_core::Workspace>,
+) -> Verdict {
     eprintln!();
     eprintln!("Tool approval required: {}", call.name);
+    if relay_core::touches_outside_root(call, workspace) {
+        eprintln!(
+            "{}",
+            output::err::dim("this path is outside the workspace root")
+        );
+    }
     eprintln!(
         "{}",
         serde_json::to_string_pretty(&call.arguments)
@@ -1152,7 +1170,7 @@ async fn ask_approval(call: &relay_core::ToolCall, preview: Option<&str>) -> Ver
         eprintln!("Denied: no interactive terminal. Use --approval non-destructive or all.");
         return Verdict::Deny;
     }
-    let scope = crate::approvals::scope_for(call);
+    let scope = crate::approvals::scope_for(call, workspace);
     if let Some(scope) = &scope {
         eprintln!(
             "{}",

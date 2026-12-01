@@ -75,6 +75,14 @@ pub fn context_window(settings: &AppSettings, model: &ModelSelection) -> u32 {
     }
 }
 
+/// The system-prompt line describing the workspace root.
+fn workspace_prompt(workspace: &relay_core::Workspace) -> String {
+    format!(
+        "\n\nWorkspace root: {}. Relative paths resolve there, and commands run there; paths outside it need user approval.",
+        workspace.root().display()
+    )
+}
+
 /// Build the complete provider request for one turn.
 ///
 /// `messages` is canonical history (including the just-saved user message).
@@ -86,6 +94,19 @@ pub fn prepare_request(
     messages: &[ChatMessage],
     presets: &[PersonalityPreset],
     memories: &[(String, String)],
+) -> ChatRequest {
+    prepare_request_in(settings, model, messages, presets, memories, None)
+}
+
+/// Like [`prepare_request`], and tells the model about the workspace root
+/// when there is one.
+pub fn prepare_request_in(
+    settings: &AppSettings,
+    model: &ModelSelection,
+    messages: &[ChatMessage],
+    presets: &[PersonalityPreset],
+    memories: &[(String, String)],
+    workspace: Option<&relay_core::Workspace>,
 ) -> ChatRequest {
     let reasoning = effective_reasoning(settings, model);
     let tools = tools_for(settings);
@@ -119,6 +140,9 @@ pub fn prepare_request(
         .unwrap_or_else(|| relay_core::BASE_SYSTEM_PROMPT.to_owned());
     system.push_str("\n\n");
     system.push_str(relay_core::shell_instructions());
+    if let Some(ws) = workspace {
+        system.push_str(&workspace_prompt(ws));
+    }
     if model.is_local() {
         system.push_str("\n\nLocal model tool-use rules: Use the provided function/tool calls exactly as specified—do not invent tool call syntax in plain text. Before claiming a file was created/changed, ensure a write tool call succeeded; before claiming contents, ensure read/list tool results show them. For Desktop on localized systems (e.g. Hungarian 'Asztal'), locate it via the home directory reported by the platform (run `echo $HOME` in a POSIX shell or `echo $env:USERPROFILE` in PowerShell, then list_dir) rather than guessing paths. If unsure, inspect first, then act, then verify with a tool.");
     }
@@ -147,6 +171,7 @@ pub fn prepare_request(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use relay_core::{ChatMessage, ReasoningEffort};
@@ -208,5 +233,24 @@ mod tests {
         assert!(prompt.contains("likes tea"));
         assert_eq!(request.reasoning, settings.reasoning);
         assert!(request.reasoning != ReasoningEffort::Max);
+    }
+
+    #[test]
+    fn prompt_mentions_workspace_root_only_when_set() {
+        let settings = AppSettings::default();
+        let dir = tempfile::tempdir().unwrap();
+        let ws = relay_core::Workspace::new(dir.path()).unwrap();
+        let msgs = [ChatMessage::user("hi")];
+        let with = prepare_request_in(&settings, &model(), &msgs, &[], &[], Some(&ws));
+        let prompt = with.system_prompt().unwrap_or_default();
+        assert!(prompt.contains("Workspace root:"));
+        assert!(prompt.contains(&ws.root().display().to_string()));
+        let without = prepare_request(&settings, &model(), &msgs, &[], &[]);
+        assert!(
+            !without
+                .system_prompt()
+                .unwrap_or_default()
+                .contains("Workspace root")
+        );
     }
 }

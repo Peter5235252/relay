@@ -33,6 +33,7 @@ mod prompt;
 mod settings;
 mod tool;
 mod usage;
+mod workspace;
 
 pub use content::{ChatMessage, ContentBlock, ImageAttachment, Role};
 pub use conversation::ConversationSummary;
@@ -61,6 +62,7 @@ pub use usage::{
     CostEstimate, LongContextPricing, Pricing, TokenRates, Usage, format_tokens,
     format_tokens_exact,
 };
+pub use workspace::{Workspace, canonicalize_lenient, is_within_root, touches_outside_root};
 
 /// Crate version, useful for the About panel and diagnostics.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

@@ -13,10 +13,12 @@
 //! `glob` the default root `.` counts as the path) never gets or uses an
 //! allowance: it cannot be remembered, and an allowance granted for the same
 //! tool on a normal path does not cover it, so the user is always prompted.
+//! The same holds for a call that touches a path outside the workspace root
+//! ([`relay_core::touches_outside_root`]).
 
 use std::collections::BTreeSet;
 
-use relay_core::ToolCall;
+use relay_core::{ToolCall, Workspace, touches_outside_root};
 
 /// What one "always allow" answer covers.
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord, Debug)]
@@ -44,8 +46,8 @@ impl Scope {
 
 /// The scope an "always allow" answer to `call` would grant, or `None` when
 /// the call lacks the argument that scopes it (so it cannot be remembered).
-pub fn scope_for(call: &ToolCall) -> Option<Scope> {
-    if touches_sensitive_path(call) {
+pub fn scope_for(call: &ToolCall, workspace: Option<&Workspace>) -> Option<Scope> {
+    if touches_sensitive_path(call) || touches_outside_root(call, workspace) {
         return None;
     }
     let argument = |key: &str| {
@@ -106,8 +108,8 @@ pub struct SessionAllowances {
 
 impl SessionAllowances {
     /// Whether an earlier "always" answer covers this call.
-    pub fn allows(&self, call: &ToolCall) -> bool {
-        scope_for(call).is_some_and(|scope| self.scopes.contains(&scope))
+    pub fn allows(&self, call: &ToolCall, workspace: Option<&Workspace>) -> bool {
+        scope_for(call, workspace).is_some_and(|scope| self.scopes.contains(&scope))
     }
 
     pub fn grant(&mut self, scope: Scope) {
@@ -144,29 +146,29 @@ mod tests {
     fn run_command_matches_only_the_exact_string() {
         let mut allowances = SessionAllowances::default();
         let ls = call("run_command", json!({"command": "ls -la"}));
-        assert!(!allowances.allows(&ls));
-        allowances.grant(scope_for(&ls).expect("scope"));
-        assert!(allowances.allows(&ls));
-        assert!(!allowances.allows(&call("run_command", json!({"command": "ls -la "}))));
-        assert!(!allowances.allows(&call("run_command", json!({"command": "ls"}))));
-        assert!(!allowances.allows(&call("run_command", json!({"command": "rm -rf /"}))));
-        assert!(!allowances.allows(&call("run_command", json!({}))));
+        assert!(!allowances.allows(&ls, None));
+        allowances.grant(scope_for(&ls, None).expect("scope"));
+        assert!(allowances.allows(&ls, None));
+        assert!(!allowances.allows(&call("run_command", json!({"command": "ls -la "})), None));
+        assert!(!allowances.allows(&call("run_command", json!({"command": "ls"})), None));
+        assert!(!allowances.allows(&call("run_command", json!({"command": "rm -rf /"})), None));
+        assert!(!allowances.allows(&call("run_command", json!({})), None));
     }
 
     #[test]
     fn file_writes_match_tool_and_exact_path() {
         let mut allowances = SessionAllowances::default();
         let write = call("write_file", json!({"path": "a.txt", "content": "x"}));
-        allowances.grant(scope_for(&write).expect("scope"));
+        allowances.grant(scope_for(&write, None).expect("scope"));
         // Different content is still the same path.
-        assert!(allowances.allows(&call(
-            "write_file",
-            json!({"path": "a.txt", "content": "y"})
-        )));
-        assert!(!allowances.allows(&call("write_file", json!({"path": "b.txt"}))));
+        assert!(allowances.allows(
+            &call("write_file", json!({"path": "a.txt", "content": "y"})),
+            None
+        ));
+        assert!(!allowances.allows(&call("write_file", json!({"path": "b.txt"})), None));
         // The allowance is per tool: editing the same path still asks.
-        assert!(!allowances.allows(&call("edit_file", json!({"path": "a.txt"}))));
-        assert!(!allowances.allows(&call("write_file", json!({}))));
+        assert!(!allowances.allows(&call("edit_file", json!({"path": "a.txt"})), None));
+        assert!(!allowances.allows(&call("write_file", json!({})), None));
     }
 
     #[test]
@@ -180,20 +182,20 @@ mod tests {
             "delegate",
         ] {
             let first = call(name, json!({"query": "a"}));
-            assert!(!allowances.allows(&first));
-            allowances.grant(scope_for(&first).expect("scope"));
-            assert!(allowances.allows(&call(name, json!({"query": "b"}))));
+            assert!(!allowances.allows(&first, None));
+            allowances.grant(scope_for(&first, None).expect("scope"));
+            assert!(allowances.allows(&call(name, json!({"query": "b"})), None));
         }
-        assert!(!allowances.allows(&call("fetch_url", json!({}))));
-        assert!(!allowances.allows(&call("mcp__srv__other", json!({}))));
+        assert!(!allowances.allows(&call("fetch_url", json!({})), None));
+        assert!(!allowances.allows(&call("mcp__srv__other", json!({})), None));
     }
 
     #[test]
     fn sensitive_paths_are_never_remembered_or_covered() {
         let mut allowances = SessionAllowances::default();
         let normal = call("read_file", json!({"path": "README.md"}));
-        allowances.grant(scope_for(&normal).expect("scope"));
-        assert!(allowances.allows(&call("read_file", json!({"path": "src/main.rs"}))));
+        allowances.grant(scope_for(&normal, None).expect("scope"));
+        assert!(allowances.allows(&call("read_file", json!({"path": "src/main.rs"})), None));
         for path in [
             "~/.ssh/id_rsa",
             "/home/u/.env",
@@ -201,13 +203,13 @@ mod tests {
             "a/.aws/credentials",
         ] {
             let sensitive = call("read_file", json!({"path": path}));
-            assert!(!allowances.allows(&sensitive), "{path}");
-            assert_eq!(scope_for(&sensitive), None, "{path}");
+            assert!(!allowances.allows(&sensitive, None), "{path}");
+            assert_eq!(scope_for(&sensitive, None), None, "{path}");
         }
         let edit = call("edit_file", json!({"path": "/home/u/.ssh/config"}));
-        assert_eq!(scope_for(&edit), None);
+        assert_eq!(scope_for(&edit, None), None);
         assert_eq!(
-            scope_for(&call("write_file", json!({"path": "k.pem"}))),
+            scope_for(&call("write_file", json!({"path": "k.pem"})), None),
             None
         );
     }
@@ -217,20 +219,32 @@ mod tests {
         let mut allowances = SessionAllowances::default();
         allowances.grant(Scope::Tool("grep".to_owned()));
         allowances.grant(Scope::Tool("glob".to_owned()));
-        assert!(allowances.allows(&call("grep", json!({"pattern": "x"}))));
-        assert!(allowances.allows(&call("glob", json!({"pattern": "*", "path": "src"}))));
-        assert!(!allowances.allows(&call("grep", json!({"pattern": "x", "path": "~/.ssh"}))));
-        assert!(!allowances.allows(&call("glob", json!({"pattern": "*", "path": "../.."}))));
+        assert!(allowances.allows(&call("grep", json!({"pattern": "x"})), None));
+        assert!(allowances.allows(&call("glob", json!({"pattern": "*", "path": "src"})), None));
+        assert!(!allowances.allows(
+            &call("grep", json!({"pattern": "x", "path": "~/.ssh"})),
+            None
+        ));
+        assert!(!allowances.allows(
+            &call("glob", json!({"pattern": "*", "path": "../.."})),
+            None
+        ));
         assert_eq!(
-            scope_for(&call("grep", json!({"pattern": "x", "path": "/h/.gnupg"}))),
+            scope_for(
+                &call("grep", json!({"pattern": "x", "path": "/h/.gnupg"})),
+                None
+            ),
             None
         );
     }
 
     #[test]
     fn unscoped_calls_cannot_be_remembered() {
-        assert_eq!(scope_for(&call("run_command", json!({}))), None);
-        assert_eq!(scope_for(&call("edit_file", json!({"path": 3}))), None);
+        assert_eq!(scope_for(&call("run_command", json!({})), None), None);
+        assert_eq!(
+            scope_for(&call("edit_file", json!({"path": 3})), None),
+            None
+        );
     }
 
     #[test]
@@ -242,7 +256,7 @@ mod tests {
         assert_eq!(allowances.describe().len(), 2);
         assert_eq!(allowances.clear(), 2);
         assert!(allowances.describe().is_empty());
-        assert!(!allowances.allows(&call("grep", json!({}))));
+        assert!(!allowances.allows(&call("grep", json!({})), None));
         assert_eq!(allowances.clear(), 0);
     }
 
@@ -256,5 +270,71 @@ mod tests {
         assert_eq!(parse_answer("", true), Answer::Deny);
         assert_eq!(parse_answer("n", true), Answer::Deny);
         assert_eq!(parse_answer("ay", true), Answer::Deny);
+    }
+
+    fn workspace() -> (tempfile::TempDir, Workspace) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let ws = Workspace::new(dir.path()).expect("workspace");
+        (dir, ws)
+    }
+
+    #[test]
+    fn out_of_root_calls_are_never_remembered_or_covered() {
+        let (dir, ws) = workspace();
+        let ws = Some(&ws);
+        let outside = dir
+            .path()
+            .parent()
+            .expect("parent")
+            .to_string_lossy()
+            .into_owned();
+        let mut allowances = SessionAllowances::default();
+        allowances.grant(Scope::Tool("read_file".to_owned()));
+        allowances.grant(Scope::Tool("grep".to_owned()));
+        allowances.grant(Scope::Path {
+            tool: "write_file".to_owned(),
+            path: "x.txt".to_owned(),
+        });
+        // In-root calls keep working.
+        assert!(allowances.allows(&call("read_file", json!({"path": "src/a.rs"})), ws));
+        assert!(allowances.allows(&call("grep", json!({"pattern": "x"})), ws));
+        assert!(allowances.allows(&call("write_file", json!({"path": "x.txt"})), ws));
+        for name in [
+            "read_file",
+            "list_dir",
+            "grep",
+            "glob",
+            "write_file",
+            "edit_file",
+        ] {
+            let abs = call(name, json!({"path": outside}));
+            assert_eq!(scope_for(&abs, ws), None, "{name} absolute");
+            assert!(!allowances.allows(&abs, ws), "{name} absolute");
+            let up = call(name, json!({"path": "sub/../../x"}));
+            assert_eq!(scope_for(&up, ws), None, "{name} ..");
+            assert!(!allowances.allows(&up, ws), "{name} ..");
+        }
+        // The Scope::Path allowance is exact, but still refuses outside paths.
+        let mut outside_path = SessionAllowances::default();
+        outside_path.grant(Scope::Path {
+            tool: "write_file".to_owned(),
+            path: outside.clone(),
+        });
+        assert!(!outside_path.allows(&call("write_file", json!({"path": outside})), ws));
+        // Without a workspace, nothing is out of root.
+        assert!(scope_for(&call("read_file", json!({"path": "/tmp/x"})), None).is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn symlink_out_of_root_is_never_remembered() {
+        let (dir, ws) = workspace();
+        let other = tempfile::tempdir().expect("tempdir");
+        std::os::unix::fs::symlink(other.path(), dir.path().join("link")).expect("symlink");
+        let c = call("read_file", json!({"path": "link/f.txt"}));
+        assert_eq!(scope_for(&c, Some(&ws)), None);
+        let mut allowances = SessionAllowances::default();
+        allowances.grant(Scope::Tool("read_file".to_owned()));
+        assert!(!allowances.allows(&c, Some(&ws)));
     }
 }

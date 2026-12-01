@@ -7,7 +7,7 @@
 
 use globset::{GlobBuilder, GlobMatcher};
 use ignore::WalkBuilder;
-use relay_core::{ToolCall, is_sensitive_path};
+use relay_core::{ToolCall, Workspace, canonicalize_lenient, is_sensitive_path};
 use std::path::{Path, PathBuf};
 use tokio_util::sync::CancellationToken;
 
@@ -96,22 +96,41 @@ fn edit_args(args: &serde_json::Value) -> Result<EditArgs<'_>, String> {
     })
 }
 
-/// Execute `edit_file`. Plan-mode gating is the caller's job.
+/// Execute `edit_file` relative to the process working directory.
 pub fn run_edit_file(args: &serde_json::Value) -> String {
+    run_edit_file_in(args, None)
+}
+
+/// Execute `edit_file`, resolving a relative path against the workspace.
+/// Plan-mode gating is the caller's job.
+pub fn run_edit_file_in(args: &serde_json::Value, workspace: Option<&Workspace>) -> String {
     let a = match edit_args(args) {
         Ok(a) => a,
         Err(e) => return e,
     };
-    let content = match std::fs::read_to_string(a.path) {
+    let target = resolve_in(workspace, a.path);
+    let target_str = target.to_string_lossy();
+    if let Err(e) = check_symlink_escape(&target_str) {
+        return e;
+    }
+    let content = match std::fs::read_to_string(&target) {
         Ok(c) => c,
         Err(e) => return format!("error: {e}"),
     };
     match apply_edit(&content, a.old, a.new, a.replace_all) {
-        Ok((updated, n)) => match std::fs::write(a.path, updated) {
+        Ok((updated, n)) => match std::fs::write(&target, updated) {
             Ok(()) => format!("edited {}: {n} replacement{}", a.path, plural(n)),
             Err(e) => format!("error: {e}"),
         },
         Err(e) => e,
+    }
+}
+
+/// Resolve a tool path against the workspace root (when there is one).
+pub fn resolve_in(workspace: Option<&Workspace>, path: &str) -> PathBuf {
+    match workspace {
+        Some(ws) => ws.resolve(path),
+        None => PathBuf::from(path),
     }
 }
 
@@ -188,7 +207,7 @@ pub fn preview_for(name: &str, args: &serde_json::Value, current: Option<&str>) 
 
 /// Preview for an approval prompt: reads the target file from disk and defers
 /// to [`preview_for`]. `None` for tools that have no preview.
-pub fn approval_preview(call: &ToolCall) -> Option<String> {
+pub fn approval_preview(call: &ToolCall, workspace: Option<&Workspace>) -> Option<String> {
     if !matches!(call.name.as_str(), "write_file" | "edit_file") {
         return None;
     }
@@ -201,9 +220,10 @@ pub fn approval_preview(call: &ToolCall) -> Option<String> {
     if path.is_empty() {
         return preview_for(&call.name, &call.arguments, None);
     }
-    match std::fs::metadata(path) {
+    let path = resolve_in(workspace, path);
+    match std::fs::metadata(&path) {
         Ok(m) if m.len() > PREVIEW_MAX_FILE_BYTES => Some("(file too large to preview)".to_owned()),
-        Ok(_) => match std::fs::read_to_string(path) {
+        Ok(_) => match std::fs::read_to_string(&path) {
             Ok(content) => preview_for(&call.name, &call.arguments, Some(&content)),
             Err(e) => Some(format!("error: {e}")),
         },
@@ -221,6 +241,9 @@ pub fn approval_preview(call: &ToolCall) -> Option<String> {
 struct SearchRoot {
     given: PathBuf,
     canonical: PathBuf,
+    /// Workspace root to strip from displayed paths when the model gave a
+    /// relative path (so output stays relative, as before).
+    display_base: Option<PathBuf>,
 }
 
 /// Refuse a path that looks harmless but resolves (through symlinks) to a
@@ -232,7 +255,9 @@ pub fn check_symlink_escape(given: &str) -> Result<(), String> {
     if is_sensitive_path(given) {
         return Ok(());
     }
-    let Ok(canonical) = std::fs::canonicalize(given) else {
+    // A file that does not exist yet (write_file) is judged by its nearest
+    // existing ancestor, so a symlinked parent directory is caught too.
+    let Some(canonical) = canonicalize_lenient(Path::new(given)) else {
         return Ok(());
     };
     if is_sensitive_entry(&canonical) {
@@ -244,18 +269,27 @@ pub fn check_symlink_escape(given: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn search_root(args: &serde_json::Value) -> Result<SearchRoot, String> {
+fn search_root(
+    args: &serde_json::Value,
+    workspace: Option<&Workspace>,
+) -> Result<SearchRoot, String> {
     let given = args
         .get("path")
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|p| !p.is_empty())
         .unwrap_or(".");
-    check_symlink_escape(given)?;
-    let canonical = std::fs::canonicalize(given).map_err(|e| format!("error: {given}: {e}"))?;
+    let resolved = resolve_in(workspace, given);
+    let resolved_str = resolved.to_string_lossy();
+    check_symlink_escape(&resolved_str)?;
+    let canonical = std::fs::canonicalize(&resolved).map_err(|e| format!("error: {given}: {e}"))?;
+    let display_base = workspace
+        .filter(|_| Path::new(given).is_relative())
+        .map(|ws| ws.root().to_path_buf());
     Ok(SearchRoot {
-        given: PathBuf::from(given),
+        given: resolved,
         canonical,
+        display_base,
     })
 }
 
@@ -300,8 +334,18 @@ fn compile_glob(pattern: &str, literal_separator: bool) -> Result<GlobMatcher, S
 
 // MARK: grep
 
-/// Execute `grep`. Blocking; call from `spawn_blocking`.
+/// Execute `grep` relative to the process working directory.
 pub fn run_grep(args: &serde_json::Value, cancel: &CancellationToken) -> String {
+    run_grep_in(args, cancel, None)
+}
+
+/// Execute `grep`; `path` defaults to the workspace root. Blocking; call from
+/// `spawn_blocking`.
+pub fn run_grep_in(
+    args: &serde_json::Value,
+    cancel: &CancellationToken,
+    workspace: Option<&Workspace>,
+) -> String {
     let pattern = args.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
     if pattern.is_empty() {
         return "error: missing pattern".to_owned();
@@ -334,7 +378,7 @@ pub fn run_grep(args: &serde_json::Value, cancel: &CancellationToken) -> String 
         },
         None => None,
     };
-    let root = match search_root(args) {
+    let root = match search_root(args, workspace) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -371,7 +415,10 @@ pub fn run_grep(args: &serde_json::Value, cancel: &CancellationToken) -> String 
         {
             continue;
         }
-        let shown = display_path(path);
+        let shown = display_path(match &root.display_base {
+            Some(base) => path.strip_prefix(base).unwrap_or(path),
+            None => path,
+        });
         for (idx, raw) in bytes.split(|b| *b == b'\n').enumerate() {
             let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
             let text = String::from_utf8_lossy(raw);
@@ -411,8 +458,18 @@ fn trim_line(s: &str, max_chars: usize) -> String {
 
 // MARK: glob
 
-/// Execute `glob`. Blocking; call from `spawn_blocking`.
+/// Execute `glob` relative to the process working directory.
 pub fn run_glob(args: &serde_json::Value, cancel: &CancellationToken) -> String {
+    run_glob_in(args, cancel, None)
+}
+
+/// Execute `glob`; `path` defaults to the workspace root. Blocking; call from
+/// `spawn_blocking`.
+pub fn run_glob_in(
+    args: &serde_json::Value,
+    cancel: &CancellationToken,
+    workspace: Option<&Workspace>,
+) -> String {
     let pattern = args
         .get("pattern")
         .and_then(|v| v.as_str())
@@ -425,7 +482,7 @@ pub fn run_glob(args: &serde_json::Value, cancel: &CancellationToken) -> String 
         Ok(m) => m,
         Err(e) => return e,
     };
-    let root = match search_root(args) {
+    let root = match search_root(args, workspace) {
         Ok(r) => r,
         Err(e) => return e,
     };
@@ -884,19 +941,35 @@ mod tests {
             name: "edit_file".into(),
             arguments: json!({"path": path.to_str().unwrap(), "old_string": "world", "new_string": "there"}),
         };
-        let p = approval_preview(&call).unwrap();
+        let p = approval_preview(&call, None).unwrap();
         assert!(p.contains("-world") && p.contains("+there"), "{p}");
         let call = ToolCall {
             id: "2".into(),
             name: "write_file".into(),
             arguments: json!({"path": d.path().join("none.txt").to_str().unwrap(), "content": "q\n"}),
         };
-        assert!(approval_preview(&call).unwrap().contains("+q"));
+        assert!(approval_preview(&call, None).unwrap().contains("+q"));
         let call = ToolCall {
             id: "3".into(),
             name: "run_command".into(),
             arguments: json!({"command": "ls"}),
         };
-        assert!(approval_preview(&call).is_none());
+        assert!(approval_preview(&call, None).is_none());
+    }
+
+    #[test]
+    fn approval_preview_resolves_against_the_root() {
+        let d = tmp();
+        let ws = Workspace::new(d.path()).unwrap();
+        write(d.path(), "p.txt", "old\n");
+        let call = ToolCall {
+            id: "1".into(),
+            name: "edit_file".into(),
+            arguments: json!({"path": "p.txt", "old_string": "old", "new_string": "new"}),
+        };
+        let p = approval_preview(&call, Some(&ws)).unwrap();
+        assert!(p.contains("-old") && p.contains("+new"), "{p}");
+        // Not found relative to the process cwd, so no workspace means error.
+        assert!(approval_preview(&call, None).unwrap().starts_with("error"));
     }
 }
