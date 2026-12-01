@@ -168,4 +168,38 @@ mod tests {
             );
         }
     }
+
+    /// Covers the patched GPUI text system (third_party/README.md): fonts added
+    /// while the background system font scan is still running are queued, then
+    /// applied when the first lookup joins the scan.
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn fonts_added_before_the_system_scan_joins_are_kept() {
+        use gpui_kit::PlatformTextSystem as _;
+
+        let text_system = gpui_wgpu::CosmicTextSystem::new("Fira Sans");
+        text_system
+            .add_fonts(vec![Cow::Borrowed(FIRA_SANS_REGULAR)])
+            .expect("queue embedded font");
+
+        // The first query joins the scan and applies the queued font.
+        let names = text_system.all_font_names();
+        assert!(names.iter().any(|name| name == "Fira Sans"), "{names:?}");
+
+        let font = gpui_kit::font("Fira Sans");
+        text_system
+            .font_id(&font)
+            .expect("embedded font resolves after the scan joins");
+
+        // Fonts added after the join are applied immediately.
+        text_system
+            .add_fonts(vec![Cow::Borrowed(JETBRAINS_MONO_REGULAR)])
+            .expect("add font after join");
+        let names = text_system.all_font_names();
+        assert!(
+            names.iter().any(|name| name == "JetBrains Mono"),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|name| name == "Fira Sans"), "{names:?}");
+    }
 }

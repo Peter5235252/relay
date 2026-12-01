@@ -10,6 +10,8 @@ members = [
     "crates/relay-cli",
 ]
 default-members = ["crates/relay-ui", "crates/relay-cli"]
+# Vendored third-party patches are not workspace members (see third_party/README.md).
+exclude = ["third_party"]
 
 [workspace.package]
 version = "0.1.12"
@@ -105,6 +107,10 @@ rustybuzz = { opt-level = 3 }
 taffy = { opt-level = 3 }
 ttf-parser = { opt-level = 3 }
 ropey = { opt-level = 3 }
+
+# Local patch of GPUI's text system; see third_party/README.md. Drop once upstream has an equivalent.
+[patch.crates-io]
+gpui-pre-wgpu = { path = "third_party/gpui-pre-wgpu" }
 
 [profile.release]
 opt-level = 3

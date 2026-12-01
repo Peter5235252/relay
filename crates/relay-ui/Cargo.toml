@@ -45,6 +45,8 @@ workspace = true
 
 [dev-dependencies]
 tempfile = "3"
+# Used only to exercise the patched text system (third_party/README.md).
+gpui-pre-wgpu = "=0.3.12"
 
 [build-dependencies]
 winresource = "0.1"

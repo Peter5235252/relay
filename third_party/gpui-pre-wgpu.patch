@@ -1,0 +1,275 @@
+diff -ruN -x target a/gpui-pre-wgpu/src/cosmic_text_system.rs b/gpui-pre-wgpu/src/cosmic_text_system.rs
+--- a/src/cosmic_text_system.rs
++++ b/src/cosmic_text_system.rs
+@@ -12,16 +12,49 @@
+ };
+ 
+ use itertools::Itertools;
++use parking_lot::Mutex;
+ use parking_lot::RwLock;
+ use smallvec::SmallVec;
+-use std::{borrow::Cow, ops::Range, sync::Arc};
++use std::{
++    borrow::Cow,
++    ops::Range,
++    sync::{
++        Arc,
++        atomic::{AtomicBool, Ordering},
++    },
++};
+ use swash::{
+     scale::{Render, ScaleContext, Source, StrikeWith},
+     zeno::{Format, Vector},
+ };
+ use unicode_segmentation::UnicodeSegmentation;
+ 
+-pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>);
++pub struct CosmicTextSystem(RwLock<CosmicTextSystemState>, SystemFontScan);
++
++// relay patch: `FontSystem::new()` parses every installed font, which takes
++// ~1 s with a few hundred fonts. It now runs on a background thread started in
++// `CosmicTextSystem::new`; the first method that needs the font database joins it.
++// Until then `CosmicTextSystemState::font_system` is an empty placeholder and
++// `add_fonts` only queues its fonts.
++struct SystemFontScan {
++    /// True once the scan has been joined (or was never needed).
++    ready: AtomicBool,
++    pending: Mutex<Option<PendingScan>>,
++}
++
++struct PendingScan {
++    handle: std::thread::JoinHandle<FontSystem>,
++    queued_fonts: Vec<Cow<'static, [u8]>>,
++}
++
++impl SystemFontScan {
++    fn ready() -> Self {
++        Self {
++            ready: AtomicBool::new(true),
++            pending: Mutex::new(None),
++        }
++    }
++}
+ 
+ #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+ struct FontKey {
+@@ -97,6 +130,7 @@
+         &self,
+         font_id: FontId,
+     ) -> Result<(gpui::FontWeight, gpui::FontStyle)> {
++        self.ensure_fonts_ready();
+         let state = self.0.read();
+         let font = state
+             .loaded_fonts
+@@ -123,25 +157,86 @@
+         font_runs: &[FontRun],
+         missing_text_indices: impl IntoIterator<Item = usize>,
+     ) -> Vec<MissingGlyph> {
++        self.ensure_fonts_ready();
+         self.0
+             .read()
+             .missing_glyphs(text, font_runs, missing_text_indices)
+     }
+ 
+     pub fn new(system_font_fallback: &str) -> Self {
+-        let font_system = FontSystem::new();
++        // relay patch: scan system fonts on a background thread (see `SystemFontScan`).
++        #[cfg(not(target_family = "wasm"))]
++        let spawned = std::thread::Builder::new()
++            .name("system-font-scan".into())
++            .spawn(FontSystem::new)
++            .ok();
++        #[cfg(target_family = "wasm")]
++        let spawned: Option<std::thread::JoinHandle<FontSystem>> = None;
++
++        let (font_system, scan) = match spawned {
++            Some(handle) => (
++                Self::placeholder_font_system(),
++                SystemFontScan {
++                    ready: AtomicBool::new(false),
++                    pending: Mutex::new(Some(PendingScan {
++                        handle,
++                        queued_fonts: Vec::new(),
++                    })),
++                },
++            ),
++            None => (FontSystem::new(), SystemFontScan::ready()),
++        };
++
++        Self(
++            RwLock::new(CosmicTextSystemState {
++                font_system,
++                scratch: ShapeBuffer::default(),
++                swash_scale_context: ScaleContext::new(),
++                pending_glyph_images: HashMap::default(),
++                loaded_fonts: Vec::new(),
++                loaded_font_ids_by_key: HashMap::default(),
++                font_ids_by_family_cache: HashMap::default(),
++                system_font_fallback: system_font_fallback.to_string(),
++                missing_glyph_sink: None,
++            }),
++            scan,
++        )
++    }
++
++    // relay patch: empty stand-in used until the background scan is joined.
++    fn placeholder_font_system() -> FontSystem {
++        FontSystem::new_with_locale_and_db(
++            "en-US".to_string(),
++            cosmic_text::fontdb::Database::new(),
++        )
++    }
+ 
+-        Self(RwLock::new(CosmicTextSystemState {
+-            font_system,
+-            scratch: ShapeBuffer::default(),
+-            swash_scale_context: ScaleContext::new(),
+-            pending_glyph_images: HashMap::default(),
+-            loaded_fonts: Vec::new(),
+-            loaded_font_ids_by_key: HashMap::default(),
+-            font_ids_by_family_cache: HashMap::default(),
+-            system_font_fallback: system_font_fallback.to_string(),
+-            missing_glyph_sink: None,
+-        }))
++    // relay patch: blocks until the system font scan has finished and swaps the
++    // scanned `FontSystem` in, then applies fonts queued by `add_fonts`. Cheap
++    // (one atomic load) once the scan is done.
++    fn ensure_fonts_ready(&self) {
++        if self.1.ready.load(Ordering::Acquire) {
++            return;
++        }
++        let mut pending = self.1.pending.lock();
++        let Some(PendingScan {
++            handle,
++            queued_fonts,
++        }) = pending.take()
++        else {
++            return;
++        };
++        let font_system = handle.join().unwrap_or_else(|_| {
++            log::error!("system font scan thread panicked; scanning synchronously");
++            FontSystem::new()
++        });
++        let mut state = self.0.write();
++        state.font_system = font_system;
++        if !queued_fonts.is_empty() {
++            let _ = state.add_fonts(queued_fonts);
++        }
++        drop(state);
++        self.1.ready.store(true, Ordering::Release);
+     }
+ 
+     pub fn new_without_system_fonts(system_font_fallback: &str) -> Self {
+@@ -150,22 +245,33 @@
+             cosmic_text::fontdb::Database::new(),
+         );
+ 
+-        Self(RwLock::new(CosmicTextSystemState {
+-            font_system,
+-            scratch: ShapeBuffer::default(),
+-            swash_scale_context: ScaleContext::new(),
+-            pending_glyph_images: HashMap::default(),
+-            loaded_fonts: Vec::new(),
+-            loaded_font_ids_by_key: HashMap::default(),
+-            font_ids_by_family_cache: HashMap::default(),
+-            system_font_fallback: system_font_fallback.to_string(),
+-            missing_glyph_sink: None,
+-        }))
++        Self(
++            RwLock::new(CosmicTextSystemState {
++                font_system,
++                scratch: ShapeBuffer::default(),
++                swash_scale_context: ScaleContext::new(),
++                pending_glyph_images: HashMap::default(),
++                loaded_fonts: Vec::new(),
++                loaded_font_ids_by_key: HashMap::default(),
++                font_ids_by_family_cache: HashMap::default(),
++                system_font_fallback: system_font_fallback.to_string(),
++                missing_glyph_sink: None,
++            }),
++            SystemFontScan::ready(),
++        )
+     }
+ }
+ 
+ impl PlatformTextSystem for CosmicTextSystem {
+     fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> Result<()> {
++        // relay patch: queue instead of forcing the scan while it is still running.
++        if !self.1.ready.load(Ordering::Acquire) {
++            let mut pending = self.1.pending.lock();
++            if let Some(scan) = pending.as_mut() {
++                scan.queued_fonts.extend(fonts);
++                return Ok(());
++            }
++        }
+         self.0.write().add_fonts(fonts)
+     }
+ 
+@@ -174,6 +280,7 @@
+     }
+ 
+     fn all_font_names(&self) -> Vec<String> {
++        self.ensure_fonts_ready();
+         let mut result = self
+             .0
+             .read()
+@@ -188,6 +295,7 @@
+     }
+ 
+     fn font_id(&self, font: &Font) -> Result<FontId> {
++        self.ensure_fonts_ready();
+         let mut state = self.0.write();
+         let key = FontKey::new(
+             font.family.clone(),
+@@ -209,10 +317,12 @@
+     }
+ 
+     fn prewarm_fonts(&self, font_ids: &[FontId]) {
++        self.ensure_fonts_ready();
+         self.0.write().prewarm_fonts(font_ids);
+     }
+ 
+     fn font_metrics(&self, font_id: FontId) -> FontMetrics {
++        self.ensure_fonts_ready();
+         let metrics = self
+             .0
+             .read()
+@@ -238,6 +348,7 @@
+     }
+ 
+     fn typographic_bounds(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Bounds<f32>> {
++        self.ensure_fonts_ready();
+         let lock = self.0.read();
+         let glyph_metrics = lock.loaded_font(font_id).font.as_swash().glyph_metrics(&[]);
+         let glyph_id = glyph_id.0 as u16;
+@@ -251,14 +362,17 @@
+     }
+ 
+     fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> Result<Size<f32>> {
++        self.ensure_fonts_ready();
+         self.0.read().advance(font_id, glyph_id)
+     }
+ 
+     fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
++        self.ensure_fonts_ready();
+         self.0.read().glyph_for_char(font_id, ch)
+     }
+ 
+     fn glyph_raster_bounds(&self, params: &RenderGlyphParams) -> Result<Bounds<DevicePixels>> {
++        self.ensure_fonts_ready();
+         self.0.write().raster_bounds(params)
+     }
+ 
+@@ -267,10 +381,12 @@
+         params: &RenderGlyphParams,
+         raster_bounds: Bounds<DevicePixels>,
+     ) -> Result<(Size<DevicePixels>, Vec<u8>)> {
++        self.ensure_fonts_ready();
+         self.0.write().rasterize_glyph(params, raster_bounds)
+     }
+ 
+     fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
++        self.ensure_fonts_ready();
+         self.0.write().layout_line(text, font_size, runs)
+     }
+ 
