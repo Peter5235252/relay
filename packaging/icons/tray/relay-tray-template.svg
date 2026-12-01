@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="320" height="320" viewBox="96 96 320 320">
+  <!-- Monochrome glyph of the Relay icon for the macOS menu bar (template image):
+       black with alpha, no background. Derived from
+       ../hicolor/scalable/apps/io.github.csemanpeter.Relay.svg -->
+  <g fill="none" stroke="#000000" stroke-width="28" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="152" cy="256" r="44" fill="#000000" stroke="none"/>
+    <circle cx="360" cy="152" r="44" fill="#000000" stroke="none"/>
+    <circle cx="360" cy="360" r="44" fill="#000000" stroke="none"/>
+    <line x1="196" y1="256" x2="316" y2="152"/>
+    <line x1="196" y1="256" x2="316" y2="360"/>
+  </g>
+</svg>

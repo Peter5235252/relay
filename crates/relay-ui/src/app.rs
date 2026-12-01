@@ -200,11 +200,59 @@ pub struct RelayApp {
     /// Wakes the memory summarizer when settings or the bundled server change.
     summarizer_wake: Arc<tokio::sync::Notify>,
     close_guard: crate::close::CloseGuard,
+    /// The conversation the first window restores; kept so a window that is
+    /// closed before the restore lands can start it again.
+    startup_latest: Option<String>,
     bundled_needs_refresh: bool,
     pub(crate) pending_approval: Option<crate::streaming::ApprovalRequest>,
     pub(crate) pending_bundled_download: Option<crate::bundled::BundledVariant>,
     pub(crate) pending_ollama_install: Option<String>,
     _subscriptions: Vec<Subscription>,
+}
+
+// The controls below are bound to the window they were created in (focus,
+// blink timers, subscriptions), so `RelayApp::rebind` builds them again for a
+// new window and carries the typed text over.
+
+fn new_search_input(text: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    let text = text.to_owned();
+    cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder("Search conversations…");
+        if !text.is_empty() {
+            state.set_value(text, window, cx);
+        }
+        state
+    })
+}
+
+fn new_composer(
+    text: &str,
+    send_on_enter: bool,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<TextareaState> {
+    let text = text.to_owned();
+    cx.new(|cx| {
+        let mut state = TextareaState::new(window, cx)
+            .placeholder("Message Relay…")
+            .auto_grow(1, 8)
+            .submit_on_enter(send_on_enter);
+        if !text.is_empty() {
+            state.set_value(text, window, cx);
+        }
+        state
+    })
+}
+
+fn new_terminal_input(text: &str, window: &mut Window, cx: &mut App) -> Entity<InputState> {
+    let text = text.to_owned();
+    cx.new(|cx| {
+        let mut state = InputState::new(window, cx).placeholder("Run a command in your shell…");
+        if !text.is_empty() {
+            state.set_value(text, window, cx);
+        }
+        state
+    })
 }
 
 impl RelayApp {
@@ -226,13 +274,8 @@ impl RelayApp {
             .presets()
             .unwrap_or_else(|_| relay_core::builtin_presets());
 
-        let search = cx.new(|cx| InputState::new(window, cx).placeholder("Search conversations…"));
-        let composer = cx.new(|cx| {
-            TextareaState::new(window, cx)
-                .placeholder("Message Relay…")
-                .auto_grow(1, 8)
-                .submit_on_enter(settings.send_on_enter)
-        });
+        let search = new_search_input("", window, cx);
+        let composer = new_composer("", settings.send_on_enter, window, cx);
 
         let initial_model = latest
             .as_ref()
@@ -255,8 +298,7 @@ impl RelayApp {
             window,
             cx,
         );
-        let terminal_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Run a command in your shell…"));
+        let terminal_input = new_terminal_input("", window, cx);
 
         let mut app = Self {
             store,
@@ -315,6 +357,7 @@ impl RelayApp {
             approval_subscription: None,
             settings_subscription: None,
             close_guard: crate::close::CloseGuard::new(bundled.clone()),
+            startup_latest: latest.as_ref().map(|latest| latest.id.clone()),
             bundled,
             bundled_applied: false,
             summarizer_wake: Arc::new(tokio::sync::Notify::new()),
@@ -335,6 +378,54 @@ impl RelayApp {
         app.check_cloud_keys(cx);
         crate::startup::mark("app view built");
         app
+    }
+
+    /// The guard shared by every way of closing or quitting.
+    pub(crate) fn close_guard(&self) -> &crate::close::CloseGuard {
+        &self.close_guard
+    }
+
+    /// Take over a new window after the previous one was closed to the tray.
+    ///
+    /// This entity (and with it every stream, tool loop, and the conversation)
+    /// outlived the old window. What does not survive is whatever was created
+    /// with that window: the input and select controls and their
+    /// subscriptions, open dialogs, and the close hook. Those are rebuilt here;
+    /// typed text, the open conversation, and running turns are untouched.
+    pub(crate) fn rebind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_guard.reset();
+        self.close_guard.install(window, cx);
+
+        let search = self.sidebar.search.read(cx).value();
+        let composer = self.chat.composer.read(cx).value();
+        let terminal = self.chat.terminal_input.read(cx).value();
+        self.sidebar.search = new_search_input(&search, window, cx);
+        self.chat.composer = new_composer(&composer, self.settings.send_on_enter, window, cx);
+        self.chat.terminal_input = new_terminal_input(&terminal, window, cx);
+        self.editing = None;
+        self.renaming_conversation = None;
+
+        self.rebuild_model_select(window, cx);
+        self.rebuild_reasoning_select(window, cx);
+        self.rebuild_approval_select(window, cx);
+        self._subscriptions.clear();
+        self.attach_subscriptions(window, cx);
+
+        // The settings screen's inputs belonged to the old window too.
+        self.settings_view = None;
+        self.settings_subscription = None;
+        if self.view == View::Settings {
+            self.open_settings(window, cx);
+        }
+
+        // The first window may have closed before its restore finished.
+        if self.conversations_loading || self.restoring {
+            self.restore_after_first_frame(self.startup_latest.clone(), window, cx);
+        }
+        if self.view == View::Chat {
+            self.focus_composer(window, cx);
+        }
+        cx.notify();
     }
 
     /// Read the sidebar list and the latest conversation on a worker thread
@@ -539,6 +630,11 @@ impl RelayApp {
                         }
                     })
                     .is_ok();
+                if alive && done {
+                    // The server may just have started: the tray menu offers
+                    // to stop it.
+                    cx.update(crate::lifecycle::refresh_tray_menu);
+                }
                 if !alive || !crate::bundled::should_keep_polling(done) {
                     break;
                 }
@@ -1100,6 +1196,7 @@ impl RelayApp {
             composer.set_submit_on_enter(self.settings.send_on_enter, cx);
         });
         theme::apply_theme(&self.settings, window, cx);
+        crate::lifecycle::set_background_setting(self.settings.background_on_close, cx);
         self.rebuild_model_select(window, cx);
         self.rebuild_reasoning_select(window, cx);
         self.rebuild_approval_select(window, cx);

@@ -728,6 +728,16 @@ impl SettingsView {
                                 this.settings.send_on_enter = *checked;
                                 cx.notify();
                             })),
+                    ))
+                    .child(toggle_row(
+                        "Keep running in the background when the window is closed",
+                        crate::tray::BACKGROUND_HELP,
+                        Switch::new("background-on-close")
+                            .checked(self.settings.background_on_close)
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.settings.background_on_close = *checked;
+                                cx.notify();
+                            })),
                     )),
             )
             .child(section(

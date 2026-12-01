@@ -12,24 +12,26 @@ mod coalesce;
 mod fonts;
 mod image_cache;
 mod keys;
+mod lifecycle;
 mod mcp;
 mod models;
 mod schedule;
 mod search;
 mod settings;
 mod sidebar;
+mod single_instance;
 mod startup;
 mod streaming;
 mod terminal;
 mod theme;
+mod tray;
 mod vault;
 mod welcome;
 mod workspace_folder;
 
 use std::process::ExitCode;
 
-use gpui_kit::component::TitleBar;
-use gpui_kit::{AppContext as _, WindowBounds, WindowDecorations, WindowOptions, px, size};
+use gpui_kit::AppContext as _;
 use relay_store::Store;
 
 use crate::app::RelayApp;
@@ -123,6 +125,23 @@ fn main() -> ExitCode {
     startup::mark("arguments parsed");
     restrict_umask();
 
+    // A second launch only asks the running window app to show itself. The
+    // headless daemon is a different kind of process and is never folded in.
+    let daemon = std::env::args().any(|a| a == "--daemon" || a == "--background");
+    let instance = if daemon {
+        None
+    } else {
+        match single_instance::claim() {
+            single_instance::Claim::Handed => {
+                startup::mark("single-instance check: handed over to the running Relay");
+                return ExitCode::SUCCESS;
+            }
+            single_instance::Claim::Primary(primary) => Some(primary),
+            single_instance::Claim::Unavailable => None,
+        }
+    };
+    startup::mark("single-instance check done");
+
     // Explorer and Finder launch apps with an unrelated working directory
     // (`C:\Windows\System32`, `/`). Run from the user's home so model tools and
     // relative paths behave like the integrated terminal.
@@ -156,7 +175,6 @@ fn main() -> ExitCode {
     // Daemon / background mode: serve the shared engine over local IPC and
     // run without a window. Native clients discover the endpoint through the
     // runtime directory written by `relay-daemon`.
-    let daemon = std::env::args().any(|a| a == "--daemon" || a == "--background");
 
     // Unlocking the keyring and opening the encrypted database is the slowest
     // part of boot. With a window it runs on its own thread while the GUI
@@ -220,6 +238,10 @@ fn main() -> ExitCode {
     let application = gpui_kit::application();
     startup::mark("platform created (system fonts scanned)");
     let application = application.with_assets(gpui_kit::assets::AllAssets);
+    // macOS: a click on the Dock icon with no window brings Relay back.
+    application.on_reopen(|cx| {
+        lifecycle::show_window(cx);
+    });
     startup::mark("assets registered");
     // `run` connects to the display server (Wayland/X11 handshake) before it
     // calls the closure below.
@@ -254,13 +276,7 @@ fn main() -> ExitCode {
         theme::apply_colors(&settings, cx);
         startup::mark("theme applied");
 
-        let options = WindowOptions {
-            window_bounds: Some(WindowBounds::centered(size(px(1280.), px(840.)), cx)),
-            window_min_size: Some(size(px(980.), px(620.))),
-            app_id: Some("io.github.csemanpeter.Relay".into()),
-            window_decorations: Some(WindowDecorations::Client),
-            ..TitleBar::window_options()
-        };
+        let options = lifecycle::window_options(None, cx);
 
         let store = store.clone();
         let handle = handle.clone();
@@ -269,6 +285,8 @@ fn main() -> ExitCode {
         cx.activate(true);
         let settings_for_window = settings.clone();
         let mcp_servers = settings.mcp_servers.clone();
+        let background_setting = settings.background_on_close;
+        let bundled_for_lifecycle = bundled.clone();
         match gpui_kit::open_window(options, cx, move |window, cx| {
             // The platform window and GPU renderer exist by now.
             startup::mark("platform window and renderer ready");
@@ -279,9 +297,19 @@ fn main() -> ExitCode {
             let settings = settings_for_window.clone();
             cx.new(|cx| RelayApp::new(store, handle, settings, bundled, latest, window, cx))
         }) {
-            Ok((window, _)) => {
+            Ok((window, app)) => {
                 startup::mark("window created");
                 let _ = window.update(cx, |_, window, _| window.activate_window());
+                // Background mode: keep the app entity alive across window
+                // closes, start the tray, and let a second launch reach us.
+                let events = smol::channel::unbounded();
+                if let Some(instance) = instance {
+                    let sender = events.0.clone();
+                    instance.serve(move || {
+                        let _ = sender.try_send(lifecycle::Event::Show);
+                    });
+                }
+                lifecycle::install(app, bundled_for_lifecycle, background_setting, events, cx);
                 // MCP servers start in the background once the window is
                 // up; turns see their tools as each one becomes ready.
                 mcp::init_global_background(&mcp_servers);

@@ -235,6 +235,9 @@ pub struct AppSettings {
     pub show_thinking: bool,
     /// Submit the composer with Enter (Shift+Enter inserts a newline).
     pub send_on_enter: bool,
+    /// Closing the desktop window hides Relay to the system tray instead of
+    /// quitting. Ignored when no tray is available.
+    pub background_on_close: bool,
     /// Sampling temperature for providers that accept it.
     pub temperature: f64,
     /// Optional output cap. Zero uses the model default.
@@ -290,6 +293,7 @@ impl Default for AppSettings {
             active_preset_id: "balanced".to_owned(),
             show_thinking: true,
             send_on_enter: true,
+            background_on_close: true,
             temperature: 0.7,
             max_output_tokens: 0,
             reasoning: ReasoningEffort::Medium,
@@ -458,6 +462,14 @@ mod tests {
                     .contains("interaction_mode")
             );
         }
+    }
+
+    #[test]
+    fn background_on_close_defaults_on_for_old_settings() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert!(old.background_on_close);
+        let off: AppSettings = serde_json::from_str(r#"{"background_on_close":false}"#).unwrap();
+        assert!(!off.background_on_close);
     }
 
     #[test]
