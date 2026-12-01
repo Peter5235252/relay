@@ -8,13 +8,14 @@ use gpui_kit::component::{
     input::{Input, InputState, Textarea, TextareaState},
     select::Select,
     spinner::Spinner,
-    text::TextView,
+    text::{TextView, TextViewState},
     v_flex,
 };
 use gpui_kit::prelude::{FluentBuilder as _, StatefulInteractiveElement as _};
 use gpui_kit::{
     AnyElement, AppContext as _, ClipboardItem, Context, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ParentElement as _, SharedString, Styled as _, Window, div, px,
+    KeyDownEvent, ListSizingBehavior, ListState, ParentElement as _, SharedString, Styled as _,
+    Window, div, list, px,
 };
 use relay_core::{AgentMode, ChatMessage, ContentBlock, Role, ToolApproval, format_tokens_exact};
 use relay_engine::turn::context::{context_usage, session_tokens};
@@ -68,6 +69,60 @@ pub(crate) fn assistant_segments(blocks: &[ContentBlock]) -> Vec<Segment> {
     segments
 }
 
+/// Keep the list's item count equal to the number of messages, preserving the
+/// scroll position when messages are appended or trimmed from the end.
+pub(crate) fn sync_list_len(state: &ListState, len: usize) {
+    let current = state.item_count();
+    if current < len {
+        state.splice(current..current, len - current);
+    } else if current > len {
+        state.splice(len..current, 0);
+    }
+}
+
+/// A cheap fingerprint of the transcript: which message allocations it holds,
+/// and how much the newest one has grown. It changes whenever a message is
+/// added, removed, replaced, or (for the one still streaming) extended.
+pub(crate) fn messages_fingerprint(messages: &[std::sync::Arc<ChatMessage>]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    messages.len().hash(&mut hasher);
+    for message in messages {
+        (std::sync::Arc::as_ptr(message) as usize).hash(&mut hasher);
+    }
+    if let Some(last) = messages.last() {
+        last.blocks.len().hash(&mut hasher);
+        last.usage.is_some().hash(&mut hasher);
+        last.error.is_some().hash(&mut hasher);
+        let mut grown = 0usize;
+        for block in &last.blocks {
+            grown += match block {
+                ContentBlock::Text { text } | ContentBlock::Thinking { text, .. } => text.len(),
+                ContentBlock::ToolResult { output, .. } => output.len(),
+                _ => 0,
+            };
+        }
+        grown.hash(&mut hasher);
+    }
+    hasher.finish()
+}
+
+/// Cache key for a staged (not yet sent) image attachment: the allocation and
+/// size of its data plus a sample of its head and tail, so changing the staged
+/// set never serves a stale thumbnail and large images are not hashed whole.
+pub(crate) fn staged_image_key(data: &std::sync::Arc<String>) -> (String, usize) {
+    use std::hash::{Hash as _, Hasher as _};
+    let bytes = data.as_bytes();
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    bytes[..bytes.len().min(64)].hash(&mut hasher);
+    bytes[bytes.len().saturating_sub(64)..].hash(&mut hasher);
+    let pointer = std::sync::Arc::as_ptr(data) as usize;
+    (
+        format!("staged:{pointer:x}:{}:{:x}", bytes.len(), hasher.finish()),
+        0,
+    )
+}
+
 impl RelayApp {
     pub(crate) fn render_chat(
         &mut self,
@@ -83,30 +138,32 @@ impl RelayApp {
         let can_send =
             !composer.read(cx).value().trim().is_empty() || !self.pending_attachments.is_empty();
         let notice = self.notice.clone();
-        let messages = self.messages.clone();
+        let no_messages = self.messages.is_empty();
         let transcript_title = title.clone();
 
-        let transcript = if messages.is_empty() {
+        let transcript = if no_messages && self.restoring {
+            // The last conversation is being read; show a blank pane rather
+            // than flashing the welcome screen.
+            div().flex_1().min_h_0().into_any_element()
+        } else if no_messages {
             self.render_welcome(window, cx).into_any_element()
         } else {
-            let mut column = v_flex()
-                .max_w(px(900.))
-                .w_full()
-                .mx_auto()
-                .px_6()
-                .py_6()
-                .gap_8();
-            let messages: Vec<ChatMessage> = self.messages.clone();
-            for message in &messages {
-                column = column.child(self.render_message(message, cx));
-            }
+            let state = self.chat.transcript.clone();
+            sync_list_len(&state, self.messages.len());
             div()
                 .id("transcript")
                 .flex_1()
                 .min_h_0()
-                .overflow_y_scroll()
-                .track_scroll(&self.chat.scroll)
-                .child(column)
+                .child(
+                    list(
+                        state,
+                        cx.processor(|this, index, _window, cx| this.render_transcript_item(index, cx)),
+                    )
+                    // `Auto` sizes the list from the flex layout instead of
+                    // laying every row out an extra time to measure it.
+                    .with_sizing_behavior(ListSizingBehavior::Auto)
+                    .size_full(),
+                )
                 .into_any_element()
         };
 
@@ -158,7 +215,7 @@ impl RelayApp {
                             .small()
                             .icon(Icon::new(IconName::Copy))
                             .tooltip("Copy conversation as Markdown")
-                            .disabled(messages.is_empty())
+                            .disabled(no_messages)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.copy_conversation(window, cx);
                             })),
@@ -285,8 +342,22 @@ impl RelayApp {
         let model = self.current_model();
         let window = relay_engine::agent::context_window(&self.settings, &model);
 
-        let meter = context_usage(&self.messages, window);
-        let totals = session_tokens(&self.messages);
+        // The estimates walk every message's text, so they are recomputed only
+        // when the transcript or the window size changed.
+        let fingerprint = messages_fingerprint(&self.messages) ^ u64::from(window);
+        let cached = self
+            .usage_cache
+            .get()
+            .filter(|(key, ..)| *key == fingerprint);
+        let (meter, totals) = match cached {
+            Some((_, meter, totals)) => (meter, totals),
+            None => {
+                let meter = context_usage(self.messages.iter().map(|m| &**m), window);
+                let totals = session_tokens(self.messages.iter().map(|m| &**m));
+                self.usage_cache.set(Some((fingerprint, meter, totals)));
+                (meter, totals)
+            }
+        };
         let used = meter.used;
         let percent = meter.percent;
         let total_in = totals.input;
@@ -441,6 +512,31 @@ impl RelayApp {
             )
     }
 
+    /// One transcript row: the message in the centered 900 px column, with the
+    /// spacing the old single column gave it.
+    fn render_transcript_item(&mut self, index: usize, cx: &mut Context<Self>) -> AnyElement {
+        let Some(message) = self.messages.get(index).cloned() else {
+            return div().into_any_element();
+        };
+        let last = index + 1 == self.messages.len();
+        let body = self.render_message(&message, cx);
+        div()
+            .w_full()
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(900.))
+                    .px_6()
+                    .when(index == 0, |this| this.pt_6())
+                    .when(last, |this| this.pb_6())
+                    .when(!last, |this| this.pb_8())
+                    .child(body),
+            )
+            .into_any_element()
+    }
+
     fn render_message(&mut self, message: &ChatMessage, cx: &mut Context<Self>) -> AnyElement {
         let theme = cx.theme().clone();
         if let Some((id, input)) = &self.editing
@@ -473,98 +569,120 @@ impl RelayApp {
                 .into_any_element();
         }
         match message.role {
-            Role::User => h_flex()
-                .w_full()
-                .justify_end()
-                .gap_2()
-                .items_end()
-                .child(
-                    v_flex()
-                        .gap_1()
-                        .items_end()
-                        .child(
-                            h_flex()
-                                .gap_1()
-                                .child(
-                                    Button::new(SharedString::from(format!("copy-{}", message.id)))
+            Role::User => {
+                let images: Vec<std::sync::Arc<gpui_kit::Image>> = message
+                    .images()
+                    .iter()
+                    .enumerate()
+                    .map(|(index, image)| {
+                        self.cached_image(
+                            (message.id.clone(), index),
+                            &image.media_type,
+                            &image.data,
+                            cx,
+                        )
+                    })
+                    .collect();
+                h_flex()
+                    .w_full()
+                    .justify_end()
+                    .gap_2()
+                    .items_end()
+                    .child(
+                        v_flex()
+                            .gap_1()
+                            .items_end()
+                            .child(
+                                h_flex()
+                                    .gap_1()
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "copy-{}",
+                                            message.id
+                                        )))
                                         .ghost()
                                         .xsmall()
                                         .icon(Icon::new(IconName::Copy))
-                                        .on_click(cx.listener({
-                                            let text = message.text();
-                                            move |_, _, _, cx| {
-                                                cx.write_to_clipboard(
-                                                    gpui_kit::ClipboardItem::new_string(
-                                                        text.clone(),
-                                                    ),
-                                                );
-                                            }
-                                        })),
-                                )
-                                .child(
-                                    Button::new(SharedString::from(format!("edit-{}", message.id)))
+                                        .on_click(
+                                            cx.listener({
+                                                let text = message.text();
+                                                move |_, _, _, cx| {
+                                                    cx.write_to_clipboard(
+                                                        gpui_kit::ClipboardItem::new_string(
+                                                            text.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        Button::new(SharedString::from(format!(
+                                            "edit-{}",
+                                            message.id
+                                        )))
                                         .ghost()
                                         .xsmall()
                                         .icon(Icon::new(IconName::Pencil))
-                                        .on_click(cx.listener({
-                                            let id = message.id.clone();
-                                            let text = message.text();
-                                            move |this, _, window, cx| {
-                                                let input = cx.new(|cx| {
-                                                    InputState::new(window, cx)
-                                                        .placeholder("Edit message…")
-                                                });
-                                                input.update(cx, |s, cx| {
-                                                    s.set_value(text.clone(), window, cx)
-                                                });
-                                                this.editing = Some((id.clone(), input));
-                                                cx.notify();
-                                            }
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .max_w(px(640.))
-                                .rounded(theme.radius_lg)
-                                .bg(theme.secondary)
-                                .text_color(theme.secondary_foreground)
-                                .px_4()
-                                .py_3()
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .when(!message.images().is_empty(), |this| {
-                                            this.child(h_flex().gap_2().flex_wrap().children(
-                                                message.images().iter().map(|image| {
-                                                    gpui_kit::img(gpui_kit::ImageSource::Image(
-                                                        self.cached_image(
-                                                            &image.media_type,
-                                                            &image.data,
-                                                        ),
-                                                    ))
-                                                    .max_w(gpui_kit::px(280.))
-                                                    .max_h(gpui_kit::px(280.))
-                                                    .rounded(gpui_kit::px(8.))
-                                                }),
-                                            ))
-                                        })
-                                        .when(!message.text().trim().is_empty(), |this| {
-                                            this.child(
-                                                TextView::markdown(
-                                                    SharedString::from(format!(
-                                                        "user-{}",
-                                                        message.id
-                                                    )),
-                                                    SharedString::from(message.text()),
+                                        .on_click(
+                                            cx.listener({
+                                                let id = message.id.clone();
+                                                let text = message.text();
+                                                move |this, _, window, cx| {
+                                                    let input = cx.new(|cx| {
+                                                        InputState::new(window, cx)
+                                                            .placeholder("Edit message…")
+                                                    });
+                                                    input.update(cx, |s, cx| {
+                                                        s.set_value(text.clone(), window, cx)
+                                                    });
+                                                    this.editing = Some((id.clone(), input));
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .max_w(px(640.))
+                                    .rounded(theme.radius_lg)
+                                    .bg(theme.secondary)
+                                    .text_color(theme.secondary_foreground)
+                                    .px_4()
+                                    .py_3()
+                                    .child(
+                                        v_flex()
+                                            .gap_2()
+                                            .when(!images.is_empty(), |this| {
+                                                this.child(h_flex().gap_2().flex_wrap().children(
+                                                    images.into_iter().map(|image| {
+                                                        gpui_kit::img(gpui_kit::ImageSource::Image(
+                                                            image,
+                                                        ))
+                                                        .max_w(gpui_kit::px(280.))
+                                                        .max_h(gpui_kit::px(280.))
+                                                        .rounded(gpui_kit::px(8.))
+                                                    }),
+                                                ))
+                                            })
+                                            .when(!message.text().trim().is_empty(), |this| {
+                                                this.child(
+                                                    TextView::markdown(
+                                                        SharedString::from(format!(
+                                                            "user-{}",
+                                                            message.id
+                                                        )),
+                                                        SharedString::from(message.text()),
+                                                    )
+                                                    .selectable(true),
                                                 )
-                                                .selectable(true),
-                                            )
-                                        }),
-                                ),
-                        ),
-                )
-                .into_any_element(),
+                                            }),
+                                    ),
+                            ),
+                    )
+                    .into_any_element()
+            }
             Role::Tool => div()
                 .w_full()
                 .px_4()
@@ -700,11 +818,24 @@ impl RelayApp {
                             }
                             let key = block_key(&message.id, index);
                             let expanded = self.chat.expanded.contains(&key);
-                            let state = self.chat.thinking_states.get(&key).cloned();
-                            let fallback = message.blocks[index]
-                                .as_thinking()
-                                .unwrap_or_default()
-                                .to_owned();
+                            // Markdown state is built the first time a block is
+                            // shown, not when the conversation loads.
+                            let state = if expanded {
+                                Some(match self.chat.thinking_states.get(&key) {
+                                    Some(state) => state.clone(),
+                                    None => {
+                                        let text =
+                                            message.blocks[index].as_thinking().unwrap_or_default();
+                                        let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                                        self.chat
+                                            .thinking_states
+                                            .insert(key.clone(), state.clone());
+                                        state
+                                    }
+                                })
+                            } else {
+                                None
+                            };
                             let toggle_key = key.clone();
                             block = block.child(
                                 v_flex()
@@ -735,37 +866,27 @@ impl RelayApp {
                                                 .py_1()
                                                 .text_sm()
                                                 .text_color(theme.muted_foreground)
-                                                .child(match state {
-                                                    Some(state) => TextView::new(&state)
+                                                .children(state.map(|state| {
+                                                    TextView::new(&state)
                                                         .selectable(true)
-                                                        .scrollable(false),
-                                                    // No cached state (never expected):
-                                                    // render the stored text directly.
-                                                    None => TextView::markdown(
-                                                        SharedString::from(key.clone()),
-                                                        SharedString::from(fallback),
-                                                    )
-                                                    .selectable(true)
-                                                    .scrollable(false),
-                                                }),
+                                                        .scrollable(false)
+                                                })),
                                         )
                                     }),
                             );
                         }
                         Segment::Text(index) => {
                             let key = block_key(&message.id, index);
-                            let view = match self.chat.text_states.get(&key) {
-                                Some(state) => TextView::new(state),
-                                None => TextView::markdown(
-                                    SharedString::from(key.clone()),
-                                    SharedString::from(
-                                        message.blocks[index]
-                                            .as_text()
-                                            .unwrap_or_default()
-                                            .to_owned(),
-                                    ),
-                                ),
+                            let state = match self.chat.text_states.get(&key) {
+                                Some(state) => state.clone(),
+                                None => {
+                                    let text = message.blocks[index].as_text().unwrap_or_default();
+                                    let state = cx.new(|cx| TextViewState::markdown(text, cx));
+                                    self.chat.text_states.insert(key.clone(), state.clone());
+                                    state
+                                }
                             };
+                            let view = TextView::new(&state);
                             block = block.child(
                                 div()
                                     .min_h(px(24.))
@@ -1447,8 +1568,10 @@ impl RelayApp {
                                                 let preview = match &attachment {
                                                     relay_engine::turn::attachments::Attachment::Image(image) => {
                                                         let cached = self.cached_image(
+                                                            staged_image_key(&image.data),
                                                             &image.media_type,
                                                             &image.data,
+                                                            cx,
                                                         );
                                                         gpui_kit::img(gpui_kit::ImageSource::Image(cached))
                                                             .w(gpui_kit::px(36.))
@@ -1584,12 +1707,13 @@ impl RelayApp {
     }
 
     fn copy_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let owned: Vec<ChatMessage> = self.messages.iter().map(|m| (**m).clone()).collect();
         let markdown = match self.conversation_id.as_deref() {
             Some(id) => self.store.export_markdown(id).unwrap_or_else(|error| {
                 tracing::warn!(%error, "could not export conversation");
-                relay_core::conversation_markdown(&self.conversation_title, &self.messages)
+                relay_core::conversation_markdown(&self.conversation_title, &owned)
             }),
-            None => relay_core::conversation_markdown(&self.conversation_title, &self.messages),
+            None => relay_core::conversation_markdown(&self.conversation_title, &owned),
         };
         if markdown.trim().is_empty() {
             return;
@@ -1752,6 +1876,21 @@ mod tests {
             output: "ok".into(),
             is_error: false,
         }
+    }
+
+    #[test]
+    fn the_fingerprint_follows_growth_of_the_last_message() {
+        use std::sync::Arc;
+        let first = Arc::new(ChatMessage::user("hello"));
+        let mut streaming = ChatMessage::assistant("m", vec![ContentBlock::text("a")], None);
+        let held = Arc::new(streaming.clone());
+        let before = messages_fingerprint(&[first.clone(), held.clone()]);
+        assert_eq!(before, messages_fingerprint(&[first.clone(), held]));
+
+        streaming.blocks = vec![ContentBlock::text("a longer answer")];
+        let grown = messages_fingerprint(&[first.clone(), Arc::new(streaming)]);
+        assert_ne!(before, grown);
+        assert_ne!(before, messages_fingerprint(&[first]));
     }
 
     #[test]

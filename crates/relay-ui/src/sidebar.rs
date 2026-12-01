@@ -26,12 +26,11 @@ impl RelayApp {
     ) -> impl IntoElement {
         let theme = cx.theme().clone();
         let search = self.sidebar.search.clone();
-        let conversations = self.conversations.clone();
         let current = self.conversation_id.clone();
 
         let mut list = v_flex().gap_0p5().px_2().pb_4();
         let mut last_group = "";
-        for summary in &conversations {
+        for summary in &self.conversations {
             let group = group_label(summary.updated_at);
             if group != last_group {
                 last_group = group;
@@ -54,8 +53,10 @@ impl RelayApp {
             ));
         }
 
-        if conversations.is_empty() {
-            let message = if self.sidebar.search.read(cx).value().trim().is_empty() {
+        if self.conversations.is_empty() {
+            let message = if self.conversations_loading {
+                "Loading…"
+            } else if self.sidebar.search.read(cx).value().trim().is_empty() {
                 "No conversations yet. Start one below."
             } else {
                 "No conversations match your search."

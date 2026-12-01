@@ -22,12 +22,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::{
-    AppContext as _, Context, Entity, InteractiveElement as _, IntoElement, KeyDownEvent,
-    ParentElement as _, Render, SharedString, Styled as _, Subscription, Task, Window, div,
+    App, AppContext as _, Context, Entity, FollowMode, InteractiveElement as _, IntoElement,
+    KeyDownEvent, ListAlignment, ListState, ParentElement as _, Render, SharedString, Styled as _,
+    Subscription, Task, Window, div, px,
 };
 use relay_core::{
     AppSettings, ChatMessage, ContentBlock, ConversationSummary, ModelSelection, PersonalityPreset,
-    Provider, ReasoningEffort, ReasoningKind, Role,
+    Provider, ReasoningEffort, ReasoningKind,
 };
 use relay_engine::turn::attachments::{self, AttachmentError, PendingAttachments};
 use relay_engine::turn::{self, TurnAccumulator, TurnOutcome, TurnUpdate};
@@ -37,11 +38,23 @@ use tokio::runtime::Handle;
 use tokio_util::sync::CancellationToken;
 
 use crate::chat::block_key;
+use crate::coalesce::{Coalescer, Decision, STREAM_RENDER_INTERVAL};
+use crate::image_cache::{BoundedCache, IMAGE_CACHE_BYTES};
 use crate::keys;
 use crate::models::{self, ModelSelect};
 use crate::settings::{SettingsEvent, SettingsView};
 use crate::streaming::{self, StartedStream};
 use crate::theme;
+
+/// Read one conversation and its messages. Runs off the UI thread at startup.
+fn fetch_conversation(
+    store: &Store,
+    id: &str,
+) -> Result<(ConversationSummary, Vec<ChatMessage>), String> {
+    let summary = store.conversation(id).map_err(|error| error.to_string())?;
+    let messages = store.messages(id).map_err(|error| error.to_string())?;
+    Ok((summary, messages))
+}
 
 /// Which primary surface is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,13 +80,15 @@ pub struct ChatState {
     /// Markdown state per text block of an assistant message, keyed by
     /// [`crate::chat::block_key`].
     pub(crate) text_states: HashMap<String, Entity<TextViewState>>,
-    /// Decoded image cache keyed by a hash of (media type, base64 data).
-    pub(crate) image_cache: HashMap<String, std::sync::Arc<gpui_kit::Image>>,
+    /// Decoded images keyed by (message id, image index within the message),
+    /// bounded by total bytes. Staged attachments use their own key space.
+    pub(crate) image_cache: BoundedCache<ImageKey, Arc<gpui_kit::Image>>,
     /// Markdown state per reasoning block, keyed like `text_states`.
     pub(crate) thinking_states: HashMap<String, Entity<TextViewState>>,
     /// Reasoning blocks (by block key) that are expanded.
     pub(crate) expanded: HashSet<String>,
-    pub(crate) scroll: gpui_kit::ScrollHandle,
+    /// Virtualized transcript: one list item per message.
+    pub(crate) transcript: ListState,
     pub(crate) presets: Vec<PersonalityPreset>,
     pub(crate) terminal_open: bool,
     pub(crate) terminal: Option<crate::terminal::ShellSession>,
@@ -82,12 +97,25 @@ pub struct ChatState {
     pub(crate) terminal_task: Option<Task<()>>,
 }
 
+/// Cache key of a decoded image: the owning message (or `"staged"`) and the
+/// image's position within it.
+pub(crate) type ImageKey = (String, usize);
+
 impl ChatState {
-    fn clear_caches(&mut self) {
+    fn clear_caches(&mut self, cx: &mut App) {
         self.text_states.clear();
         self.thinking_states.clear();
-        self.image_cache.clear();
+        for image in self.image_cache.drain() {
+            gpui_kit::ImageSource::Image(image).remove_asset(cx);
+        }
         self.expanded.clear();
+    }
+
+    /// Point the transcript at a conversation of `len` messages, scrolled to
+    /// the end and following new content.
+    pub(crate) fn reset_transcript(&mut self, len: usize) {
+        self.transcript.reset(len);
+        self.transcript.set_follow_mode(FollowMode::Tail);
     }
 
     /// Forget the render state of every block of one message.
@@ -120,7 +148,13 @@ pub struct RelayApp {
     pub(crate) conversations: Vec<ConversationSummary>,
     pub(crate) conversation_id: Option<String>,
     pub(crate) conversation_title: String,
-    pub(crate) messages: Vec<ChatMessage>,
+    /// Shared so rendering and the stream mirror never deep-copy a message.
+    pub(crate) messages: Vec<Arc<ChatMessage>>,
+    /// The latest conversation is still being read from disk (first frame is
+    /// already up); the transcript shows a blank pane instead of the welcome.
+    pub(crate) restoring: bool,
+    /// The sidebar list is still being read from disk.
+    pub(crate) conversations_loading: bool,
     /// Files staged in the composer but not yet sent.
     pub(crate) pending_attachments: PendingAttachments,
     /// Model used when no conversation has been saved yet.
@@ -138,6 +172,19 @@ pub struct RelayApp {
     pub(crate) chat: ChatState,
     pub(crate) settings_view: Option<Entity<SettingsView>>,
     stream: Option<ActiveStream>,
+    /// Rate limit for re-rendering while a response streams in.
+    stream_render: Coalescer,
+    stream_render_task: Option<Task<()>>,
+    first_frame_traced: bool,
+    /// Last computed context meter and session totals, keyed by a fingerprint
+    /// of the transcript (see `chat::messages_fingerprint`).
+    pub(crate) usage_cache: std::cell::Cell<
+        Option<(
+            u64,
+            relay_engine::turn::context::ContextUsage,
+            relay_engine::turn::context::SessionTokens,
+        )>,
+    >,
     /// A dismissible message shown above the composer.
     pub(crate) notice: Option<String>,
     /// Message currently being edited: (message_id, input_state).
@@ -170,8 +217,10 @@ impl RelayApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let conversations = store.list_conversations().unwrap_or_default();
+        // Only what the first frame needs is read here. The sidebar list and
+        // the latest conversation's messages load right after it.
         let latest = store.latest_conversation().ok().flatten();
+        crate::startup::mark("latest conversation found");
         let presets = store
             .presets()
             .unwrap_or_else(|_| relay_core::builtin_presets());
@@ -213,10 +262,12 @@ impl RelayApp {
             runtime,
             settings,
             view: View::Chat,
-            conversations,
+            conversations: Vec::new(),
             conversation_id: None,
             conversation_title: "New chat".to_owned(),
             messages: Vec::new(),
+            restoring: latest.is_some(),
+            conversations_loading: true,
             pending_attachments: PendingAttachments::new(),
             draft_model: initial_model,
             workspace_folder: PathBuf::new(),
@@ -235,10 +286,10 @@ impl RelayApp {
                 reasoning_select,
                 approval_select,
                 text_states: HashMap::new(),
-                image_cache: HashMap::new(),
+                image_cache: BoundedCache::new(IMAGE_CACHE_BYTES),
                 thinking_states: HashMap::new(),
                 expanded: HashSet::new(),
-                scroll: gpui_kit::ScrollHandle::new(),
+                transcript: ListState::new(0, ListAlignment::Top, px(300.)),
                 presets,
                 terminal_open: false,
                 terminal: None,
@@ -248,11 +299,16 @@ impl RelayApp {
             },
             settings_view: None,
             stream: None,
+            stream_render: Coalescer::new(STREAM_RENDER_INTERVAL),
+            stream_render_task: None,
+            first_frame_traced: false,
+            usage_cache: std::cell::Cell::new(None),
             notice: None,
             editing: None,
-            cloud_keys_ready: Provider::CLOUD
-                .iter()
-                .any(|provider| keys::source(*provider).is_set()),
+            // Optimistic until the keyring answers (see `check_cloud_keys`), so
+            // the welcome screen does not flash a "no key" hint at users who
+            // have one.
+            cloud_keys_ready: true,
             model_subscription: None,
             reasoning_subscription: None,
             approval_subscription: None,
@@ -274,13 +330,81 @@ impl RelayApp {
         // Bundled model is prepared lazily (on demand) to keep idle RAM low;
         // its status is only watched while a prepare task runs.
         app.spawn_memory_summarizer();
-        if let Some(summary) = latest {
-            app.load_conversation_data(&summary.id, window, cx);
-            app.rebuild_model_select(window, cx);
-            app.rebuild_reasoning_select(window, cx);
-        }
-
+        app.restore_after_first_frame(latest.map(|summary| summary.id), window, cx);
+        app.check_cloud_keys(cx);
+        crate::startup::mark("app view built");
         app
+    }
+
+    /// Read the sidebar list and the latest conversation on a worker thread
+    /// once the first frame is up, then apply them.
+    fn restore_after_first_frame(
+        &self,
+        latest: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let store = self.store.clone();
+        let runtime = self.runtime.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            // Let the first frame render before touching the database again.
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(1))
+                .await;
+            let job = runtime.spawn_blocking(move || {
+                let list = store.list_conversations().unwrap_or_default();
+                let conversation = latest.map(|id| fetch_conversation(&store, &id));
+                (list, conversation)
+            });
+            let Ok((list, conversation)) = job.await else {
+                return;
+            };
+            crate::startup::mark("conversations read");
+            let _ = this.update_in(cx, |this, window, cx| {
+                // The user may already have searched, opened a chat, or
+                // started one while this was loading.
+                if this.conversations_loading {
+                    this.conversations_loading = false;
+                    if this.sidebar.search.read(cx).value().trim().is_empty() {
+                        this.conversations = list;
+                    } else {
+                        this.refresh_conversations(cx);
+                    }
+                }
+                if this.restoring {
+                    this.restoring = false;
+                    if let Some(Ok((summary, messages))) = conversation {
+                        this.apply_loaded_conversation(summary, messages, window, cx);
+                        this.rebuild_model_select(window, cx);
+                        this.rebuild_reasoning_select(window, cx);
+                    }
+                }
+                cx.notify();
+                crate::startup::mark("conversation applied");
+            });
+        })
+        .detach();
+    }
+
+    /// Whether any cloud provider has a usable credential. This can reach the
+    /// OS keyring over D-Bus, so it runs off the UI thread.
+    fn check_cloud_keys(&self, cx: &mut Context<Self>) {
+        let job = self.runtime.spawn_blocking(|| {
+            Provider::CLOUD
+                .iter()
+                .any(|provider| keys::source(*provider).is_set())
+        });
+        cx.spawn(async move |this, cx| {
+            if let Ok(ready) = job.await {
+                let _ = this.update(cx, |this, cx| {
+                    if this.cloud_keys_ready != ready {
+                        this.cloud_keys_ready = ready;
+                        cx.notify();
+                    }
+                });
+            }
+        })
+        .detach();
     }
 
     fn spawn_memory_summarizer(&self) {
@@ -577,25 +701,29 @@ impl RelayApp {
             Ok(items) => self.conversations = items,
             Err(error) => tracing::warn!(%error, "could not refresh conversation list"),
         }
+        self.conversations_loading = false;
         cx.notify();
     }
 
     fn load_conversation_data(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let summary = match self.store.conversation(id) {
-            Ok(summary) => summary,
+        let (summary, messages) = match fetch_conversation(&self.store, id) {
+            Ok(loaded) => loaded,
             Err(error) => {
                 tracing::warn!(%error, "could not open conversation");
                 return;
             }
         };
-        let messages = match self.store.messages(id) {
-            Ok(messages) => messages,
-            Err(error) => {
-                tracing::warn!(%error, "could not read conversation messages");
-                return;
-            }
-        };
+        self.apply_loaded_conversation(summary, messages, window, cx);
+    }
 
+    fn apply_loaded_conversation(
+        &mut self,
+        summary: ConversationSummary,
+        messages: Vec<ChatMessage>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.restoring = false;
         self.conversation_id = Some(summary.id.clone());
         self.conversation_title = summary.title.clone();
         self.draft_model = summary.model_slug.clone();
@@ -604,9 +732,10 @@ impl RelayApp {
             relay_core::platform::home_dir().as_deref(),
         );
         self.apply_workspace_folder(folder);
-        self.messages = messages;
-        self.chat.clear_caches();
-        self.build_render_caches(cx);
+        self.messages = messages.into_iter().map(Arc::new).collect();
+        // Markdown state for each message is built when it first renders.
+        self.chat.clear_caches(cx);
+        self.chat.reset_transcript(self.messages.len());
         self.notice = None;
 
         let slug = summary.model_slug.clone();
@@ -614,29 +743,6 @@ impl RelayApp {
             state.set_selected_value(&slug, window, cx);
         });
         cx.notify();
-    }
-
-    fn build_render_caches(&mut self, cx: &mut Context<Self>) {
-        for index in 0..self.messages.len() {
-            if self.messages[index].role != Role::Assistant {
-                continue;
-            }
-            let id = self.messages[index].id.clone();
-            for (block_index, block) in self.messages[index].blocks.iter().enumerate() {
-                let key = block_key(&id, block_index);
-                match block {
-                    ContentBlock::Text { text } if !text.trim().is_empty() => {
-                        let state = cx.new(|cx| TextViewState::markdown(text, cx));
-                        self.chat.text_states.insert(key, state);
-                    }
-                    ContentBlock::Thinking { text, .. } if !text.trim().is_empty() => {
-                        let state = cx.new(|cx| TextViewState::markdown(text, cx));
-                        self.chat.thinking_states.insert(key, state);
-                    }
-                    _ => {}
-                }
-            }
-        }
     }
 
     /// Open a conversation and synchronize the pickers.
@@ -650,7 +756,6 @@ impl RelayApp {
         self.load_conversation_data(&id, window, cx);
         self.rebuild_model_select(window, cx);
         self.rebuild_reasoning_select(window, cx);
-        self.chat.scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -659,8 +764,10 @@ impl RelayApp {
         self.abandon_stream();
         self.conversation_id = None;
         self.conversation_title = "New chat".to_owned();
+        self.restoring = false;
         self.messages.clear();
-        self.chat.clear_caches();
+        self.chat.clear_caches(cx);
+        self.chat.reset_transcript(0);
         self.draft_model = self.settings.default_model.clone();
         self.reset_draft_workspace();
         self.notice = None;
@@ -697,6 +804,8 @@ impl RelayApp {
         if let Some(stream) = self.stream.take() {
             stream.cancel.cancel();
         }
+        self.stream_render_task = None;
+        self.stream_render.reset();
     }
 
     pub(crate) fn respond_tool_approval(&mut self, allow: bool, cx: &mut Context<Self>) {
@@ -943,9 +1052,7 @@ impl RelayApp {
                         this.apply_settings(settings.as_ref().clone(), window, cx);
                     }
                     SettingsEvent::KeysChanged => {
-                        this.cloud_keys_ready = Provider::CLOUD
-                            .iter()
-                            .any(|provider| keys::source(*provider).is_set());
+                        this.check_cloud_keys(cx);
                         cx.notify();
                     }
                     SettingsEvent::Cleared => {
@@ -953,7 +1060,8 @@ impl RelayApp {
                         this.conversation_id = None;
                         this.conversation_title = "New chat".to_owned();
                         this.messages.clear();
-                        this.chat.clear_caches();
+                        this.chat.clear_caches(cx);
+                        this.chat.reset_transcript(0);
                         this.draft_model = this.settings.default_model.clone();
                         this.reset_draft_workspace();
                         this.refresh_conversations(cx);
@@ -979,9 +1087,7 @@ impl RelayApp {
         self.settings = settings;
         self.settings.last_workspace = last_workspace;
         self.persist_settings();
-        self.cloud_keys_ready = Provider::CLOUD
-            .iter()
-            .any(|provider| keys::source(*provider).is_set());
+        self.check_cloud_keys(cx);
         if self.conversation_id.is_none() {
             self.draft_model = self.settings.default_model.clone();
         }
@@ -1038,6 +1144,11 @@ impl RelayApp {
 
     /// Send the composer contents to the selected model.
     pub(crate) fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.restoring {
+            // The last conversation is still being read; the draft stays in
+            // the composer and a second press goes through.
+            return;
+        }
         if self.stream.is_some() {
             window.push_notification(
                 Notification::info("Relay is still answering. Stop the response first."),
@@ -1107,7 +1218,7 @@ impl RelayApp {
         if let Some(title) = outcome.title {
             self.conversation_title = title;
         }
-        self.messages.push(user);
+        self.messages.push(Arc::new(user));
         // The message is saved: now the attachments are spent.
         self.pending_attachments.take();
         self.chat
@@ -1205,19 +1316,18 @@ impl RelayApp {
         }
     }
 
-    /// Decode (once) and cache an image for rendering.
+    /// Decode (once) and cache an image for rendering. The caller supplies a
+    /// stable key (see [`ImageKey`]), so nothing is hashed per render. The cache
+    /// is bounded; evicted images also release GPUI's decoded copy.
     pub(crate) fn cached_image(
         &mut self,
+        key: ImageKey,
         media_type: &str,
         data: &str,
-    ) -> std::sync::Arc<gpui_kit::Image> {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        media_type.hash(&mut hasher);
-        data.hash(&mut hasher);
-        let key = hasher.finish().to_string();
+        cx: &mut App,
+    ) -> Arc<gpui_kit::Image> {
         if let Some(image) = self.chat.image_cache.get(&key) {
-            return image.clone();
+            return image;
         }
         use base64::Engine as _;
         let bytes = base64::engine::general_purpose::STANDARD
@@ -1229,12 +1339,13 @@ impl RelayApp {
             "image/gif" => gpui_kit::ImageFormat::Gif,
             _ => gpui_kit::ImageFormat::Png,
         };
-        let image = std::sync::Arc::new(gpui_kit::Image {
-            format,
-            bytes,
-            id: 0,
-        });
-        self.chat.image_cache.insert(key, image.clone());
+        // `from_bytes` gives the image a content id. GPUI keys its decoded
+        // texture by that id, so distinct images must not share one.
+        let size = bytes.len();
+        let image = Arc::new(gpui_kit::Image::from_bytes(format, bytes));
+        for evicted in self.chat.image_cache.insert(key, image.clone(), size) {
+            gpui_kit::ImageSource::Image(evicted).remove_asset(cx);
+        }
         image
     }
 
@@ -1294,12 +1405,13 @@ impl RelayApp {
         }
         // update in-memory
         if let Some(idx) = self.messages.iter().position(|m| m.id == message_id) {
-            if let Some(block) = self.messages[idx].blocks.first_mut() {
+            let message = Arc::make_mut(&mut self.messages[idx]);
+            if let Some(block) = message.blocks.first_mut() {
                 if let ContentBlock::Text { text } = block {
                     *text = new_text.clone();
                 }
             } else {
-                self.messages[idx].blocks = vec![ContentBlock::text(new_text.clone())];
+                message.blocks = vec![ContentBlock::text(new_text.clone())];
             }
             self.messages.truncate(idx + 1);
         }
@@ -1316,10 +1428,11 @@ impl RelayApp {
         let model = self.current_model();
         let memories = self.store.list_memories().unwrap_or_default();
         let workspace = relay_core::Workspace::new(&self.workspace_folder).ok();
+        let history: Vec<ChatMessage> = self.messages.iter().map(|m| (**m).clone()).collect();
         let request = relay_engine::agent::prepare_request_in(
             &self.settings,
             &model,
-            &self.messages,
+            &history,
             &self.chat.presets,
             &memories,
             workspace.as_ref(),
@@ -1333,7 +1446,7 @@ impl RelayApp {
         let acc = TurnAccumulator::for_model(&model);
         let assistant = acc.message().clone();
         let message_id = assistant.id.clone();
-        self.messages.push(assistant);
+        self.messages.push(Arc::new(assistant));
         self.chat
             .composer
             .update(cx, |composer, cx| composer.set_value("", window, cx));
@@ -1402,7 +1515,8 @@ impl RelayApp {
             cancel,
             _task: task,
         });
-        self.chat.scroll.scroll_to_bottom();
+        self.stream_render.reset();
+        self.chat.transcript.set_follow_mode(FollowMode::Tail);
         cx.notify();
     }
 
@@ -1412,13 +1526,6 @@ impl RelayApp {
         event: StreamEvent,
         cx: &mut Context<Self>,
     ) {
-        let Some(index) = self
-            .messages
-            .iter()
-            .position(|message| message.id == message_id)
-        else {
-            return;
-        };
         let Some(stream) = self
             .stream
             .as_mut()
@@ -1427,15 +1534,12 @@ impl RelayApp {
             return;
         };
         let update = stream.acc.apply(&event);
-        if !matches!(update, TurnUpdate::Notice(_) | TurnUpdate::Done { .. }) {
-            // The accumulator owns the message; mirror it for rendering.
-            self.messages[index] = stream.acc.message().clone();
-        }
+        let mut render = true;
         match update {
             TurnUpdate::Text(chunk) => {
                 // The accumulator just extended (or started) the last block,
                 // so that block's view is the one to feed.
-                let key = block_key(message_id, self.messages[index].blocks.len() - 1);
+                let key = block_key(message_id, stream.acc.message().blocks.len() - 1);
                 let state = match self.chat.text_states.get(&key) {
                     Some(state) => state.clone(),
                     None => {
@@ -1445,11 +1549,9 @@ impl RelayApp {
                     }
                 };
                 state.update(cx, |state, cx| state.push_str(chunk, cx));
-                self.chat.scroll.scroll_to_bottom();
-                cx.notify();
             }
             TurnUpdate::Thinking(chunk) => {
-                let key = block_key(message_id, self.messages[index].blocks.len() - 1);
+                let key = block_key(message_id, stream.acc.message().blocks.len() - 1);
                 let state = match self.chat.thinking_states.get(&key) {
                     Some(state) => state.clone(),
                     None => {
@@ -1459,20 +1561,52 @@ impl RelayApp {
                     }
                 };
                 state.update(cx, |state, cx| state.push_str(chunk, cx));
-                self.chat.scroll.scroll_to_bottom();
-                cx.notify();
             }
-            TurnUpdate::Usage(_) | TurnUpdate::ToolCall(_) => cx.notify(),
-            TurnUpdate::ToolResult { .. } => {
-                self.chat.scroll.scroll_to_bottom();
-                cx.notify();
-            }
+            TurnUpdate::Usage(_) | TurnUpdate::ToolCall(_) | TurnUpdate::ToolResult { .. } => {}
             TurnUpdate::Notice(notice) => {
                 self.notice = Some(notice.to_owned());
                 cx.notify();
+                render = false;
             }
-            TurnUpdate::Done { .. } => {}
+            TurnUpdate::Done { .. } => render = false,
         }
+        if render {
+            self.request_stream_render(cx);
+        }
+    }
+
+    /// Re-render for new streamed content, at most about once per frame. The
+    /// accumulator's message is mirrored into `messages` only when the render
+    /// actually happens, so a burst of deltas costs one copy, not one each.
+    fn request_stream_render(&mut self, cx: &mut Context<Self>) {
+        match self.stream_render.request(std::time::Instant::now()) {
+            Decision::FlushNow => self.flush_stream_render(cx),
+            Decision::FlushAfter(delay) => {
+                self.stream_render_task = Some(cx.spawn(async move |this, cx| {
+                    cx.background_executor().timer(delay).await;
+                    let _ = this.update(cx, |this, cx| {
+                        this.stream_render_task = None;
+                        this.flush_stream_render(cx);
+                    });
+                }));
+            }
+            Decision::Pending => {}
+        }
+    }
+
+    fn flush_stream_render(&mut self, cx: &mut Context<Self>) {
+        self.stream_render.flushed(std::time::Instant::now());
+        if let Some(stream) = &self.stream
+            && let Some(slot) = self
+                .messages
+                .iter_mut()
+                .rev()
+                .find(|message| message.id == stream.message_id)
+        {
+            // The accumulator owns the message; mirror it for rendering.
+            *slot = Arc::new(stream.acc.message().clone());
+        }
+        cx.notify();
     }
 
     fn finish_stream(&mut self, message_id: &str, error: Option<String>, cx: &mut Context<Self>) {
@@ -1486,6 +1620,9 @@ impl RelayApp {
         let Some(stream) = self.stream.take() else {
             return;
         };
+        // The final state is rendered below; a pending coalesced render is moot.
+        self.stream_render_task = None;
+        self.stream_render.reset();
         if let Some(req) = self.pending_approval.take() {
             let _ = req.respond.send(false);
         }
@@ -1508,7 +1645,7 @@ impl RelayApp {
             {
                 tracing::warn!(%error, "could not save assistant message");
             }
-            self.messages[index] = finished.message;
+            self.messages[index] = Arc::new(finished.message);
         } else {
             self.messages.remove(index);
             self.chat.drop_message_states(message_id);
@@ -1518,7 +1655,6 @@ impl RelayApp {
             self.conversation_title = summary.title;
         }
         self.refresh_conversations(cx);
-        self.chat.scroll.scroll_to_bottom();
         cx.notify();
     }
 
@@ -1582,7 +1718,8 @@ impl RelayApp {
                                     app.conversation_id = None;
                                     app.conversation_title = "New chat".to_owned();
                                     app.messages.clear();
-                                    app.chat.clear_caches();
+                                    app.chat.clear_caches(cx);
+                                    app.chat.reset_transcript(0);
                                     app.draft_model = app.settings.default_model.clone();
                                     app.reset_draft_workspace();
                                 }
@@ -1616,6 +1753,12 @@ impl RelayApp {
 
 impl Render for RelayApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.first_frame_traced && crate::startup::enabled() {
+            self.first_frame_traced = true;
+            crate::startup::mark("first render started");
+            // Runs once this frame has been drawn.
+            window.on_next_frame(|_, _| crate::startup::mark("first frame drawn"));
+        }
         if self.bundled_needs_refresh {
             self.apply_bundled_ready(window, cx);
         }

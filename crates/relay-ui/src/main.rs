@@ -8,7 +8,9 @@ mod app;
 mod bundled;
 mod chat;
 mod close;
+mod coalesce;
 mod fonts;
+mod image_cache;
 mod keys;
 mod mcp;
 mod models;
@@ -16,6 +18,7 @@ mod schedule;
 mod search;
 mod settings;
 mod sidebar;
+mod startup;
 mod streaming;
 mod terminal;
 mod theme;
@@ -64,7 +67,24 @@ fn restrict_umask() {
 #[cfg(not(unix))]
 fn restrict_umask() {}
 
+/// Unlock the vault, open the database, and load the settings.
+fn boot() -> Result<(Store, relay_core::AppSettings), String> {
+    let vault = vault::Vault::init()
+        .map_err(|error| format!("Relay could not unlock its encryption key: {error}"))?;
+    startup::mark("keyring/vault ready");
+    let database_key = vault
+        .database_key()
+        .map_err(|error| format!("Relay could not derive its database key: {error}"))?;
+    let store = Store::open_default(&database_key)
+        .map_err(|error| format!("Relay could not open its database: {error}"))?;
+    startup::mark("store opened");
+    let settings = store.load_settings().unwrap_or_default();
+    startup::mark("settings loaded");
+    Ok((store, settings))
+}
+
 fn main() -> ExitCode {
+    startup::init();
     if let Some(argument) = std::env::args().nth(1) {
         match argument.as_str() {
             "--version" | "-V" => {
@@ -85,6 +105,7 @@ fn main() -> ExitCode {
         }
     }
 
+    startup::mark("arguments parsed");
     restrict_umask();
 
     // Explorer and Finder launch apps with an unrelated working directory
@@ -100,6 +121,7 @@ fn main() -> ExitCode {
         .with_env_filter(filter)
         .with_target(false)
         .init();
+    startup::mark("logging ready");
 
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -114,39 +136,43 @@ fn main() -> ExitCode {
         }
     };
     let handle = runtime.handle().clone();
-
-    let vault = match vault::Vault::init() {
-        Ok(vault) => vault,
-        Err(error) => {
-            eprintln!("Relay could not unlock its encryption key: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let database_key = match vault.database_key() {
-        Ok(key) => key,
-        Err(error) => {
-            eprintln!("Relay could not derive its database key: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-    let store = match Store::open_default(&database_key) {
-        Ok(store) => store,
-        Err(error) => {
-            eprintln!("Relay could not open its database: {error}");
-            return ExitCode::FAILURE;
-        }
-    };
-
-    let settings = store.load_settings().unwrap_or_default();
-    let _appearance = settings.appearance;
-
-    let bundled = std::sync::Arc::new(std::sync::Mutex::new(bundled::BundledState::default()));
+    startup::mark("runtime built");
 
     // Daemon / background mode: serve the shared engine over local IPC and
     // run without a window. Native clients discover the endpoint through the
     // runtime directory written by `relay-daemon`.
     let daemon = std::env::args().any(|a| a == "--daemon" || a == "--background");
+
+    // Unlocking the keyring and opening the encrypted database is the slowest
+    // part of boot. With a window it runs on its own thread while the GUI
+    // platform starts up (display connection, fonts), and is joined just
+    // before the window needs the settings.
+    let boot_job = if daemon {
+        None
+    } else {
+        std::thread::Builder::new()
+            .name("relay-boot".into())
+            .spawn(boot)
+            .ok()
+    };
+    let booted = if daemon || boot_job.is_none() {
+        match boot() {
+            Ok(booted) => Some(booted),
+            Err(message) => {
+                eprintln!("{message}");
+                return ExitCode::FAILURE;
+            }
+        }
+    } else {
+        None
+    };
+
+    let bundled = std::sync::Arc::new(std::sync::Mutex::new(bundled::BundledState::default()));
+
     if daemon {
+        let Some((store, settings)) = booted else {
+            return ExitCode::FAILURE;
+        };
         // The daemon needs its tools from the first request, so it starts MCP
         // servers before serving (the window path starts them afterwards).
         mcp::init_global(&settings.mcp_servers);
@@ -168,9 +194,30 @@ fn main() -> ExitCode {
         };
     }
 
+    startup::mark("starting the UI");
+    let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let failed_in_run = failed.clone();
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(move |cx| {
+            startup::mark("UI framework running");
+            let booted = match (booted, boot_job) {
+                (Some(booted), _) => Ok(booted),
+                (None, Some(job)) => job
+                    .join()
+                    .unwrap_or_else(|_| Err("Relay's startup thread stopped unexpectedly".into())),
+                (None, None) => Err("Relay could not start".into()),
+            };
+            let (store, settings) = match booted {
+                Ok(booted) => booted,
+                Err(message) => {
+                    eprintln!("{message}");
+                    failed_in_run.store(true, std::sync::atomic::Ordering::Relaxed);
+                    cx.quit();
+                    return;
+                }
+            };
+            startup::mark("settings ready for the window");
             gpui_kit::init(cx);
             fonts::register_for(cx, &settings);
             theme::install_typography(cx, &settings);
@@ -199,6 +246,7 @@ fn main() -> ExitCode {
                 cx.new(|cx| RelayApp::new(store, handle, settings, bundled, window, cx))
             }) {
                 Ok((window, _)) => {
+                    startup::mark("window created");
                     let _ = window.update(cx, |_, window, _| window.activate_window());
                     // MCP servers start in the background once the window is
                     // up; turns see their tools as each one becomes ready.
@@ -211,5 +259,8 @@ fn main() -> ExitCode {
         });
 
     drop(runtime);
+    if failed.load(std::sync::atomic::Ordering::Relaxed) {
+        return ExitCode::FAILURE;
+    }
     ExitCode::SUCCESS
 }

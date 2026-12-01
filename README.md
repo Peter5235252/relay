@@ -149,6 +149,10 @@ cargo build --release --locked -p relay-cli
 Run an application from the checkout with `cargo run -p relay-ui` or
 `cargo run -p relay-cli --bin relay-cli`.
 
+To see where desktop startup time goes, launch `relay` with
+`RELAY_STARTUP_TRACE=1`: it prints the milliseconds elapsed at each boot step
+(keyring, database, window, first frame) to stderr, and nothing otherwise.
+
 ## Command line
 
 The terminal client shares the same engine, settings store, history, keys, and

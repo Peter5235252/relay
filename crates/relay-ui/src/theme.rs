@@ -83,7 +83,18 @@ pub fn install_typography(cx: &mut App, settings: &relay_core::AppSettings) {
         theme.mono_font_size = px((settings.font_size - 2.0).max(10.0));
         theme.radius = px(8.);
         theme.radius_lg = px(12.);
+        theme.cursor_blink = caret_blink();
     });
+}
+
+/// How long a focused caret keeps blinking after the last keystroke or click.
+const CARET_IDLE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// The caret blinks while the user is active, then stays solid. A caret that
+/// blinks forever repaints the window twice a second and wakes the CPU for as
+/// long as an input keeps focus (the composer is focused by default).
+pub fn caret_blink() -> gpui_kit::component::input::CursorBlink {
+    gpui_kit::component::input::CursorBlink::default().with_idle_timeout(CARET_IDLE_TIMEOUT)
 }
 
 /// Apply appearance mode then reapply all user customizations.

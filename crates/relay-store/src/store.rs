@@ -935,13 +935,19 @@ fn remove_sidecars(path: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Newest-activity conversation summaries. The inner query picks the page of
+/// conversations first, so the per-row subqueries (message count and preview)
+/// run for those rows only, and the preview reads a bounded prefix of the last
+/// message rather than all of it.
 const SUMMARY_QUERY: &str = "SELECT c.id, c.title, c.model_slug, c.created_at, c.updated_at,
         (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id),
-        (SELECT m.search_text FROM messages m
+        (SELECT substr(m.search_text, 1, 2000) FROM messages m
          WHERE m.conversation_id = c.id
          ORDER BY m.position DESC LIMIT 1),
         c.pinned, c.archived, c.workspace_path
-    FROM conversations c WHERE c.archived = 0 ORDER BY c.pinned DESC, c.updated_at DESC LIMIT ?1";
+    FROM (SELECT * FROM conversations WHERE archived = 0
+          ORDER BY pinned DESC, updated_at DESC LIMIT ?1) c
+    ORDER BY c.pinned DESC, c.updated_at DESC";
 
 struct RawSummary {
     id: String,
@@ -1111,8 +1117,54 @@ CREATE TABLE IF NOT EXISTS memories (
 );
 "#;
 
-fn sync_builtin_presets(conn: &Connection) -> Result<()> {
-    for preset in builtin_presets() {
+/// Settings key holding the fingerprint of the built-in presets last written.
+const PRESETS_FINGERPRINT_KEY: &str = "builtin_presets_fingerprint";
+
+/// A stable fingerprint of the built-in preset contents (FNV-1a, 64 bit).
+fn builtin_presets_fingerprint(presets: &[PersonalityPreset]) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut feed = |bytes: &[u8]| {
+        for byte in bytes.iter().chain(&[0u8]) {
+            hash ^= u64::from(*byte);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    for preset in presets {
+        feed(preset.id.as_bytes());
+        feed(preset.name.as_bytes());
+        feed(preset.description.as_bytes());
+        feed(preset.instructions.as_bytes());
+    }
+    format!("{hash:016x}")
+}
+
+/// Write the built-in presets, unless they are already up to date.
+///
+/// Returns whether anything was written. The built-ins cannot be edited or
+/// deleted through the store, so an unchanged fingerprint and the expected row
+/// count mean the table is already right, and opening the database does no
+/// writes.
+fn sync_builtin_presets(conn: &Connection) -> Result<bool> {
+    let presets = builtin_presets();
+    let fingerprint = builtin_presets_fingerprint(&presets);
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT value FROM settings WHERE key = ?1",
+            params![PRESETS_FINGERPRINT_KEY],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if stored.as_deref() == Some(fingerprint.as_str()) {
+        let rows: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM presets WHERE builtin = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        if usize::try_from(rows).is_ok_and(|rows| rows == presets.len()) {
+            return Ok(false);
+        }
+    }
+    for preset in &presets {
         conn.execute(
             "INSERT INTO presets (id, name, description, instructions, builtin, created_at)
              VALUES (?1, ?2, ?3, ?4, 1, ?5)
@@ -1130,7 +1182,12 @@ fn sync_builtin_presets(conn: &Connection) -> Result<()> {
             ],
         )?;
     }
-    Ok(())
+    conn.execute(
+        "INSERT INTO settings (key, value) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![PRESETS_FINGERPRINT_KEY, fingerprint],
+    )?;
+    Ok(true)
 }
 
 fn fts_query(input: &str) -> Option<String> {
@@ -1282,5 +1339,74 @@ mod workspace_migration_tests {
         .expect("pre-add");
         let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("upgrade");
         assert_eq!(store.conversation("old").expect("old").workspace, None);
+    }
+
+    #[test]
+    fn builtin_presets_sync_only_when_they_changed() {
+        let conn = Connection::open_in_memory().expect("memory");
+        let mut conn = conn;
+        migrate(&mut conn).expect("migrate");
+        assert!(
+            sync_builtin_presets(&conn).expect("first"),
+            "first open writes"
+        );
+        assert!(
+            !sync_builtin_presets(&conn).expect("second"),
+            "second open skips"
+        );
+
+        // A different fingerprint (new built-in text) forces a rewrite.
+        conn.execute(
+            "UPDATE settings SET value = 'old' WHERE key = ?1",
+            params![PRESETS_FINGERPRINT_KEY],
+        )
+        .expect("age");
+        assert!(sync_builtin_presets(&conn).expect("third"));
+        assert!(!sync_builtin_presets(&conn).expect("fourth"));
+
+        // A missing built-in row is repaired even if the fingerprint matches.
+        conn.execute("DELETE FROM presets WHERE builtin = 1 AND rowid = (SELECT MIN(rowid) FROM presets WHERE builtin = 1)", [])
+            .expect("delete one");
+        assert!(sync_builtin_presets(&conn).expect("fifth"));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM presets WHERE builtin = 1", [], |r| {
+                r.get(0)
+            })
+            .expect("count");
+        assert_eq!(
+            usize::try_from(count).expect("count"),
+            builtin_presets().len()
+        );
+    }
+
+    #[test]
+    fn fingerprint_changes_with_preset_text() {
+        let mut presets = builtin_presets();
+        let before = builtin_presets_fingerprint(&presets);
+        presets[0].instructions.push('!');
+        assert_ne!(before, builtin_presets_fingerprint(&presets));
+    }
+
+    #[test]
+    fn version_four_database_keeps_the_message_position_index() {
+        let conn = old_connection(4);
+        let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("open");
+        let conn = store.conn().expect("conn");
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT m.search_text FROM messages m
+                 WHERE m.conversation_id = 'x' ORDER BY m.position DESC LIMIT 1",
+            )
+            .expect("plan")
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("collect");
+        let plan = plan.join(" | ");
+        assert!(
+            plan.contains("USING INDEX") || plan.contains("USING COVERING INDEX"),
+            "{plan}"
+        );
+        assert!(!plan.contains("SCAN"), "{plan}");
     }
 }
