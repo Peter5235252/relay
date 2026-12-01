@@ -5,6 +5,7 @@
 //! `settings`; this module holds the behavior they share.
 
 use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use gpui_kit::assets::IconName;
@@ -124,6 +125,9 @@ pub struct RelayApp {
     pub(crate) pending_attachments: PendingAttachments,
     /// Model used when no conversation has been saved yet.
     pub(crate) draft_model: String,
+    /// Folder the agent tools work in for the open conversation (or the
+    /// draft). Saved on the conversation when the first message is sent.
+    pub(crate) workspace_folder: std::path::PathBuf,
     pub(crate) sidebar: SidebarState,
     pub(crate) sidebar_collapsed: bool,
     pub(crate) bulk_select_mode: bool,
@@ -212,6 +216,7 @@ impl RelayApp {
             messages: Vec::new(),
             pending_attachments: PendingAttachments::new(),
             draft_model: initial_model,
+            workspace_folder: PathBuf::new(),
             sidebar: SidebarState {
                 search,
                 scroll: gpui_kit::ScrollHandle::new(),
@@ -259,6 +264,7 @@ impl RelayApp {
             _subscriptions: Vec::new(),
         };
 
+        app.reset_draft_workspace();
         app.attach_subscriptions(window, cx);
         app.close_guard.install(window, cx);
         // Bundled model is prepared lazily (on demand) to keep idle RAM low.
@@ -565,6 +571,10 @@ impl RelayApp {
         self.conversation_id = Some(summary.id.clone());
         self.conversation_title = summary.title.clone();
         self.draft_model = summary.model_slug.clone();
+        self.workspace_folder = crate::workspace_folder::effective_folder(
+            summary.workspace.as_deref(),
+            relay_core::platform::home_dir().as_deref(),
+        );
         self.messages = messages;
         self.chat.clear_caches();
         self.build_render_caches(cx);
@@ -623,6 +633,7 @@ impl RelayApp {
         self.messages.clear();
         self.chat.clear_caches();
         self.draft_model = self.settings.default_model.clone();
+        self.reset_draft_workspace();
         self.notice = None;
         self.rebuild_model_select(window, cx);
         self.rebuild_reasoning_select(window, cx);
@@ -908,6 +919,7 @@ impl RelayApp {
                         this.messages.clear();
                         this.chat.clear_caches();
                         this.draft_model = this.settings.default_model.clone();
+                        this.reset_draft_workspace();
                         this.refresh_conversations(cx);
                         this.rebuild_model_select(window, cx);
                         this.rebuild_reasoning_select(window, cx);
@@ -926,7 +938,10 @@ impl RelayApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // The settings screen has no folder picker; keep the app's value.
+        let last_workspace = self.settings.last_workspace.take();
         self.settings = settings;
+        self.settings.last_workspace = last_workspace;
         self.persist_settings();
         self.cloud_keys_ready = Provider::CLOUD
             .iter()
@@ -1014,9 +1029,16 @@ impl RelayApp {
             return;
         }
 
+        if !self.workspace_folder_ready(cx) {
+            return;
+        }
+
         let conversation_id = match self.conversation_id.clone() {
             Some(id) => id,
-            None => match self.store.create_conversation(&model.slug) {
+            None => match self.store.create_conversation_in(
+                &model.slug,
+                Some(self.workspace_folder.to_string_lossy().as_ref()),
+            ) {
                 Ok(id) => {
                     self.conversation_id = Some(id.clone());
                     id
@@ -1057,6 +1079,72 @@ impl RelayApp {
         self.refresh_conversations(cx);
 
         self.generate(conversation_id, window, cx);
+    }
+
+    /// Start a new draft in the last folder chosen, or home if it is gone.
+    fn reset_draft_workspace(&mut self) {
+        self.workspace_folder = crate::workspace_folder::draft_folder(
+            self.settings.last_workspace.as_deref(),
+            relay_core::platform::home_dir().as_deref(),
+            Path::is_dir,
+        );
+    }
+
+    /// Whether the conversation's folder still exists. When it does not, the
+    /// send is refused with a notice; the composer and attachments are kept.
+    fn workspace_folder_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.workspace_folder.is_dir() {
+            return true;
+        }
+        self.notice = Some(crate::workspace_folder::missing_message(
+            &self.workspace_folder,
+        ));
+        cx.notify();
+        false
+    }
+
+    /// Ask for a folder and make it the conversation's workspace.
+    pub(crate) fn open_workspace_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.stream.is_some() {
+            return;
+        }
+        use gpui_kit::PathPromptOptions;
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Choose workspace folder".into()),
+        });
+        cx.spawn(
+            async move |this: gpui_kit::WeakEntity<Self>, cx: &mut gpui_kit::AsyncApp| {
+                if let Ok(Ok(Some(paths))) = rx.await
+                    && let Some(path) = paths.into_iter().next()
+                {
+                    let _ = this.update(cx, |this, cx| this.set_workspace_folder(path, cx));
+                }
+            },
+        )
+        .detach();
+        let _ = window;
+    }
+
+    fn set_workspace_folder(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
+        if self.stream.is_some() {
+            return;
+        }
+        let text = folder.to_string_lossy().into_owned();
+        if let Some(id) = self.conversation_id.as_deref()
+            && let Err(error) = self.store.set_conversation_workspace(id, Some(&text))
+        {
+            self.notice = Some(format!("Could not save the workspace folder: {error}"));
+            cx.notify();
+            return;
+        }
+        self.workspace_folder = folder;
+        self.settings.last_workspace = Some(text);
+        self.persist_settings();
+        self.notice = None;
+        self.refresh_conversations(cx);
     }
 
     pub(crate) fn attach_files(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
@@ -1142,6 +1230,9 @@ impl RelayApp {
         if !self.bundled_preflight(&model, cx) {
             return;
         }
+        if !self.workspace_folder_ready(cx) {
+            return;
+        }
         if let Err(error) = self
             .store
             .update_message_text(&conversation_id, &message_id, &new_text)
@@ -1179,8 +1270,7 @@ impl RelayApp {
     ) {
         let model = self.current_model();
         let memories = self.store.list_memories().unwrap_or_default();
-        // Phase A: the workspace root is the process working directory.
-        let workspace = relay_core::Workspace::from_current_dir();
+        let workspace = relay_core::Workspace::new(&self.workspace_folder).ok();
         let request = relay_engine::agent::prepare_request_in(
             &self.settings,
             &model,
@@ -1449,6 +1539,7 @@ impl RelayApp {
                                     app.messages.clear();
                                     app.chat.clear_caches();
                                     app.draft_model = app.settings.default_model.clone();
+                                    app.reset_draft_workspace();
                                 }
                                 app.refresh_conversations(cx);
                             });

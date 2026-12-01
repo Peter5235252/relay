@@ -270,6 +270,9 @@ pub struct AppSettings {
     /// Unix timestamp of the last automatic memory summary.
     #[serde(default)]
     pub last_memory_summary_at: i64,
+    /// Folder last chosen as a workspace in the desktop app.
+    #[serde(default)]
+    pub last_workspace: Option<String>,
 }
 
 impl Default for AppSettings {
@@ -301,6 +304,7 @@ impl Default for AppSettings {
             legacy_interaction_mode: None,
             mcp_servers: Vec::new(),
             last_memory_summary_at: 0,
+            last_workspace: None,
         }
     }
 }

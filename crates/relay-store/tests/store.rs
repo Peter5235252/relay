@@ -369,3 +369,55 @@ fn single_block_messages_from_older_versions_still_load() {
     let messages = store.messages(&id).expect("messages");
     assert_eq!(messages[0].text(), "I'll check.The file is gone.");
 }
+
+#[test]
+fn new_conversations_have_no_workspace_until_set() {
+    let store = store();
+    let id = store
+        .create_conversation("claude-sonnet-5-5")
+        .expect("create");
+    assert_eq!(store.conversation(&id).expect("load").workspace, None);
+
+    store
+        .set_conversation_workspace(&id, Some("/work/project"))
+        .expect("set");
+    assert_eq!(
+        store.conversation(&id).expect("load").workspace.as_deref(),
+        Some("/work/project")
+    );
+    let listed = store.list_conversations().expect("list");
+    assert_eq!(listed[0].workspace.as_deref(), Some("/work/project"));
+
+    store.set_conversation_workspace(&id, None).expect("clear");
+    assert_eq!(store.conversation(&id).expect("load").workspace, None);
+    assert!(store.set_conversation_workspace("missing", None).is_err());
+}
+
+#[test]
+fn conversation_can_be_created_with_a_workspace() {
+    let store = store();
+    let id = store
+        .create_conversation_in("claude-sonnet-5-5", Some("/work/a"))
+        .expect("create");
+    assert_eq!(
+        store.conversation(&id).expect("load").workspace.as_deref(),
+        Some("/work/a")
+    );
+    store.set_pinned(&id, true).expect("pin");
+    store.set_archived(&id, true).expect("archive");
+    let archived = store.list_archived_conversations().expect("archived");
+    assert_eq!(archived[0].workspace.as_deref(), Some("/work/a"));
+}
+
+#[test]
+fn search_results_carry_the_workspace() {
+    let store = store();
+    let id = store
+        .create_conversation_in("claude-sonnet-5-5", Some("/work/b"))
+        .expect("create");
+    store
+        .append_message(&id, &ChatMessage::user("zebrafish migration notes"))
+        .expect("append");
+    let hits = store.search_conversations("zebrafish").expect("search");
+    assert_eq!(hits[0].workspace.as_deref(), Some("/work/b"));
+}

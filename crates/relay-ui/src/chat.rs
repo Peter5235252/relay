@@ -1403,6 +1403,32 @@ impl RelayApp {
                                                     .flex_shrink_0()
                                                     .child(Select::new(&approval_select).w_full()),
                                             )
+                                            .child({
+                                                let home = relay_core::platform::home_dir();
+                                                let label = crate::workspace_folder::display_path(
+                                                    &self.workspace_folder,
+                                                    home.as_deref(),
+                                                );
+                                                let full = self.workspace_folder.display().to_string();
+                                                Button::new("workspace-folder")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(Icon::new(IconName::Folder))
+                                                    .label(SharedString::from(label))
+                                                    .tooltip(if streaming {
+                                                        SharedString::from(format!(
+                                                            "Workspace folder: {full} (locked while answering)"
+                                                        ))
+                                                    } else {
+                                                        SharedString::from(format!(
+                                                            "Workspace folder: {full}. Click to change."
+                                                        ))
+                                                    })
+                                                    .disabled(streaming)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_workspace_picker(window, cx);
+                                                    }))
+                                            })
                                             .when(
                                                 mode == AgentMode::Build
                                                     && approval == ToolApproval::All,

@@ -19,7 +19,7 @@ use crate::{DatabaseKey, Result, StoreError};
 
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
-const SCHEMA_VERSION: i32 = 3;
+const SCHEMA_VERSION: i32 = 4;
 
 /// The result of appending a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -156,15 +156,37 @@ impl Store {
 
     /// Create an empty conversation and return its id.
     pub fn create_conversation(&self, model_slug: &str) -> Result<String> {
+        self.create_conversation_in(model_slug, None)
+    }
+
+    /// Create an empty conversation with a workspace folder and return its id.
+    pub fn create_conversation_in(
+        &self,
+        model_slug: &str,
+        workspace: Option<&str>,
+    ) -> Result<String> {
         let id = uuid::Uuid::new_v4().to_string();
         let now = timestamp();
         let conn = self.conn()?;
         conn.execute(
-            "INSERT INTO conversations (id, title, model_slug, created_at, updated_at)
-             VALUES (?1, 'New chat', ?2, ?3, ?3)",
-            params![id, model_slug, now],
+            "INSERT INTO conversations (id, title, model_slug, created_at, updated_at, workspace_path)
+             VALUES (?1, 'New chat', ?2, ?3, ?3, ?4)",
+            params![id, model_slug, now, workspace],
         )?;
         Ok(id)
+    }
+
+    /// Set or clear the workspace folder of a conversation.
+    pub fn set_conversation_workspace(&self, id: &str, workspace: Option<&str>) -> Result<()> {
+        let conn = self.conn()?;
+        let changed = conn.execute(
+            "UPDATE conversations SET workspace_path = ?1 WHERE id = ?2",
+            params![workspace, id],
+        )?;
+        if changed == 0 {
+            return Err(StoreError::NotFound(id.to_owned()));
+        }
+        Ok(())
     }
 
     /// Load one conversation summary.
@@ -176,7 +198,7 @@ impl Store {
                     (SELECT m.search_text FROM messages m
                      WHERE m.conversation_id = c.id
                      ORDER BY m.position DESC LIMIT 1),
-                    c.pinned, c.archived
+                    c.pinned, c.archived, c.workspace_path
              FROM conversations c WHERE c.id = ?1",
         )?;
         let raw = stmt
@@ -255,7 +277,7 @@ impl Store {
             "SELECT c.id, c.title, c.model_slug, c.created_at, c.updated_at,
                     (SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id),
                     (SELECT m.search_text FROM messages m WHERE m.conversation_id = c.id ORDER BY m.position DESC LIMIT 1),
-                    c.pinned, c.archived
+                    c.pinned, c.archived, c.workspace_path
              FROM conversations c WHERE c.archived = 1 ORDER BY c.updated_at DESC LIMIT 300",
         )?;
         let rows = stmt.query_map([], RawSummary::from_row)?;
@@ -553,7 +575,7 @@ impl Store {
                     (SELECT m.search_text FROM messages m
                      WHERE m.conversation_id = c.id
                      ORDER BY m.position DESC LIMIT 1),
-                    c.pinned, c.archived
+                    c.pinned, c.archived, c.workspace_path
              FROM conversations c
              WHERE c.id IN (
                  SELECT conversation_id FROM messages_fts WHERE messages_fts MATCH ?1
@@ -918,7 +940,7 @@ const SUMMARY_QUERY: &str = "SELECT c.id, c.title, c.model_slug, c.created_at, c
         (SELECT m.search_text FROM messages m
          WHERE m.conversation_id = c.id
          ORDER BY m.position DESC LIMIT 1),
-        c.pinned, c.archived
+        c.pinned, c.archived, c.workspace_path
     FROM conversations c WHERE c.archived = 0 ORDER BY c.pinned DESC, c.updated_at DESC LIMIT ?1";
 
 struct RawSummary {
@@ -931,6 +953,7 @@ struct RawSummary {
     preview: Option<String>,
     pinned: i64,
     archived: i64,
+    workspace: Option<String>,
 }
 
 impl RawSummary {
@@ -945,6 +968,7 @@ impl RawSummary {
             preview: row.get(6)?,
             pinned: row.get(7)?,
             archived: row.get(8)?,
+            workspace: row.get(9)?,
         })
     }
 
@@ -966,6 +990,7 @@ impl RawSummary {
             }),
             pinned: self.pinned != 0,
             archived: self.archived != 0,
+            workspace: self.workspace,
         })
     }
 }
@@ -991,6 +1016,21 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             "ALTER TABLE conversations ADD COLUMN archived INTEGER NOT NULL DEFAULT 0",
             [],
         );
+    }
+    if version < 4 {
+        // Guard on the column list so a half-applied upgrade stays idempotent.
+        let has_column = {
+            let mut stmt = tx.prepare("PRAGMA table_info(conversations)")?;
+            let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+            let names = names.collect::<rusqlite::Result<Vec<_>>>()?;
+            names.iter().any(|name| name == "workspace_path")
+        };
+        if !has_column {
+            tx.execute(
+                "ALTER TABLE conversations ADD COLUMN workspace_path TEXT",
+                [],
+            )?;
+        }
     }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
@@ -1167,5 +1207,80 @@ mod legacy_settings_tests {
         );
         let settings = store.load_settings().expect("load");
         assert_eq!(settings.agent_mode, AgentMode::Build);
+    }
+}
+
+#[cfg(test)]
+mod workspace_migration_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+
+    /// A connection holding the schema as it was before `workspace_path`.
+    fn old_connection(version: i32) -> Connection {
+        let conn = Connection::open_in_memory().expect("memory db");
+        prepare_connection(&conn, &DatabaseKey::new([0x5a; 32])).expect("key");
+        conn.execute_batch(SCHEMA_V1).expect("v1");
+        conn.execute_batch(SCHEMA_V2).expect("v2");
+        conn.execute(
+            "INSERT INTO conversations (id, title, model_slug, created_at, updated_at)
+             VALUES ('old', 'Old chat', 'm', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            [],
+        )
+        .expect("old row");
+        conn.pragma_update(None, "user_version", version)
+            .expect("version");
+        conn
+    }
+
+    fn has_workspace_column(store: &Store) -> bool {
+        let conn = store.conn().expect("conn");
+        let mut stmt = conn
+            .prepare("PRAGMA table_info(conversations)")
+            .expect("info");
+        let names = stmt
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("rows")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("names");
+        names.iter().any(|name| name == "workspace_path")
+    }
+
+    #[test]
+    fn fresh_database_has_the_column_and_current_version() {
+        let store = Store::open_in_memory(&DatabaseKey::new([0x5a; 32])).expect("store");
+        assert!(has_workspace_column(&store));
+        let version: i32 = store
+            .conn()
+            .expect("conn")
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+    }
+
+    #[test]
+    fn old_database_upgrades_and_existing_rows_get_null() {
+        let conn = old_connection(3);
+        let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("upgrade");
+        assert!(has_workspace_column(&store));
+        assert_eq!(store.conversation("old").expect("old").workspace, None);
+        store
+            .set_conversation_workspace("old", Some("/tmp/x"))
+            .expect("set");
+        assert_eq!(
+            store.conversation("old").expect("old").workspace.as_deref(),
+            Some("/tmp/x")
+        );
+    }
+
+    #[test]
+    fn migration_is_idempotent_when_the_column_already_exists() {
+        let conn = old_connection(3);
+        conn.execute(
+            "ALTER TABLE conversations ADD COLUMN workspace_path TEXT",
+            [],
+        )
+        .expect("pre-add");
+        let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("upgrade");
+        assert_eq!(store.conversation("old").expect("old").workspace, None);
     }
 }

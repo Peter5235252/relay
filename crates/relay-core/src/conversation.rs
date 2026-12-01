@@ -26,6 +26,9 @@ pub struct ConversationSummary {
     /// Whether the conversation is archived.
     #[serde(default)]
     pub archived: bool,
+    /// Workspace folder chosen for this conversation; `None` for older chats.
+    #[serde(default)]
+    pub workspace: Option<String>,
 }
 
 impl ConversationSummary {
