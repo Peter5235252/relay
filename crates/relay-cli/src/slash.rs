@@ -163,6 +163,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         ArgKind::Words(APPROVALS_VALUES),
     ),
     cmd(
+        "workspace",
+        &[],
+        "[dir]",
+        "Show or change the workspace root for this session (clears per-path \"always allow\" approvals)",
+        ArgKind::Path,
+    ),
+    cmd(
         "thinking",
         &["t"],
         "[on|off] [--save]",

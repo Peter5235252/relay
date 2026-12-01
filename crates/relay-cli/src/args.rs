@@ -219,7 +219,7 @@ pub enum OllamaCommand {
 pub enum Parsed {
     Command(Box<Command>),
     /// One-shot whose prompt comes from piped stdin (bare `relay-cli`).
-    StdinPrompt(ChatOptions),
+    StdinPrompt(Box<ChatOptions>),
 }
 
 /// Parse `std::env::args`. On a parse error, help, or version request this
@@ -229,7 +229,8 @@ pub fn parse() -> Result<Command, ExitCode> {
     let stdin = std::io::stdin();
     match parse_from(args, stdin.is_terminal()) {
         Ok(Parsed::Command(command)) => Ok(*command),
-        Ok(Parsed::StdinPrompt(options)) => {
+        Ok(Parsed::StdinPrompt(boxed)) => {
+            let options = *boxed;
             let mut input = String::new();
             let read = stdin.lock().read_to_string(&mut input);
             let failure = match read {
@@ -412,7 +413,7 @@ fn resolve(cli: Cli, cmd: &clap::Command, stdin_is_terminal: bool) -> Result<Par
         } else if stdin_is_terminal {
             run(Command::Chat(top_options))
         } else {
-            Ok(Parsed::StdinPrompt(top_options))
+            Ok(Parsed::StdinPrompt(Box::new(top_options)))
         };
     };
     match sub {
@@ -486,6 +487,7 @@ fn merge_options(top: ChatOptions, sub: ChatOptions) -> ChatOptions {
         deprecated_mode: sub.deprecated_mode.or(top.deprecated_mode),
         agent_mode: sub.agent_mode.or(top.agent_mode),
         approval: sub.approval.or(top.approval),
+        workspace: sub.workspace.or(top.workspace),
         yes: sub.yes || top.yes,
         no_editor: sub.no_editor || top.no_editor,
         json: sub.json || top.json,
@@ -780,6 +782,9 @@ struct ChatArgs {
     /// Tool approval: none | non-destructive | all
     #[arg(short, long, value_name = "POLICY", value_parser = parse_approval)]
     approval: Option<ToolApproval>,
+    /// Workspace root for file tools and commands (default: current directory; this run only)
+    #[arg(short = 'C', long, value_name = "DIR", env = "RELAY_WORKSPACE")]
+    workspace: Option<PathBuf>,
     /// Confirm installs/downloads non-interactively
     #[arg(short, long)]
     yes: bool,
@@ -836,6 +841,7 @@ impl ChatArgs {
             deprecated_mode: None,
             agent_mode,
             approval: self.approval,
+            workspace: self.workspace,
             yes: self.yes,
             no_editor: self.no_editor,
             json: self.json,
@@ -1778,6 +1784,23 @@ mod tests {
             Command::Prompt(options, prompt) => (options, prompt),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn workspace_flag_has_long_and_short_forms() {
+        let (options, _) = prompt_of(&["--workspace", "some/dir", "ask", "hi"]);
+        assert_eq!(options.workspace, Some(PathBuf::from("some/dir")));
+        let (options, _) = prompt_of(&["-C", "other", "hi there"]);
+        assert_eq!(options.workspace, Some(PathBuf::from("other")));
+        // Subcommand-level wins over top-level.
+        let (options, _) = prompt_of(&["-C", "a", "ask", "--workspace=b", "hi"]);
+        assert_eq!(options.workspace, Some(PathBuf::from("b")));
+        match parse_tty(&["chat", "-C", "x"]) {
+            Command::Chat(options) => assert_eq!(options.workspace, Some(PathBuf::from("x"))),
+            other => panic!("unexpected {other:?}"),
+        }
+        // A missing value is a usage error.
+        assert_eq!(parse_err(&["--workspace"]).exit_code(), 2);
     }
 
     #[test]

@@ -25,6 +25,38 @@ pub fn json<T: Serialize>(value: &T) -> Result<(), String> {
     Ok(())
 }
 
+/// Replace a leading home directory with `~`. Display only.
+pub fn shorten_home(path: &std::path::Path, home: Option<&std::path::Path>) -> String {
+    if let Some(home) = home
+        && let Ok(rest) = path.strip_prefix(home)
+    {
+        return if rest.as_os_str().is_empty() {
+            "~".to_owned()
+        } else {
+            format!("~{}{}", std::path::MAIN_SEPARATOR, rest.display())
+        };
+    }
+    path.display().to_string()
+}
+
+/// The workspace root for display, with `$HOME` shown as `~`.
+pub fn workspace_label(workspace: Option<&relay_core::Workspace>) -> String {
+    let Some(workspace) = workspace else {
+        return "(none)".to_owned();
+    };
+    let home = relay_core::platform::home_dir();
+    let canonical_home = home.as_deref().and_then(|h| std::fs::canonicalize(h).ok());
+    let root = workspace.root();
+    for candidate in [canonical_home.as_deref(), home.as_deref()] {
+        if let Some(candidate) = candidate
+            && root.starts_with(candidate)
+        {
+            return shorten_home(root, Some(candidate));
+        }
+    }
+    root.display().to_string()
+}
+
 /// Print a compact single-line JSON value (used inside tables and messages).
 pub fn json_compact<T: Serialize>(value: &T) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "null".to_owned())
@@ -850,5 +882,26 @@ mod tests {
         assert!(!d(None, None, Some("0"), None, false));
         assert!(!d(None, None, None, Some("dumb"), true));
         assert!(d(None, None, None, None, true));
+    }
+}
+
+#[cfg(test)]
+mod workspace_label_tests {
+    use super::*;
+    use std::path::Path;
+
+    #[test]
+    fn home_prefix_becomes_a_tilde() {
+        let home = Path::new("home").join("me");
+        let inside = home.join("proj");
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(shorten_home(&inside, Some(&home)), format!("~{sep}proj"));
+        assert_eq!(shorten_home(&home, Some(&home)), "~");
+        let outside = Path::new("elsewhere").join("proj");
+        assert_eq!(
+            shorten_home(&outside, Some(&home)),
+            outside.display().to_string()
+        );
+        assert_eq!(shorten_home(&inside, None), inside.display().to_string());
     }
 }

@@ -197,6 +197,23 @@ with `--save` (for example `/approval all --save`) to keep it as the default.
 `--json` the `conversation_id` is `null`. It cannot be combined with `--session`
 or `--save`, and the interactive chat does not accept it.
 
+### Workspace root
+
+`--workspace <DIR>` (short `-C`, or the `RELAY_WORKSPACE` environment variable;
+the flag wins) sets the workspace root for one run. Without it the root is the
+current directory. A missing directory or a plain file is a usage error (exit
+code 2). The root is never saved, and `--save` does not store it. In the
+interactive client `/workspace` prints the root and `/workspace <dir>` switches
+it for the rest of the session (relative paths start at the current root, `~`
+works); switching clears the session's per-path "always allow" approvals. The
+start banner, `/info`, and `status` show the root, and `status --json` has a
+`workspace` field.
+
+Relative paths in file tools resolve against the root, and commands run there.
+Reading, searching or writing a path outside the root (symlinks are followed)
+always asks first, unless the approval policy is `all`. Shell commands can still
+reach outside the root once you approve them.
+
 Only commands that can use tools (the chat, one-shot prompts, and `mcp ...`) start
 the configured MCP servers; `sessions`, `settings`, `keys`, `status` and the other
 management commands do not, and `status` only reports how many are configured.

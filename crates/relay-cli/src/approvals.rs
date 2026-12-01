@@ -123,6 +123,16 @@ impl SessionAllowances {
         count
     }
 
+    /// Remove the per-path allowances (`write_file` / `edit_file` on one
+    /// path), returning how many there were. They were granted for one
+    /// workspace root and must not carry over to another.
+    pub fn clear_paths(&mut self) -> usize {
+        let before = self.scopes.len();
+        self.scopes
+            .retain(|scope| !matches!(scope, Scope::Path { .. }));
+        before - self.scopes.len()
+    }
+
     pub fn describe(&self) -> Vec<String> {
         self.scopes.iter().map(Scope::describe).collect()
     }

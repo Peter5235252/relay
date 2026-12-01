@@ -44,6 +44,10 @@ pub struct CliContext {
     pub exit_code: u8,
     /// "Always allow this session" tool approvals; memory only, never saved.
     pub allowances: crate::approvals::SessionAllowances,
+    /// The workspace root for this run: relative tool paths resolve here and
+    /// commands run here. Read once at startup (or from `--workspace`), and
+    /// changed only by `/workspace`; never re-read from the process cwd.
+    pub workspace: Option<relay_core::Workspace>,
 }
 
 impl CliContext {
@@ -56,6 +60,7 @@ impl CliContext {
             ollama_child: None,
             exit_code: 0,
             allowances: Default::default(),
+            workspace: relay_core::Workspace::from_current_dir(),
         }
     }
 
@@ -1759,6 +1764,7 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
             "version": env!("CARGO_PKG_VERSION"),
             "data_dir": data_dir().ok().map(|path| path.display().to_string()),
             "database": ctx.store.path().display().to_string(),
+            "workspace": ctx.workspace.as_ref().map(|ws| ws.root().display().to_string()),
             "conversations": count,
             "archived": archived,
             "messages": stats.messages,
@@ -1806,6 +1812,10 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
     output::heading("Relay CLI status");
     println!("Version:      {}", env!("CARGO_PKG_VERSION"));
     println!("Database:     {}", ctx.store.path().display());
+    println!(
+        "Workspace:    {}",
+        output::workspace_label(ctx.workspace.as_ref())
+    );
     println!(
         "History:      {} active · {} archived · {} messages · {} tokens",
         count,

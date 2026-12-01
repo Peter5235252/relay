@@ -229,6 +229,8 @@ pub struct ChatOptions {
     pub agent_mode: Option<AgentMode>,
     /// Tool approval policy override.
     pub approval: Option<ToolApproval>,
+    /// Workspace root override (`--workspace`); this run only, never saved.
+    pub workspace: Option<std::path::PathBuf>,
     /// Confirm downloads non-interactively.
     pub yes: bool,
     /// Never use the line editor (plain input), like `RELAY_NO_EDITOR=1`.
@@ -291,7 +293,7 @@ pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), 
     let mut session = open_session(ctx, &options, false)?;
     session.show_thinking = show_thinking;
     session.yes = options.yes;
-    print_banner(&session);
+    print_banner(&session, ctx.workspace.as_ref());
     if !session.messages.is_empty() {
         let start = session.messages.len().saturating_sub(10);
         print!(
@@ -586,6 +588,11 @@ fn option_changes(ctx: &CliContext, options: &ChatOptions) -> Result<Vec<Change>
 /// Apply this run's options. They affect this process only unless `--save`
 /// was given, in which case they also become the stored defaults.
 fn apply_options(ctx: &mut CliContext, options: &ChatOptions) -> Result<bool, CliError> {
+    // Validate first so a bad directory fails before any setting is saved.
+    if let Some(dir) = &options.workspace {
+        let workspace = resolve_workspace_dir(dir, None).map_err(CliError::usage)?;
+        ctx.workspace = Some(workspace);
+    }
     let changes = option_changes(ctx, options)?;
     ctx.apply_changes(changes, options.save)?;
     Ok(ctx.settings().show_thinking)
@@ -635,6 +642,31 @@ fn open_session(
     })
 }
 
+/// Resolve a workspace directory given as `--workspace` or `/workspace`: `~`
+/// expands to the home directory, a relative path is taken from `base` (or the
+/// process directory), and the result must be an existing directory.
+fn resolve_workspace_dir(
+    dir: &std::path::Path,
+    base: Option<&std::path::Path>,
+) -> Result<relay_core::Workspace, String> {
+    let text = dir.to_string_lossy();
+    let expanded = if text == "~" || text.starts_with("~/") || text.starts_with("~\\") {
+        let home = relay_core::platform::home_dir()
+            .ok_or_else(|| "cannot expand `~`: no home directory".to_owned())?;
+        home.join(text[1..].trim_start_matches(['/', '\\']))
+    } else if let Some(base) = base {
+        base.join(dir)
+    } else {
+        dir.to_path_buf()
+    };
+    let workspace = relay_core::Workspace::new(&expanded)
+        .map_err(|error| format!("workspace {}: {error}", dir.display()))?;
+    if !workspace.root().is_dir() {
+        return Err(format!("workspace {} is not a directory", dir.display()));
+    }
+    Ok(workspace)
+}
+
 /// Read the `--image` / `--file` options. A file that cannot be read is
 /// reported and skipped; the count itself is validated by [`check_options`].
 fn load_option_attachments(options: &ChatOptions) -> PendingAttachments {
@@ -677,7 +709,7 @@ fn session_from_summary(
     })
 }
 
-fn print_banner(session: &ChatSession) {
+fn print_banner(session: &ChatSession, workspace: Option<&relay_core::Workspace>) {
     let model = agent::resolve_model(&session.model_slug);
     println!(
         "{} {}",
@@ -694,6 +726,15 @@ fn print_banner(session: &ChatSession) {
             ))
         ),
         None => println!("{}", output::dim("new conversation · /help for details")),
+    }
+    if workspace.is_some() {
+        println!(
+            "{}",
+            output::dim(&format!(
+                "workspace: {}",
+                output::workspace_label(workspace)
+            ))
+        );
     }
     println!();
 }
@@ -891,8 +932,9 @@ async fn stream_assistant(
         .store
         .list_memories()
         .map_err(|error| error.to_string())?;
-    // Phase A: the workspace root is the process working directory.
-    let workspace = relay_core::Workspace::from_current_dir();
+    // Held in the context (from `--workspace`, the startup directory, or
+    // `/workspace`), not re-read from the process directory each turn.
+    let workspace = ctx.workspace.clone();
     let request = agent::prepare_request_in(
         ctx.settings(),
         model,
@@ -1248,7 +1290,7 @@ async fn run_slash(
         "help" | "?" => print!("{}", crate::args::chat_help()),
         "clear" | "cls" => {
             output::clear_screen();
-            print_banner(session);
+            print_banner(session, ctx.workspace.as_ref());
         }
         "image" | "attach" => {
             if rest.is_empty() {
@@ -1283,6 +1325,10 @@ async fn run_slash(
                         .to_owned()
                 },
                 ctx.settings().tool_approval.label()
+            );
+            println!(
+                "Workspace: {}",
+                output::workspace_label(ctx.workspace.as_ref())
             );
             println!(
                 "Temp {:.2} · output {} · preset {}",
@@ -1596,6 +1642,26 @@ async fn run_slash(
                 ctx.apply_changes(vec![Change::Approval(policy)], save)?;
                 println!("Tool approval: {}", ctx.settings().tool_approval.label());
                 scope_note(save, SESSION_ONLY);
+            }
+        }
+        "workspace" => {
+            if rest.is_empty() {
+                println!(
+                    "Workspace: {}",
+                    output::workspace_label(ctx.workspace.as_ref())
+                );
+            } else {
+                let base = ctx.workspace.as_ref().map(|ws| ws.root().to_path_buf());
+                let workspace = resolve_workspace_dir(std::path::Path::new(rest), base.as_deref())?;
+                ctx.workspace = Some(workspace);
+                let cleared = ctx.allowances.clear_paths();
+                println!(
+                    "Workspace: {}",
+                    output::workspace_label(ctx.workspace.as_ref())
+                );
+                if cleared > 0 {
+                    println!("Cleared {cleared} per-path session approval(s) for the old root.");
+                }
             }
         }
         "approvals" => {
@@ -2842,5 +2908,156 @@ mod assistant_block_render_tests {
         let shown = render_assistant_blocks(&blocks, true);
         assert!(shown.find("plan it").expect("reasoning") < shown.find("Answer.").expect("text"));
         assert!(!render_assistant_blocks(&blocks, false).contains("plan it"));
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+    use crate::approvals::Scope;
+    use crate::commands::tests::test_context;
+    use crate::error::ErrorKind;
+
+    fn canonical(path: &std::path::Path) -> std::path::PathBuf {
+        std::fs::canonicalize(path).expect("canonical")
+    }
+
+    fn session(ctx: &CliContext) -> ChatSession {
+        open_session(ctx, &ChatOptions::default(), true).expect("session")
+    }
+
+    fn root_of(ctx: &CliContext) -> std::path::PathBuf {
+        ctx.workspace
+            .as_ref()
+            .expect("workspace")
+            .root()
+            .to_path_buf()
+    }
+
+    #[test]
+    fn option_sets_the_context_workspace() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (mut ctx, _runtime) = test_context();
+        let options = ChatOptions {
+            workspace: Some(dir.path().to_path_buf()),
+            ..ChatOptions::default()
+        };
+        apply_options(&mut ctx, &options).expect("apply");
+        assert_eq!(root_of(&ctx), canonical(dir.path()));
+    }
+
+    #[test]
+    fn no_option_keeps_the_startup_workspace() {
+        let (mut ctx, _runtime) = test_context();
+        let before = ctx.workspace.clone();
+        apply_options(&mut ctx, &ChatOptions::default()).expect("apply");
+        assert_eq!(ctx.workspace, before);
+    }
+
+    #[test]
+    fn bad_workspace_is_a_usage_error() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, "x").expect("write");
+        let (mut ctx, _runtime) = test_context();
+        let before = ctx.workspace.clone();
+        for bad in [dir.path().join("missing"), file] {
+            let options = ChatOptions {
+                workspace: Some(bad),
+                ..ChatOptions::default()
+            };
+            let error = apply_options(&mut ctx, &options).expect_err("bad dir");
+            assert_eq!(error.kind, ErrorKind::Usage);
+            assert_eq!(error.exit_code(), 2);
+            assert!(error.message.contains("workspace"), "{}", error.message);
+        }
+        assert_eq!(ctx.workspace, before);
+    }
+
+    #[test]
+    fn slash_workspace_shows_and_switches() {
+        let dir = tempfile::tempdir().expect("dir");
+        let nested = dir.path().join("nested");
+        std::fs::create_dir(&nested).expect("mkdir");
+        let (mut ctx, runtime) = test_context();
+        let mut session = session(&ctx);
+        ctx.workspace = Some(relay_core::Workspace::new(dir.path()).expect("ws"));
+
+        // No argument: nothing changes.
+        runtime
+            .block_on(run_slash(&mut ctx, &mut session, "/workspace"))
+            .expect("show");
+        assert_eq!(root_of(&ctx), canonical(dir.path()));
+
+        // A relative directory resolves against the current root.
+        runtime
+            .block_on(run_slash(&mut ctx, &mut session, "/workspace nested"))
+            .expect("switch");
+        assert_eq!(root_of(&ctx), canonical(&nested));
+
+        // ".." goes back up.
+        runtime
+            .block_on(run_slash(&mut ctx, &mut session, "/workspace .."))
+            .expect("up");
+        assert_eq!(root_of(&ctx), canonical(dir.path()));
+    }
+
+    #[test]
+    fn slash_workspace_rejects_bad_directories_and_keeps_the_old_root() {
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("f.txt");
+        std::fs::write(&file, "x").expect("write");
+        let (mut ctx, runtime) = test_context();
+        let mut session = session(&ctx);
+        ctx.workspace = Some(relay_core::Workspace::new(dir.path()).expect("ws"));
+        ctx.allowances.grant(Scope::Path {
+            tool: "write_file".to_owned(),
+            path: "a.txt".to_owned(),
+        });
+
+        for bad in ["/workspace does-not-exist", "/workspace f.txt"] {
+            let error = runtime
+                .block_on(run_slash(&mut ctx, &mut session, bad))
+                .err()
+                .expect("error");
+            assert!(error.contains("workspace"), "{error}");
+        }
+        assert_eq!(root_of(&ctx), canonical(dir.path()));
+        // A failed switch keeps the allowances too.
+        assert_eq!(ctx.allowances.describe().len(), 1);
+    }
+
+    #[test]
+    fn switching_clears_path_allowances_only() {
+        let dir = tempfile::tempdir().expect("dir");
+        let other = tempfile::tempdir().expect("other");
+        let (mut ctx, runtime) = test_context();
+        let mut session = session(&ctx);
+        ctx.workspace = Some(relay_core::Workspace::new(dir.path()).expect("ws"));
+        ctx.allowances.grant(Scope::Path {
+            tool: "write_file".to_owned(),
+            path: "a.txt".to_owned(),
+        });
+        ctx.allowances.grant(Scope::Tool("read_file".to_owned()));
+        ctx.allowances.grant(Scope::Command("ls".to_owned()));
+
+        let line = format!("/workspace {}", other.path().display());
+        runtime
+            .block_on(run_slash(&mut ctx, &mut session, &line))
+            .expect("switch");
+        assert_eq!(root_of(&ctx), canonical(other.path()));
+        let left = ctx.allowances.describe();
+        assert_eq!(left.len(), 2, "{left:?}");
+        assert!(left.iter().all(|entry| !entry.contains("write_file")));
+    }
+
+    #[test]
+    fn tilde_expands_to_the_home_directory() {
+        let Some(home) = relay_core::platform::home_dir().filter(|h| h.is_dir()) else {
+            return;
+        };
+        let workspace = resolve_workspace_dir(std::path::Path::new("~"), None).expect("home");
+        assert_eq!(workspace.root(), canonical(&home));
     }
 }
