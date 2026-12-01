@@ -214,12 +214,13 @@ impl RelayApp {
         runtime: Handle,
         settings: AppSettings,
         bundled: Arc<Mutex<crate::bundled::BundledState>>,
+        latest: Option<relay_store::LatestConversation>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        // Only what the first frame needs is read here. The sidebar list and
-        // the latest conversation's messages load right after it.
-        let latest = store.latest_conversation().ok().flatten();
+        // Only what the first frame needs is used here, and `latest` was read
+        // on the boot thread. The sidebar list and the latest conversation's
+        // messages load right after the first frame.
         crate::startup::mark("latest conversation found");
         let presets = store
             .presets()
@@ -330,7 +331,7 @@ impl RelayApp {
         // Bundled model is prepared lazily (on demand) to keep idle RAM low;
         // its status is only watched while a prepare task runs.
         app.spawn_memory_summarizer();
-        app.restore_after_first_frame(latest.map(|summary| summary.id), window, cx);
+        app.restore_after_first_frame(latest.map(|latest| latest.id), window, cx);
         app.check_cloud_keys(cx);
         crate::startup::mark("app view built");
         app

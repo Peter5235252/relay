@@ -18,4 +18,6 @@ mod store;
 
 pub use error::{Result, StoreError};
 pub use key::DatabaseKey;
-pub use store::{AppendOutcome, Store, StoreStats, default_data_dir, default_database_path};
+pub use store::{
+    AppendOutcome, LatestConversation, Store, StoreStats, default_data_dir, default_database_path,
+};

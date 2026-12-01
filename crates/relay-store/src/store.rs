@@ -30,6 +30,21 @@ pub struct AppendOutcome {
     pub title: Option<String>,
 }
 
+/// What the first frame needs to know about the conversation to reopen: its id
+/// and model. Cheaper than a full [`ConversationSummary`], which also counts
+/// messages and reads the last one for a preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LatestConversation {
+    /// Conversation id.
+    pub id: String,
+    /// Model the conversation last used.
+    pub model_slug: String,
+}
+
+/// The conversation the sidebar lists first: pinned, then most recently active.
+const LATEST_QUERY: &str = "SELECT id, model_slug FROM conversations
+    WHERE archived = 0 ORDER BY pinned DESC, updated_at DESC LIMIT 1";
+
 /// Aggregate counts shown in settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StoreStats {
@@ -142,6 +157,20 @@ impl Store {
     /// List conversations, newest activity first.
     pub fn list_conversations(&self) -> Result<Vec<ConversationSummary>> {
         self.list_conversations_limited(300)
+    }
+
+    /// The conversation that comes first in [`Store::list_conversations`],
+    /// without its message count or preview. Touches only `conversations`.
+    pub fn latest_conversation_head(&self) -> Result<Option<LatestConversation>> {
+        let conn = self.conn()?;
+        Ok(conn
+            .query_row(LATEST_QUERY, [], |row| {
+                Ok(LatestConversation {
+                    id: row.get(0)?,
+                    model_slug: row.get(1)?,
+                })
+            })
+            .optional()?)
     }
 
     fn list_conversations_limited(&self, limit: u32) -> Result<Vec<ConversationSummary>> {
@@ -1408,5 +1437,78 @@ mod workspace_migration_tests {
             "{plan}"
         );
         assert!(!plan.contains("SCAN"), "{plan}");
+    }
+}
+
+#[cfg(test)]
+mod latest_conversation_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+
+    fn store() -> Store {
+        Store::open_in_memory(&DatabaseKey::new([0x5a; 32])).expect("store")
+    }
+
+    #[test]
+    fn empty_store_has_no_latest_conversation() {
+        assert_eq!(store().latest_conversation_head().expect("head"), None);
+    }
+
+    #[test]
+    fn head_matches_the_first_listed_conversation() {
+        let store = store();
+        let mut ids = Vec::new();
+        for index in 0..40 {
+            let id = store
+                .create_conversation(&format!("model-{index}"))
+                .unwrap();
+            store
+                .append_message(&id, &ChatMessage::user(format!("message {index}")))
+                .unwrap();
+            ids.push(id);
+        }
+        let head = store.latest_conversation_head().unwrap().unwrap();
+        let first = store.latest_conversation().unwrap().unwrap();
+        assert_eq!(head.id, first.id);
+        assert_eq!(head.model_slug, first.model_slug);
+
+        // Pinned conversations come first.
+        store.set_pinned(&ids[3], true).unwrap();
+        let head = store.latest_conversation_head().unwrap().unwrap();
+        assert_eq!(head.id, ids[3]);
+        assert_eq!(head.model_slug, "model-3");
+        let first = store.latest_conversation().unwrap().unwrap();
+        assert_eq!(head.id, first.id);
+    }
+
+    #[test]
+    fn head_query_never_reads_messages() {
+        let store = store();
+        let conn = store.conn().expect("conn");
+        let plan: Vec<String> = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {LATEST_QUERY}"))
+            .expect("plan")
+            .query_map([], |row| row.get::<_, String>(3))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("collect");
+        let plan = plan.join(" | ");
+        assert!(plan.contains("conversations"), "{plan}");
+        assert!(!plan.contains("messages"), "{plan}");
+    }
+
+    #[test]
+    fn head_agrees_with_the_summary_with_many_messages() {
+        let store = store();
+        for index in 0..300 {
+            let id = store.create_conversation("m").unwrap();
+            for message in 0..20 {
+                let text = format!("c{index} m{message} {}", "x".repeat(3000));
+                store.append_message(&id, &ChatMessage::user(text)).unwrap();
+            }
+        }
+        let head = store.latest_conversation_head().unwrap();
+        let full = store.latest_conversation().unwrap();
+        assert_eq!(head.unwrap().id, full.unwrap().id);
     }
 }

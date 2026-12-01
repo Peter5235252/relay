@@ -67,8 +67,17 @@ fn restrict_umask() {
 #[cfg(not(unix))]
 fn restrict_umask() {}
 
+/// What the boot thread hands to the UI.
+struct Booted {
+    store: Store,
+    settings: relay_core::AppSettings,
+    /// The conversation to reopen, looked up while the platform starts so the
+    /// window's first build does not touch the database.
+    latest: Option<relay_store::LatestConversation>,
+}
+
 /// Unlock the vault, open the database, and load the settings.
-fn boot() -> Result<(Store, relay_core::AppSettings), String> {
+fn boot() -> Result<Booted, String> {
     let vault = vault::Vault::init()
         .map_err(|error| format!("Relay could not unlock its encryption key: {error}"))?;
     startup::mark("keyring/vault ready");
@@ -80,7 +89,13 @@ fn boot() -> Result<(Store, relay_core::AppSettings), String> {
     startup::mark("store opened");
     let settings = store.load_settings().unwrap_or_default();
     startup::mark("settings loaded");
-    Ok((store, settings))
+    let latest = store.latest_conversation_head().ok().flatten();
+    startup::mark("latest conversation looked up");
+    Ok(Booted {
+        store,
+        settings,
+        latest,
+    })
 }
 
 fn main() -> ExitCode {
@@ -170,7 +185,10 @@ fn main() -> ExitCode {
     let bundled = std::sync::Arc::new(std::sync::Mutex::new(bundled::BundledState::default()));
 
     if daemon {
-        let Some((store, settings)) = booted else {
+        let Some(Booted {
+            store, settings, ..
+        }) = booted
+        else {
             return ExitCode::FAILURE;
         };
         // The daemon needs its tools from the first request, so it starts MCP
@@ -197,66 +215,82 @@ fn main() -> ExitCode {
     startup::mark("starting the UI");
     let failed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let failed_in_run = failed.clone();
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::AllAssets)
-        .run(move |cx| {
-            startup::mark("UI framework running");
-            let booted = match (booted, boot_job) {
-                (Some(booted), _) => Ok(booted),
-                (None, Some(job)) => job
-                    .join()
-                    .unwrap_or_else(|_| Err("Relay's startup thread stopped unexpectedly".into())),
-                (None, None) => Err("Relay could not start".into()),
-            };
-            let (store, settings) = match booted {
-                Ok(booted) => booted,
-                Err(message) => {
-                    eprintln!("{message}");
-                    failed_in_run.store(true, std::sync::atomic::Ordering::Relaxed);
-                    cx.quit();
-                    return;
-                }
-            };
-            startup::mark("settings ready for the window");
-            gpui_kit::init(cx);
-            fonts::register_for(cx, &settings);
-            theme::install_typography(cx, &settings);
-            theme::apply_colors(&settings, cx);
+    // `application()` builds the platform: on Linux that creates the text
+    // system, which scans every installed font (cosmic-text `FontSystem::new`).
+    let application = gpui_kit::application();
+    startup::mark("platform created (system fonts scanned)");
+    let application = application.with_assets(gpui_kit::assets::AllAssets);
+    startup::mark("assets registered");
+    // `run` connects to the display server (Wayland/X11 handshake) before it
+    // calls the closure below.
+    application.run(move |cx| {
+        startup::mark("UI framework running");
+        let booted = match (booted, boot_job) {
+            (Some(booted), _) => Ok(booted),
+            (None, Some(job)) => job
+                .join()
+                .unwrap_or_else(|_| Err("Relay's startup thread stopped unexpectedly".into())),
+            (None, None) => Err("Relay could not start".into()),
+        };
+        let Booted {
+            store,
+            settings,
+            latest,
+        } = match booted {
+            Ok(booted) => booted,
+            Err(message) => {
+                eprintln!("{message}");
+                failed_in_run.store(true, std::sync::atomic::Ordering::Relaxed);
+                cx.quit();
+                return;
+            }
+        };
+        startup::mark("settings ready for the window");
+        gpui_kit::init(cx);
+        startup::mark("components initialized");
+        fonts::register_for(cx, &settings);
+        startup::mark("bundled fonts registered");
+        theme::install_typography(cx, &settings);
+        theme::apply_colors(&settings, cx);
+        startup::mark("theme applied");
 
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::centered(size(px(1280.), px(840.)), cx)),
-                window_min_size: Some(size(px(980.), px(620.))),
-                app_id: Some("io.github.csemanpeter.Relay".into()),
-                window_decorations: Some(WindowDecorations::Client),
-                ..TitleBar::window_options()
-            };
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::centered(size(px(1280.), px(840.)), cx)),
+            window_min_size: Some(size(px(980.), px(620.))),
+            app_id: Some("io.github.csemanpeter.Relay".into()),
+            window_decorations: Some(WindowDecorations::Client),
+            ..TitleBar::window_options()
+        };
 
+        let store = store.clone();
+        let handle = handle.clone();
+        let bundled = bundled.clone();
+        startup::mark("opening the window");
+        cx.activate(true);
+        let settings_for_window = settings.clone();
+        let mcp_servers = settings.mcp_servers.clone();
+        match gpui_kit::open_window(options, cx, move |window, cx| {
+            // The platform window and GPU renderer exist by now.
+            startup::mark("platform window and renderer ready");
+            theme::apply_theme(&settings_for_window, window, cx);
             let store = store.clone();
             let handle = handle.clone();
             let bundled = bundled.clone();
-            cx.activate(true);
-            let settings_for_window = settings.clone();
-            let mcp_servers = settings.mcp_servers.clone();
-            match gpui_kit::open_window(options, cx, move |window, cx| {
-                theme::apply_theme(&settings_for_window, window, cx);
-                let store = store.clone();
-                let handle = handle.clone();
-                let bundled = bundled.clone();
-                let settings = settings_for_window.clone();
-                cx.new(|cx| RelayApp::new(store, handle, settings, bundled, window, cx))
-            }) {
-                Ok((window, _)) => {
-                    startup::mark("window created");
-                    let _ = window.update(cx, |_, window, _| window.activate_window());
-                    // MCP servers start in the background once the window is
-                    // up; turns see their tools as each one becomes ready.
-                    mcp::init_global_background(&mcp_servers);
-                }
-                Err(error) => {
-                    eprintln!("Relay could not open its window: {error}");
-                }
+            let settings = settings_for_window.clone();
+            cx.new(|cx| RelayApp::new(store, handle, settings, bundled, latest, window, cx))
+        }) {
+            Ok((window, _)) => {
+                startup::mark("window created");
+                let _ = window.update(cx, |_, window, _| window.activate_window());
+                // MCP servers start in the background once the window is
+                // up; turns see their tools as each one becomes ready.
+                mcp::init_global_background(&mcp_servers);
             }
-        });
+            Err(error) => {
+                eprintln!("Relay could not open its window: {error}");
+            }
+        }
+    });
 
     drop(runtime);
     if failed.load(std::sync::atomic::Ordering::Relaxed) {
