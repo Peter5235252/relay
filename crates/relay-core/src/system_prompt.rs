@@ -242,6 +242,11 @@ fn tools(out: &mut String, ctx: &PromptContext) {
             "Delegation: `delegate` hands one self-contained task to a sub-agent on another configured model. It has the same tools as you except `delegate`, runs in the same mode and workspace, and its tool calls still need the user's approval under the same policy. It sees no conversation, so give it a self-contained task; its final report is all you get back, so relay it faithfully.\n",
         );
     }
+    if ctx.has_tool("memory_save") && !ctx.is_delegate() {
+        out.push_str(
+            "Memory: `memory_save`, `memory_update`, `memory_forget` and `memory_search` manage the memories listed under Memory below. Save only durable, reusable facts and preferences the user would want in a future session, each short and never a secret or password; search first and update an existing memory instead of saving a duplicate. Memory ids are not shown in the list, so use `memory_search` to find one. The user sees every change and can undo it.\n",
+        );
+    }
     let mcp: Vec<&PromptTool> = ctx
         .tools
         .iter()

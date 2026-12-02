@@ -26,6 +26,7 @@ mod content;
 mod conversation;
 mod error;
 pub mod memory;
+mod memory_change;
 mod model;
 pub mod pipe;
 pub mod platform;
@@ -43,6 +44,7 @@ pub use error::{CoreError, Result};
 pub use memory::{
     MAX_MEMORY_CHARS, Memory, MemoryKind, MemoryScope, MemorySource, PROMPT_MEMORY_BUDGET_CHARS,
 };
+pub use memory_change::{MemoryAction, MemoryRecord, MemoryUndo, UndoToken, memory_secret_reason};
 pub use model::{
     DEFAULT_MODEL_SLUG, ModelSelection, ModelSpec, Provider, ReasoningKind, find_model, models,
 };
@@ -59,7 +61,8 @@ pub use settings::{
 pub use system_prompt::{FrontEnd, PromptContext, PromptTool, build_system_prompt};
 pub use tool::{
     AgentMode, McpServerConfig, Tool, ToolApproval, ToolCall, ToolResult, ToolSpec,
-    is_command_nondestructive, is_sensitive_path, should_auto_approve, tool_specs,
+    is_command_nondestructive, is_memory_tool, is_sensitive_path, memory_tool_specs,
+    should_auto_approve, tool_specs,
 };
 pub use usage::{
     CostEstimate, LongContextPricing, Pricing, TokenRates, Usage, format_tokens,

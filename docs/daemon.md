@@ -107,6 +107,7 @@ server version.
 | `memory.list` | optional `scope`, `include_global`, `query` | `memories` (see Memory below) |
 | `memory.add` | `content`, optional `scope`, `kind`, `pinned` | the memory, including `id` (see Memory below) |
 | `memory.delete` | `id` | `deleted: true` |
+| `memory.undo` | `token` (from `turn.memory_changed`) | `undone: true`, `message` |
 | `chat.start` | turn params | `turn_id`, `conversation_id`, `model` |
 | `chat.send` | turn params | `TurnResult` after the turn finishes |
 | `chat.wait` | `turn_id`, optional `timeout_ms` | `TurnResult` |
@@ -214,6 +215,25 @@ an unknown `kind`, or a malformed `scope` fails with `-32602`.
 Older clients that send only `content` and read only `id` and `content` keep
 working: the new params all have defaults and the new fields are additive.
 
+#### Agent memory tools
+
+Every turn can use four memory tools (`memory_save`, `memory_update`,
+`memory_forget`, `memory_search`). They work in Plan and Build mode, never ask
+for approval, and only see global memories plus those of the turn's workspace.
+Memories saved this way have source `agent`. Text that looks like a secret
+(API keys, tokens, private keys) or exceeds 2,000 characters is refused, and
+saving text already stored in the same scope (ignoring case and surrounding
+whitespace) changes nothing.
+
+Each change is announced with a `turn.memory_changed` event (see Events). Its
+`undo` is an opaque, self-contained token: pass it to `memory.undo` to reverse
+the change (delete a saved memory, restore an edited one, or bring back a
+forgotten one with its original `id` and timestamps). A save that matched an
+existing memory carries a token that does nothing. `memory.undo` fails with
+`-32602` for a malformed token or when the memory has since changed in a way
+that makes the undo unsafe (an edited memory that was deleted, or a forgotten
+memory whose id exists again).
+
 Each turn's system prompt includes the global memories plus those whose
 workspace is the turn's workspace root, ranked and capped at about 6,000
 characters (pinned first), and marks them as used.
@@ -233,6 +253,7 @@ not only their own turns. Clients should filter by `conversation_id` or
 | `turn.tool_call` | `turn_id`, `conversation_id`, `call` |
 | `turn.tool_result` | `turn_id`, `conversation_id`, `id`, `name`, `output`, `is_error` (`true` when the tool failed, was denied, or was cancelled) |
 | `turn.notice` | `turn_id`, `conversation_id`, `message` (e.g. agent iteration limit reached; not persisted) |
+| `turn.memory_changed` | `turn_id`, `conversation_id`, `action` (`saved`, `updated`, `forgotten`), `id`, `summary` (the memory text on one line, at most 120 characters), `undo` (token for `memory.undo`; not persisted) |
 | `turn.completed` | the full `TurnResult` |
 | `approval.requested` | `turn_id`, `conversation_id`, `approval_id`, `call`, `preview`, and `agent` (only when a `delegate` sub-agent asks, e.g. `Sub-agent · <model name>`; absent for the main agent) |
 | `approval.expired` | `approval_id` |

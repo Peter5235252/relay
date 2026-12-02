@@ -7,10 +7,11 @@
 use std::time::Duration;
 
 use relay_core::{
-    AppSettings, Memory, MemoryKind, MemoryScope, MemorySource, PROMPT_MEMORY_BUDGET_CHARS,
-    Workspace,
+    AppSettings, MAX_MEMORY_CHARS, Memory, MemoryAction, MemoryKind, MemoryRecord, MemoryScope,
+    MemorySource, MemoryUndo, PROMPT_MEMORY_BUDGET_CHARS, UndoToken, Workspace,
+    memory_secret_reason,
 };
-use relay_store::{MemoryFilter, NewMemory, Store};
+use relay_store::{MemoryFilter, MemoryPatch, NewMemory, Store};
 
 /// Minimum time between automatic summaries.
 pub const SUMMARY_INTERVAL_SECS: i64 = 10 * 60 * 60;
@@ -193,10 +194,384 @@ pub async fn maybe_summarize(
     Ok(Some(summary.to_owned()))
 }
 
+/// Longest summary carried by a memory-change notice, in characters.
+const SUMMARY_CHARS: usize = 120;
+/// Default and maximum number of results from `memory_search`.
+const DEFAULT_SEARCH_LIMIT: usize = 20;
+const MAX_SEARCH_LIMIT: usize = 50;
+
+/// What a memory tool did to the store, for front ends.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryChange {
+    /// What happened.
+    pub action: MemoryAction,
+    /// The memory's id.
+    pub id: String,
+    /// The memory's text on one line, shortened.
+    pub summary: String,
+    /// Reverses the change.
+    pub undo: UndoToken,
+}
+
+/// The result of running one memory tool.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MemoryToolOutput {
+    /// Short text returned to the model.
+    pub output: String,
+    /// The change to report, for tools that write.
+    pub change: Option<MemoryChange>,
+}
+
+impl MemoryToolOutput {
+    fn read(output: String) -> Self {
+        Self {
+            output,
+            change: None,
+        }
+    }
+}
+
+/// One-line notice for a change, shared by every front end.
+pub fn change_notice(action: MemoryAction, summary: &str, undo: &UndoToken) -> String {
+    if action == MemoryAction::Saved && undo.undo() == Ok(MemoryUndo::Noop) {
+        format!("memory already saved: \"{summary}\"")
+    } else {
+        format!("memory {}: \"{summary}\"", action.as_str())
+    }
+}
+
+fn one_line(text: &str) -> String {
+    let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if flat.chars().count() > SUMMARY_CHARS {
+        let mut short: String = flat.chars().take(SUMMARY_CHARS).collect();
+        short.push_str("...");
+        short
+    } else {
+        flat
+    }
+}
+
+fn change(action: MemoryAction, memory: &Memory, undo: &MemoryUndo) -> MemoryChange {
+    MemoryChange {
+        action,
+        id: memory.id.clone(),
+        summary: one_line(&memory.content),
+        undo: UndoToken::new(undo),
+    }
+}
+
+/// Check text the model wants to store: not empty, not too long, no secrets.
+fn checked_content(args: &serde_json::Value, key: &str) -> Result<Option<String>, String> {
+    let Some(value) = args.get(key) else {
+        return Ok(None);
+    };
+    let text = value
+        .as_str()
+        .ok_or_else(|| format!("`{key}` must be a string"))?
+        .trim();
+    if text.is_empty() {
+        return Err(format!("`{key}` cannot be empty"));
+    }
+    let chars = text.chars().count();
+    if chars > MAX_MEMORY_CHARS {
+        return Err(format!(
+            "memory is too long ({chars} characters; the limit is {MAX_MEMORY_CHARS}); shorten it to the key fact"
+        ));
+    }
+    if let Some(reason) = memory_secret_reason(text) {
+        return Err(format!(
+            "not stored: the text looks like it contains {reason}. Memories are shown in future prompts, so restate the fact without the secret"
+        ));
+    }
+    Ok(Some(text.to_owned()))
+}
+
+fn arg_str<'a>(args: &'a serde_json::Value, key: &str) -> Result<Option<&'a str>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_str()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be a string")),
+    }
+}
+
+fn arg_bool(args: &serde_json::Value, key: &str) -> Result<Option<bool>, String> {
+    match args.get(key) {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(value) => value
+            .as_bool()
+            .map(Some)
+            .ok_or_else(|| format!("`{key}` must be true or false")),
+    }
+}
+
+fn arg_kind(args: &serde_json::Value) -> Result<Option<MemoryKind>, String> {
+    arg_str(args, "kind")?
+        .map(str::parse::<MemoryKind>)
+        .transpose()
+}
+
+fn workspace_scope(workspace: Option<&Workspace>) -> Option<MemoryScope> {
+    workspace.map(|workspace| MemoryScope::workspace(workspace.root()))
+}
+
+/// Memories the agent may see and change: global ones plus this workspace's.
+fn visible(memory: &Memory, workspace: Option<&Workspace>) -> bool {
+    memory.scope == MemoryScope::Global
+        || workspace_scope(workspace).is_some_and(|scope| memory.scope == scope)
+}
+
+fn find_visible(store: &Store, workspace: Option<&Workspace>, id: &str) -> Result<Memory, String> {
+    let id = id.trim();
+    store
+        .get_memory(id)
+        .map_err(|error| error.to_string())?
+        .filter(|memory| visible(memory, workspace))
+        .ok_or_else(|| format!("no memory with id {id}; use memory_search to find ids"))
+}
+
+/// Run one memory tool against `store` for a session in `workspace`.
+///
+/// `Err` is a message for the model (the caller prefixes `error: `).
+pub fn run_memory_tool(
+    store: &Store,
+    workspace: Option<&Workspace>,
+    name: &str,
+    args: &serde_json::Value,
+) -> Result<MemoryToolOutput, String> {
+    match name {
+        "memory_save" => save(store, workspace, args),
+        "memory_update" => update(store, workspace, args),
+        "memory_forget" => forget(store, workspace, args),
+        "memory_search" => search(store, workspace, args),
+        other => Err(format!("unknown memory tool {other}")),
+    }
+}
+
+fn save(
+    store: &Store,
+    workspace: Option<&Workspace>,
+    args: &serde_json::Value,
+) -> Result<MemoryToolOutput, String> {
+    let content =
+        checked_content(args, "content")?.ok_or_else(|| "missing `content`".to_owned())?;
+    let kind = arg_kind(args)?.unwrap_or_default();
+    let pinned = arg_bool(args, "pinned")?.unwrap_or(false);
+    let scope = match arg_str(args, "scope")? {
+        None => workspace_scope(workspace).unwrap_or(MemoryScope::Global),
+        Some("global") => MemoryScope::Global,
+        Some("workspace") => workspace_scope(workspace).ok_or_else(|| {
+            "no workspace is open, so there is no workspace scope; use scope \"global\"".to_owned()
+        })?,
+        Some(other) => {
+            return Err(format!(
+                "unknown scope \"{other}\" (use \"global\" or \"workspace\")"
+            ));
+        }
+    };
+    let same_text =
+        |memory: &Memory| memory.content.trim().to_lowercase() == content.to_lowercase();
+    let existing = store
+        .list_memories(&MemoryFilter {
+            scope: Some(scope.clone()),
+            include_global: false,
+            query: None,
+        })
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(same_text);
+    if let Some(memory) = existing {
+        return Ok(MemoryToolOutput {
+            output: format!(
+                "Already remembered as memory {}; nothing changed.",
+                memory.id
+            ),
+            change: Some(change(MemoryAction::Saved, &memory, &MemoryUndo::Noop)),
+        });
+    }
+    let memory = store
+        .add_memory(NewMemory {
+            content,
+            scope,
+            kind,
+            source: MemorySource::Agent,
+            pinned,
+        })
+        .map_err(|error| error.to_string())?;
+    let undo = MemoryUndo::Delete {
+        id: memory.id.clone(),
+    };
+    Ok(MemoryToolOutput {
+        output: format!("Saved memory {}.", memory.id),
+        change: Some(change(MemoryAction::Saved, &memory, &undo)),
+    })
+}
+
+fn update(
+    store: &Store,
+    workspace: Option<&Workspace>,
+    args: &serde_json::Value,
+) -> Result<MemoryToolOutput, String> {
+    let id = arg_str(args, "id")?.ok_or_else(|| "missing `id`".to_owned())?;
+    let content = checked_content(args, "content")?;
+    let kind = arg_kind(args)?;
+    let pinned = arg_bool(args, "pinned")?;
+    if content.is_none() && kind.is_none() && pinned.is_none() {
+        return Err("pass at least one of `content`, `kind` or `pinned` to change".to_owned());
+    }
+    let before = find_visible(store, workspace, id)?;
+    let after = store
+        .update_memory(
+            &before.id,
+            MemoryPatch {
+                content,
+                scope: None,
+                kind,
+                pinned,
+            },
+        )
+        .map_err(|error| error.to_string())?;
+    let undo = MemoryUndo::Restore {
+        memory: MemoryRecord::from(&before),
+    };
+    Ok(MemoryToolOutput {
+        output: format!("Updated memory {}.", after.id),
+        change: Some(change(MemoryAction::Updated, &after, &undo)),
+    })
+}
+
+fn forget(
+    store: &Store,
+    workspace: Option<&Workspace>,
+    args: &serde_json::Value,
+) -> Result<MemoryToolOutput, String> {
+    let id = arg_str(args, "id")?.ok_or_else(|| "missing `id`".to_owned())?;
+    let before = find_visible(store, workspace, id)?;
+    store
+        .delete_memory(&before.id)
+        .map_err(|error| error.to_string())?;
+    let undo = MemoryUndo::Reinsert {
+        memory: MemoryRecord::from(&before),
+    };
+    Ok(MemoryToolOutput {
+        output: format!("Forgot memory {}.", before.id),
+        change: Some(change(MemoryAction::Forgotten, &before, &undo)),
+    })
+}
+
+fn search(
+    store: &Store,
+    workspace: Option<&Workspace>,
+    args: &serde_json::Value,
+) -> Result<MemoryToolOutput, String> {
+    let query = arg_str(args, "query")?.map(str::to_owned);
+    let limit = match args.get("limit") {
+        None | Some(serde_json::Value::Null) => DEFAULT_SEARCH_LIMIT,
+        Some(value) => value
+            .as_u64()
+            .ok_or_else(|| "`limit` must be a positive integer".to_owned())
+            .map(|limit| usize::try_from(limit).unwrap_or(MAX_SEARCH_LIMIT))?
+            .clamp(1, MAX_SEARCH_LIMIT),
+    };
+    let filter = match workspace_scope(workspace) {
+        Some(scope) => MemoryFilter {
+            scope: Some(scope),
+            include_global: true,
+            query,
+        },
+        None => MemoryFilter {
+            query,
+            ..MemoryFilter::global()
+        },
+    };
+    let found = store
+        .list_memories(&filter)
+        .map_err(|error| error.to_string())?;
+    if found.is_empty() {
+        return Ok(MemoryToolOutput::read("No matching memories.".to_owned()));
+    }
+    let total = found.len();
+    let mut out = format!("{total} matching memories");
+    if total > limit {
+        out.push_str(&format!(" (showing {limit})"));
+    }
+    out.push_str(":\n");
+    for memory in found.iter().take(limit) {
+        let pinned = if memory.pinned { ", pinned" } else { "" };
+        out.push_str(&format!(
+            "- id={} [{}, {}{pinned}] {}\n",
+            memory.id,
+            memory.kind.as_str(),
+            if memory.scope == MemoryScope::Global {
+                "global"
+            } else {
+                "workspace"
+            },
+            memory.content.trim().replace('\n', " ")
+        ));
+    }
+    Ok(MemoryToolOutput::read(out.trim_end().to_owned()))
+}
+
+/// Reverse one memory change. Returns a short description of what was done.
+///
+/// Undoing is strict about the current state so it never overwrites newer
+/// edits blindly: restoring an edit needs the memory to still exist, and
+/// re-inserting a deleted memory needs its id to be free.
+pub fn apply_undo(store: &Store, token: &UndoToken) -> Result<String, String> {
+    match token.undo()? {
+        MemoryUndo::Noop => Ok("Nothing to undo.".to_owned()),
+        MemoryUndo::Delete { id } => {
+            if store
+                .get_memory(&id)
+                .map_err(|error| error.to_string())?
+                .is_none()
+            {
+                return Ok("That memory is already gone.".to_owned());
+            }
+            store
+                .delete_memory(&id)
+                .map_err(|error| error.to_string())?;
+            Ok("Removed the saved memory.".to_owned())
+        }
+        MemoryUndo::Restore { memory } => {
+            let memory = Memory::try_from(memory)?;
+            if store
+                .get_memory(&memory.id)
+                .map_err(|error| error.to_string())?
+                .is_none()
+            {
+                return Err("that memory no longer exists, so its edit cannot be undone".to_owned());
+            }
+            store
+                .restore_memory(&memory)
+                .map_err(|error| error.to_string())?;
+            Ok("Restored the memory's previous text.".to_owned())
+        }
+        MemoryUndo::Reinsert { memory } => {
+            let memory = Memory::try_from(memory)?;
+            if store
+                .get_memory(&memory.id)
+                .map_err(|error| error.to_string())?
+                .is_some()
+            {
+                return Err("that memory already exists".to_owned());
+            }
+            store
+                .restore_memory(&memory)
+                .map_err(|error| error.to_string())?;
+            Ok("Brought the forgotten memory back.".to_owned())
+        }
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
-    use super::{chat_completions_url, prompt_memories, touch_injected};
+    use super::{
+        apply_undo, chat_completions_url, prompt_memories, run_memory_tool, touch_injected,
+    };
     use relay_core::{MemoryScope, Workspace};
     use relay_store::{DatabaseKey, NewMemory, Store};
 
@@ -221,6 +596,43 @@ mod tests {
             prompt_memories(&store, None)
                 .iter()
                 .all(|m| m.last_used_at.is_some())
+        );
+    }
+
+    #[test]
+    fn undo_refuses_when_the_state_moved_on() {
+        let store = Store::open_in_memory(&DatabaseKey::new([2; 32])).unwrap();
+        let saved = |text: &str| {
+            run_memory_tool(
+                &store,
+                None,
+                "memory_save",
+                &serde_json::json!({"content": text}),
+            )
+            .unwrap()
+            .change
+            .unwrap()
+        };
+        let first = saved("likes tea");
+        let id = first.id.clone();
+        let edit = run_memory_tool(
+            &store,
+            None,
+            "memory_update",
+            &serde_json::json!({"id": id, "content": "likes coffee"}),
+        )
+        .unwrap()
+        .change
+        .unwrap();
+        // Deleting the memory makes the edit's undo unsafe; undoing the save
+        // is then a harmless no-op.
+        store.delete_memory(&id).unwrap();
+        assert!(apply_undo(&store, &edit.undo).is_err());
+        assert!(store.get_memory(&id).unwrap().is_none());
+        assert!(
+            apply_undo(&store, &first.undo)
+                .unwrap()
+                .contains("already gone")
         );
     }
 

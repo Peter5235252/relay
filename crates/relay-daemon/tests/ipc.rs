@@ -971,3 +971,76 @@ async fn memory_rpcs_accept_old_and_new_params() {
 
     stop(&mut client, handle).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agent_memory_changes_are_announced_and_undoable() {
+    let first = sse_response(&[concat!(
+        "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",",
+        "\"function\":{\"name\":\"memory_save\",",
+        "\"arguments\":\"{\\\"content\\\":\\\"Prefers tabs\\\",\\\"kind\\\":\\\"preference\\\"}\"}}]}}]}"
+    )]);
+    let second = sse_response(&["{\"choices\":[{\"delta\":{\"content\":\"Noted.\"}}]}"]);
+    let endpoint = fake_openai_script(Duration::ZERO, vec![first, second]).await;
+    let dir = runtime_dir("memory-tools");
+    let handle = start_daemon(&dir, local_settings(&endpoint)).await;
+    let mut client = connect(&dir).await;
+
+    let mut changes = Vec::new();
+    let mut tool_results = Vec::new();
+    client
+        .call_with_events(
+            "chat.send",
+            json!({"message": "remember I like tabs", "model": "local/test-model"}),
+            |event| match event.method.as_str() {
+                "turn.memory_changed" => changes.push(event.params.clone()),
+                "turn.tool_result" => tool_results.push(event.params.clone()),
+                _ => {}
+            },
+        )
+        .await
+        .expect("chat.send with a memory tool");
+
+    assert_eq!(tool_results.len(), 1, "{tool_results:?}");
+    assert_eq!(
+        tool_results[0]["is_error"],
+        json!(false),
+        "{tool_results:?}"
+    );
+    assert_eq!(changes.len(), 1, "{changes:?}");
+    let change = &changes[0];
+    assert_eq!(change["action"], json!("saved"));
+    assert_eq!(change["summary"], json!("Prefers tabs"));
+    let id = change["id"].as_str().expect("id").to_owned();
+    let token = change["undo"].as_str().expect("undo token").to_owned();
+
+    let listed = client
+        .call("memory.list", json!({}))
+        .await
+        .expect("list memories");
+    let memories = listed["memories"].as_array().expect("memories");
+    assert_eq!(memories.len(), 1, "{listed}");
+    assert_eq!(memories[0]["id"], json!(id));
+    assert_eq!(memories[0]["source"], json!("agent"));
+    assert_eq!(memories[0]["kind"], json!("preference"));
+
+    // A garbage token is a parameter error and changes nothing.
+    let bad = client
+        .call("memory.undo", json!({"token": "not a token"}))
+        .await
+        .expect_err("bad token");
+    assert!(format!("{bad:?}").contains("32602"), "{bad:?}");
+
+    let undone = client
+        .call("memory.undo", json!({"token": token}))
+        .await
+        .expect("undo");
+    assert_eq!(undone["undone"], json!(true));
+    let listed = client
+        .call("memory.list", json!({}))
+        .await
+        .expect("list memories");
+    assert!(listed["memories"].as_array().expect("memories").is_empty());
+
+    stop(&mut client, handle).await;
+    let _ = std::fs::remove_dir_all(dir);
+}

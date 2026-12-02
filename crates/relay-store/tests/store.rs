@@ -789,3 +789,66 @@ fn prompt_memories_always_include_pinned_up_to_twice_the_budget() {
     assert_eq!(prompt_texts(&store, None, 100).len(), 1);
     assert!(prompt_texts(&store, None, 50).is_empty());
 }
+
+#[test]
+fn restore_memory_reinserts_with_original_id_and_timestamps() {
+    let store = store();
+    let original = store
+        .add_memory(NewMemory {
+            kind: MemoryKind::Preference,
+            source: MemorySource::Agent,
+            pinned: true,
+            ..note("likes tea")
+        })
+        .expect("add");
+    store
+        .touch_memories(&[original.id.as_str()])
+        .expect("touch");
+    let original = store.get_memory(&original.id).expect("get").expect("row");
+    assert!(original.last_used_at.is_some());
+
+    // Reinsert after a delete.
+    store.delete_memory(&original.id).expect("delete");
+    assert_eq!(store.get_memory(&original.id).expect("get"), None);
+    let back = store.restore_memory(&original).expect("restore");
+    assert_eq!(back, original);
+    assert_eq!(
+        store
+            .list_memories(&MemoryFilter::all())
+            .expect("list")
+            .len(),
+        1
+    );
+
+    // Restore over an edited row, including the old updated_at.
+    store
+        .update_memory(
+            &original.id,
+            MemoryPatch {
+                content: Some("likes coffee".to_owned()),
+                kind: Some(MemoryKind::Fact),
+                pinned: Some(false),
+                ..MemoryPatch::default()
+            },
+        )
+        .expect("update");
+    let restored = store.restore_memory(&original).expect("restore");
+    assert_eq!(restored, original);
+    assert_eq!(store.get_memory(&original.id).expect("get"), Some(original));
+    assert_eq!(
+        store
+            .list_memories(&MemoryFilter::all())
+            .expect("list")
+            .len(),
+        1
+    );
+}
+
+#[test]
+fn restore_memory_rejects_invalid_content() {
+    let store = store();
+    let mut memory = relay_core::Memory::new("abc", "  ");
+    memory.created_at = "2026-01-01T00:00:00.000Z".to_owned();
+    memory.updated_at = memory.created_at.clone();
+    assert!(store.restore_memory(&memory).is_err());
+}

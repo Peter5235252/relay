@@ -1121,6 +1121,7 @@ impl RelayApp {
         let mode_label = mode.label();
         let approval_select = self.chat.approval_select.clone();
 
+        let memory_notice = self.memory_notice.clone();
         let pending = self.pending_approval.as_ref().map(|req| {
             (
                 req.call.name.clone(),
@@ -1142,6 +1143,50 @@ impl RelayApp {
                     .w_full()
                     .mx_auto()
                     .gap_2()
+                    .when_some(memory_notice, |this, memory_notice| {
+                        let can_undo = memory_notice.undo.is_some();
+                        this.child(
+                            h_flex()
+                                .gap_2()
+                                .items_center()
+                                .rounded(theme.radius)
+                                .border_1()
+                                .border_color(theme.border)
+                                .bg(theme.input)
+                                .px_3()
+                                .py_2()
+                                .child(Icon::new(IconName::Info).text_color(theme.muted_foreground))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .text_sm()
+                                        .text_color(theme.muted_foreground)
+                                        .whitespace_normal()
+                                        .child(SharedString::from(memory_notice.text)),
+                                )
+                                .when(can_undo, |this| {
+                                    this.child(
+                                        Button::new("memory-undo")
+                                            .outline()
+                                            .small()
+                                            .label("Undo")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.undo_memory_change(cx);
+                                            })),
+                                    )
+                                })
+                                .child(
+                                    Button::new("memory-dismiss")
+                                        .ghost()
+                                        .small()
+                                        .icon(Icon::new(IconName::Close))
+                                        .on_click(cx.listener(|this, _, _, cx| {
+                                            this.memory_notice = None;
+                                            cx.notify();
+                                        })),
+                                ),
+                        )
+                    })
                     .when_some(notice, |this, notice| {
                         this.child(
                             h_flex()
@@ -1745,6 +1790,7 @@ impl RelayApp {
             &memories,
             workspace.as_ref(),
             relay_core::FrontEnd::Desktop,
+            true,
         );
         let text = SharedString::from(text);
         window.open_dialog(cx, move |dialog, _, _| {

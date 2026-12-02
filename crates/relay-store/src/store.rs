@@ -625,6 +625,33 @@ impl Store {
         Ok(memory)
     }
 
+    /// Write `memory` exactly as given, keeping its id and timestamps: it
+    /// replaces the row with that id, or is inserted when there is none.
+    /// This is how an undo puts back an edited or deleted memory.
+    pub fn restore_memory(&self, memory: &Memory) -> Result<Memory> {
+        let content = validate_memory_content(&memory.content)?;
+        let scope = normalize_scope(&memory.scope);
+        let conn = self.conn()?;
+        conn.execute(
+            "INSERT OR REPLACE INTO memories
+             (id, content, created_at, scope, kind, source, pinned, updated_at, last_used_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                memory.id,
+                content,
+                memory.created_at,
+                scope.to_db_string(),
+                memory.kind.as_str(),
+                memory.source.as_str(),
+                i64::from(memory.pinned),
+                memory.updated_at,
+                memory.last_used_at
+            ],
+        )?;
+        query_memory(&conn, &memory.id)?
+            .ok_or_else(|| StoreError::MemoryNotFound(memory.id.clone()))
+    }
+
     /// Delete a memory. Deleting a missing id is not an error.
     pub fn delete_memory(&self, id: &str) -> Result<()> {
         let conn = self.conn()?;

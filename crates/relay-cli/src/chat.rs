@@ -959,12 +959,17 @@ async fn stream_assistant(
         &memories,
         workspace.as_ref(),
         relay_core::FrontEnd::Cli,
+        !session.ephemeral,
     );
     memory::touch_injected(&ctx.store, &memories);
+    // `--no-save` neither reads nor writes memory, so it gets no memory tools.
+    let memory_store = (!session.ephemeral).then(|| ctx.store.clone());
     let started = streaming::start(
         &ctx.runtime,
         request,
-        streaming::AgentOptions::from_settings(ctx.settings()).with_workspace(workspace.clone()),
+        streaming::AgentOptions::from_settings(ctx.settings())
+            .with_workspace(workspace.clone())
+            .with_memory(memory_store),
     )
     .map_err(|error| format!("could not start the request: {error}"))?;
 
@@ -1048,6 +1053,25 @@ async fn stream_assistant(
                         spinner.pause();
                         live.break_line();
                         eprintln!("\n  {}", output::err::red(notice));
+                    }
+                    TurnUpdate::MemoryChanged {
+                        action,
+                        summary,
+                        undo,
+                        ..
+                    } => {
+                        let noop = undo.undo() == Ok(relay_core::MemoryUndo::Noop);
+                        if !noop {
+                            ctx.last_memory_undo = Some(undo.clone());
+                        }
+                        if !silent {
+                            spinner.pause();
+                            live.break_line();
+                            let notice = memory::change_notice(action, summary, undo);
+                            let hint = if noop { "" } else { " (undo: /memory undo)" };
+                            eprintln!("  {}", output::err::dim(&format!("{notice}{hint}")));
+                            spinner.show("Thinking…");
+                        }
                     }
                     TurnUpdate::Usage(_) | TurnUpdate::Done { .. } => {}
                 }
@@ -1931,6 +1955,16 @@ async fn run_slash(
                         .map_err(|error| error.to_string())?;
                     println!("Memory forgotten.");
                 }
+                "undo" => {
+                    let token = ctx
+                        .last_memory_undo
+                        .take()
+                        .ok_or_else(|| "No memory change to undo in this session.".to_owned())?;
+                    match memory::apply_undo(&ctx.store, &token) {
+                        Ok(message) => println!("{message}"),
+                        Err(error) => return Err(format!("Could not undo: {error}")),
+                    }
+                }
                 "summarize" | "summary" => {
                     summarize_memory(ctx, argument.contains("force")).await?;
                 }
@@ -1954,6 +1988,7 @@ async fn run_slash(
                     &memories,
                     ctx.workspace.as_ref(),
                     relay_core::FrontEnd::Cli,
+                    !session.ephemeral,
                 )
             );
         }
@@ -2741,6 +2776,33 @@ mod save_and_exit_tests {
         assert!(session.conversation_id.is_none());
         assert!(ctx.store.list_conversations().expect("list").is_empty());
         assert_eq!(ctx.store.stats().expect("stats").messages, 0);
+    }
+
+    #[test]
+    fn memory_undo_reverses_the_last_agent_change() {
+        let (mut ctx, runtime) = test_context();
+        let mut session = ephemeral_session(&ctx, false);
+        let Err(err) = runtime.block_on(run_slash(&mut ctx, &mut session, "/memory undo")) else {
+            panic!("nothing to undo yet");
+        };
+        assert!(err.contains("No memory change"), "{err}");
+
+        let saved = memory::run_memory_tool(
+            &ctx.store,
+            None,
+            "memory_save",
+            &serde_json::json!({"content": "likes tea"}),
+        )
+        .expect("save");
+        let change = saved.change.expect("change");
+        ctx.last_memory_undo = Some(change.undo);
+        assert!(ctx.store.get_memory(&change.id).expect("get").is_some());
+
+        runtime
+            .block_on(run_slash(&mut ctx, &mut session, "/memory undo"))
+            .expect("undo");
+        assert!(ctx.store.get_memory(&change.id).expect("get").is_none());
+        assert!(ctx.last_memory_undo.is_none());
     }
 
     #[test]

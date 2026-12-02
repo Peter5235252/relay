@@ -34,7 +34,8 @@ use tokio_util::sync::CancellationToken;
 pub use crate::error::ProviderError;
 pub use crate::request::{ApiKey, ChatRequest};
 pub use relay_core::{
-    ModelSelection, Provider, ReasoningEffort, RequestMessage, Role, ToolCall, Usage,
+    MemoryAction, ModelSelection, Provider, ReasoningEffort, RequestMessage, Role, ToolCall,
+    UndoToken, Usage,
 };
 
 /// The base URL of the Gemini Developer API.
@@ -66,6 +67,19 @@ pub enum StreamEvent {
     /// A user-facing notice from the agent loop (for example, that it stopped
     /// after reaching the iteration limit). Not part of the model's output.
     Notice(String),
+    /// A memory tool changed the memory store (emitted by the agent loop, not
+    /// by providers). Front ends show it and offer to undo it.
+    MemoryChanged {
+        /// What happened.
+        action: MemoryAction,
+        /// Id of the memory that was saved, updated or forgotten.
+        id: String,
+        /// The memory's text, shortened to one line.
+        summary: String,
+        /// Reverses the change; a save that matched an existing memory carries
+        /// a no-op token (see [`relay_core::MemoryUndo::Noop`]).
+        undo: UndoToken,
+    },
     /// The response finished normally.
     Done {
         /// Provider-specific finish reason, when reported.

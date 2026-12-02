@@ -7,7 +7,7 @@
 
 use relay_core::{
     AgentMode, ModelSelection, Provider, RequestMessage, Role, ToolApproval, ToolCall, Workspace,
-    find_model, should_auto_approve,
+    find_model, is_memory_tool, memory_tool_specs, should_auto_approve,
 };
 use relay_providers::{ChatRequest, ProviderClient, StreamEvent};
 use smol::channel::{Receiver, unbounded};
@@ -513,7 +513,9 @@ fn summarize_call(call: &ToolCall) -> String {
     let key = match call.name.as_str() {
         "run_command" => "command",
         "grep" | "glob" => "pattern",
-        "web_search" => "query",
+        "web_search" | "memory_search" => "query",
+        "memory_save" => "content",
+        "memory_update" | "memory_forget" => "id",
         "fetch_url" => "url",
         "read_file" | "list_dir" | "write_file" | "edit_file" => "path",
         _ => "",
@@ -591,7 +593,10 @@ impl SubAgentReport {
                     );
                 }
             }
-            StreamEvent::Thinking(_) | StreamEvent::Usage(_) | StreamEvent::Done { .. } => {}
+            StreamEvent::Thinking(_)
+            | StreamEvent::Usage(_)
+            | StreamEvent::MemoryChanged { .. }
+            | StreamEvent::Done { .. } => {}
         }
     }
 
@@ -642,6 +647,8 @@ fn plan_allows(name: &str) -> bool {
         name,
         "read_file" | "list_dir" | "grep" | "glob" | "delegate" | "web_search" | "fetch_url"
     ) || name.starts_with("mcp__")
+        // Memory lives in Relay's own database, not the user's files.
+        || is_memory_tool(name)
 }
 
 /// Tool output for a call the user denied.
@@ -767,10 +774,11 @@ async fn run_tool<P: TurnProvider>(
     call: &ToolCall,
     options: &AgentOptions,
     approval_tx: &smol::channel::Sender<ApprovalRequest>,
+    events: &smol::channel::Sender<StreamEvent>,
     cancel: &CancellationToken,
 ) -> String {
     truncate_output(
-        &run_tool_inner(provider, call, options, approval_tx, cancel).await,
+        &run_tool_inner(provider, call, options, approval_tx, events, cancel).await,
         MAX_TOOL_OUTPUT_BYTES,
     )
 }
@@ -780,8 +788,12 @@ async fn run_tool_inner<P: TurnProvider>(
     call: &ToolCall,
     options: &AgentOptions,
     approval_tx: &smol::channel::Sender<ApprovalRequest>,
+    events: &smol::channel::Sender<StreamEvent>,
     cancel: &CancellationToken,
 ) -> String {
+    if is_memory_tool(&call.name) {
+        return run_memory_call(call, options, events).await;
+    }
     if call.name.starts_with("mcp__") {
         if let Some(out) = crate::mcp::global_call(&call.name, call.arguments.clone()) {
             return out;
@@ -792,6 +804,38 @@ async fn run_tool_inner<P: TurnProvider>(
         return run_delegate(provider, call, options, approval_tx, cancel).await;
     }
     run_local_tool(call, options.mode, cancel, options.workspace.as_ref()).await
+}
+
+/// Run a memory tool call and report any change on `events`.
+async fn run_memory_call(
+    call: &ToolCall,
+    options: &AgentOptions,
+    events: &smol::channel::Sender<StreamEvent>,
+) -> String {
+    let Some(store) = &options.memory else {
+        return "error: memory is not available in this session".to_owned();
+    };
+    match crate::memory::run_memory_tool(
+        store,
+        options.workspace.as_ref(),
+        &call.name,
+        &call.arguments,
+    ) {
+        Ok(done) => {
+            if let Some(change) = done.change {
+                let _ = events
+                    .send(StreamEvent::MemoryChanged {
+                        action: change.action,
+                        id: change.id,
+                        summary: change.summary,
+                        undo: change.undo,
+                    })
+                    .await;
+            }
+            done.output
+        }
+        Err(message) => format!("error: {message}"),
+    }
 }
 
 /// Everything the agent loop needs besides the request itself.
@@ -806,6 +850,10 @@ pub struct AgentOptions {
     /// in it, and paths outside it are never auto-approved (except under
     /// `ToolApproval::All`). `None` keeps the process working directory.
     pub workspace: Option<Workspace>,
+    /// The memory store. When set, the memory tools are offered and run
+    /// against it (global memories plus those of `workspace`); `None` offers
+    /// no memory tools.
+    pub memory: Option<relay_store::Store>,
 }
 
 impl AgentOptions {
@@ -816,7 +864,14 @@ impl AgentOptions {
             delegate_ctx: DelegateContext::from_settings(settings),
             max_iterations: settings.max_agent_iterations,
             workspace: None,
+            memory: None,
         }
+    }
+
+    /// Let the agent save, update and forget memories in `store`.
+    pub fn with_memory(mut self, store: Option<relay_store::Store>) -> Self {
+        self.memory = store;
+        self
     }
 
     /// Use `workspace` as the root for tool paths and commands.
@@ -931,6 +986,15 @@ async fn run_agent_loop<P: TurnProvider>(
         relay_core::MIN_AGENT_ITERATIONS,
         relay_core::MAX_AGENT_ITERATIONS,
     );
+    // Memory tools are offered only to the agent the user talks to, and only
+    // when there is a store to run them against.
+    if options.memory.is_some() && sub_agent.is_none() {
+        for spec in memory_tool_specs() {
+            if !request.tools.iter().any(|tool| tool.name == spec.name) {
+                request.tools.push(spec);
+            }
+        }
+    }
     for iteration in 1..=max_iters {
         if token.is_cancelled() {
             return;
@@ -1039,6 +1103,8 @@ async fn run_agent_loop<P: TurnProvider>(
                 CANCELLED_OUTPUT.to_owned()
             } else if mode == AgentMode::Plan && !plan_allows(&call.name) {
                 PLAN_UNAVAILABLE_OUTPUT.to_owned()
+            } else if sub_agent.is_some() && is_memory_tool(&call.name) {
+                "error: sub-agents cannot use memory tools".to_owned()
             } else if sub_agent.is_some() && call.name == "delegate" {
                 // Depth 1: the tool is not offered to sub-agents either.
                 "error: sub-agents cannot delegate; do the work with your own tools".to_owned()
@@ -1074,7 +1140,8 @@ async fn run_agent_loop<P: TurnProvider>(
                 if cancelled {
                     CANCELLED_OUTPUT.to_owned()
                 } else if allowed {
-                    let o = run_tool(&provider, call, &options, &approval_tx, &token).await;
+                    let o =
+                        run_tool(&provider, call, &options, &approval_tx, &events_tx, &token).await;
                     tracing::debug!(
                         tool = %call.name,
                         preview = %o.chars().take(120).collect::<String>(),
@@ -1356,6 +1423,7 @@ mod tests {
             },
             max_iterations: max,
             workspace: None,
+            memory: None,
         }
     }
 
@@ -2364,5 +2432,358 @@ mod tests {
         assert!(o.workspace.is_none());
         let o = o.with_workspace(Some(ws.clone()));
         assert_eq!(o.workspace.as_ref(), Some(&ws));
+    }
+
+    // MARK: memory tools
+
+    fn memory_store() -> relay_store::Store {
+        relay_store::Store::open_in_memory(&relay_store::DatabaseKey::new([3; 32])).unwrap()
+    }
+
+    fn memory_options(store: &relay_store::Store) -> AgentOptions {
+        opts(AgentMode::Plan, ToolApproval::None, 8).with_memory(Some(store.clone()))
+    }
+
+    fn memory_changes(
+        events: &[StreamEvent],
+    ) -> Vec<(
+        relay_core::MemoryAction,
+        String,
+        String,
+        relay_core::UndoToken,
+    )> {
+        events
+            .iter()
+            .filter_map(|e| match e {
+                StreamEvent::MemoryChanged {
+                    action,
+                    id,
+                    summary,
+                    undo,
+                } => Some((*action, id.clone(), summary.clone(), undo.clone())),
+                _ => None,
+            })
+            .collect()
+    }
+
+    async fn run_memory(
+        store: &relay_store::Store,
+        calls: Vec<(&str, serde_json::Value)>,
+    ) -> (Vec<StreamEvent>, Scripted) {
+        let mut turns: Vec<Vec<StreamEvent>> = calls
+            .into_iter()
+            .enumerate()
+            .map(|(i, (name, args))| tool_turn(&format!("m{i}"), name, args))
+            .collect();
+        turns.push(vec![StreamEvent::Text("ok".into())]);
+        let provider = Scripted::new(turns);
+        let (events, errors) = drive(launch(&provider, memory_options(store)), |_, _| {
+            panic!("memory tools must not ask for approval")
+        })
+        .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        (events, provider)
+    }
+
+    #[tokio::test]
+    async fn memory_save_emits_event_and_persists_with_agent_source() {
+        let store = memory_store();
+        let (events, provider) = run_memory(
+            &store,
+            vec![(
+                "memory_save",
+                serde_json::json!({"content": "Prefers tabs", "kind": "preference", "scope": "global", "pinned": true}),
+            )],
+        )
+        .await;
+        let changes = memory_changes(&events);
+        assert_eq!(changes.len(), 1);
+        let (action, id, summary, undo) = &changes[0];
+        assert_eq!(*action, relay_core::MemoryAction::Saved);
+        assert_eq!(summary, "Prefers tabs");
+        assert_eq!(
+            undo.undo().unwrap(),
+            relay_core::MemoryUndo::Delete { id: id.clone() }
+        );
+        let stored = store.get_memory(id).unwrap().unwrap();
+        assert_eq!(stored.source, relay_core::MemorySource::Agent);
+        assert_eq!(stored.kind, relay_core::MemoryKind::Preference);
+        assert!(stored.pinned);
+        let out = results(&events);
+        assert_eq!(out[0].0, "memory_save");
+        assert!(out[0].1.contains(id), "{}", out[0].1);
+        // Offered in Plan mode, where they are allowed.
+        let names = tool_names(&provider.requests()[0]);
+        for tool in [
+            "memory_save",
+            "memory_update",
+            "memory_forget",
+            "memory_search",
+        ] {
+            assert!(names.contains(&tool.to_owned()), "{names:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn memory_save_defaults_to_workspace_scope() {
+        let store = memory_store();
+        let (_dir, ws) = workspace_dir();
+        let provider = Scripted::new(vec![
+            tool_turn(
+                "a",
+                "memory_save",
+                serde_json::json!({"content": "Uses nextest"}),
+            ),
+            tool_turn(
+                "b",
+                "memory_save",
+                serde_json::json!({"content": "Global thing", "scope": "global"}),
+            ),
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let options = memory_options(&store).with_workspace(Some(ws.clone()));
+        let (_events, _) = drive(launch(&provider, options), |_, _| {}).await;
+        let all = store
+            .list_memories(&relay_store::MemoryFilter::all())
+            .unwrap();
+        let local = all.iter().find(|m| m.content == "Uses nextest").unwrap();
+        assert_eq!(local.scope, relay_core::MemoryScope::workspace(ws.root()));
+        let global = all.iter().find(|m| m.content == "Global thing").unwrap();
+        assert_eq!(global.scope, relay_core::MemoryScope::Global);
+    }
+
+    #[tokio::test]
+    async fn memory_workspace_scope_without_workspace_is_an_error() {
+        let store = memory_store();
+        let (events, _) = run_memory(
+            &store,
+            vec![(
+                "memory_save",
+                serde_json::json!({"content": "x y", "scope": "workspace"}),
+            )],
+        )
+        .await;
+        assert!(results(&events)[0].1.starts_with("error:"));
+        assert!(memory_changes(&events).is_empty());
+        assert!(
+            store
+                .list_memories(&relay_store::MemoryFilter::all())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn duplicate_memory_save_is_a_noop() {
+        let store = memory_store();
+        let (events, _) = run_memory(
+            &store,
+            vec![
+                (
+                    "memory_save",
+                    serde_json::json!({"content": "Lives in Budapest"}),
+                ),
+                (
+                    "memory_save",
+                    serde_json::json!({"content": "  lives in BUDAPEST "}),
+                ),
+            ],
+        )
+        .await;
+        let changes = memory_changes(&events);
+        assert_eq!(changes.len(), 2);
+        assert_eq!(changes[0].1, changes[1].1, "same id");
+        assert_eq!(changes[1].3.undo().unwrap(), relay_core::MemoryUndo::Noop);
+        assert_eq!(
+            store
+                .list_memories(&relay_store::MemoryFilter::all())
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(results(&events)[1].1.contains(&changes[0].1));
+        let notice = crate::memory::change_notice(changes[1].0, &changes[1].2, &changes[1].3);
+        assert!(notice.starts_with("memory already saved"), "{notice}");
+    }
+
+    #[tokio::test]
+    async fn secrets_and_oversized_memories_are_refused() {
+        let store = memory_store();
+        let long = "a ".repeat(relay_core::MAX_MEMORY_CHARS);
+        let (events, _) = run_memory(
+            &store,
+            vec![
+                (
+                    "memory_save",
+                    serde_json::json!({"content": "my key is sk-abcdEFGH1234567890abcd"}),
+                ),
+                ("memory_save", serde_json::json!({"content": long})),
+            ],
+        )
+        .await;
+        let out = results(&events);
+        assert!(
+            out[0].1.starts_with("error:") && out[0].1.contains("without the secret"),
+            "{}",
+            out[0].1
+        );
+        assert!(
+            out[1].1.starts_with("error:") && out[1].1.contains("too long"),
+            "{}",
+            out[1].1
+        );
+        assert!(memory_changes(&events).is_empty());
+        assert!(
+            store
+                .list_memories(&relay_store::MemoryFilter::all())
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_update_then_undo_restores() {
+        let store = memory_store();
+        let original = store
+            .add_memory(relay_store::NewMemory::new("Likes tea"))
+            .unwrap();
+        let (events, _) = run_memory(
+            &store,
+            vec![(
+                "memory_update",
+                serde_json::json!({"id": original.id, "content": "Likes coffee", "kind": "fact"}),
+            )],
+        )
+        .await;
+        let changes = memory_changes(&events);
+        assert_eq!(changes[0].0, relay_core::MemoryAction::Updated);
+        let updated = store.get_memory(&original.id).unwrap().unwrap();
+        assert_eq!(updated.content, "Likes coffee");
+        assert_eq!(updated.kind, relay_core::MemoryKind::Fact);
+        crate::memory::apply_undo(&store, &changes[0].3).unwrap();
+        assert_eq!(store.get_memory(&original.id).unwrap().unwrap(), original);
+    }
+
+    #[tokio::test]
+    async fn memory_update_needs_a_field_and_a_known_id() {
+        let store = memory_store();
+        let m = store
+            .add_memory(relay_store::NewMemory::new("Keep"))
+            .unwrap();
+        let (events, _) = run_memory(
+            &store,
+            vec![
+                ("memory_update", serde_json::json!({"id": m.id})),
+                (
+                    "memory_update",
+                    serde_json::json!({"id": "nope", "content": "x"}),
+                ),
+                ("memory_forget", serde_json::json!({"id": "nope"})),
+            ],
+        )
+        .await;
+        assert!(
+            results(&events)
+                .iter()
+                .all(|(_, out)| out.starts_with("error:"))
+        );
+        assert!(memory_changes(&events).is_empty());
+        assert_eq!(store.get_memory(&m.id).unwrap().unwrap(), m);
+    }
+
+    #[tokio::test]
+    async fn memory_forget_then_undo_reinserts_with_same_id() {
+        let store = memory_store();
+        let original = store
+            .add_memory(relay_store::NewMemory {
+                pinned: true,
+                kind: relay_core::MemoryKind::Fact,
+                ..relay_store::NewMemory::new("Lives in Budapest")
+            })
+            .unwrap();
+        let (events, _) = run_memory(
+            &store,
+            vec![("memory_forget", serde_json::json!({"id": original.id}))],
+        )
+        .await;
+        let changes = memory_changes(&events);
+        assert_eq!(changes[0].0, relay_core::MemoryAction::Forgotten);
+        assert!(store.get_memory(&original.id).unwrap().is_none());
+        // The token survives the wire as text.
+        let token = relay_core::UndoToken::parse(changes[0].3.as_str()).unwrap();
+        crate::memory::apply_undo(&store, &token).unwrap();
+        assert_eq!(store.get_memory(&original.id).unwrap().unwrap(), original);
+        assert!(
+            crate::memory::apply_undo(&store, &token).is_err(),
+            "already back"
+        );
+    }
+
+    #[tokio::test]
+    async fn memory_search_lists_ids_and_stays_in_scope() {
+        let store = memory_store();
+        let (_dir, ws) = workspace_dir();
+        let (_other_dir, other) = workspace_dir();
+        let global = store
+            .add_memory(relay_store::NewMemory::new("Global tea fact"))
+            .unwrap();
+        let local = store
+            .add_memory(relay_store::NewMemory {
+                scope: relay_core::MemoryScope::workspace(ws.root()),
+                ..relay_store::NewMemory::new("Local tea fact")
+            })
+            .unwrap();
+        let foreign = store
+            .add_memory(relay_store::NewMemory {
+                scope: relay_core::MemoryScope::workspace(other.root()),
+                ..relay_store::NewMemory::new("Foreign tea fact")
+            })
+            .unwrap();
+        let provider = Scripted::new(vec![
+            tool_turn("a", "memory_search", serde_json::json!({"query": "TEA"})),
+            tool_turn("b", "memory_forget", serde_json::json!({"id": foreign.id})),
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let options = memory_options(&store).with_workspace(Some(ws));
+        let (events, _) = drive(launch(&provider, options), |_, _| {}).await;
+        let out = results(&events);
+        assert!(
+            out[0].1.contains(&global.id) && out[0].1.contains(&local.id),
+            "{}",
+            out[0].1
+        );
+        assert!(!out[0].1.contains(&foreign.id));
+        assert!(
+            out[1].1.starts_with("error:"),
+            "other workspace is off limits"
+        );
+        assert!(store.get_memory(&foreign.id).unwrap().is_some());
+        assert!(memory_changes(&events).is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_a_store_memory_tools_are_not_offered_and_error() {
+        let provider = Scripted::new(vec![
+            tool_turn("a", "memory_save", serde_json::json!({"content": "x y"})),
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let (events, _) = drive(
+            launch(&provider, opts(AgentMode::Build, ToolApproval::None, 8)),
+            |_, _| {},
+        )
+        .await;
+        assert!(
+            provider
+                .requests()
+                .iter()
+                .all(|r| tool_names(r).iter().all(|n| !relay_core::is_memory_tool(n)))
+        );
+        let out = results(&events);
+        assert!(
+            out[0].1.starts_with("error:") && out[0].1.contains("not available"),
+            "{}",
+            out[0].1
+        );
+        assert!(memory_changes(&events).is_empty());
     }
 }

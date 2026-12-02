@@ -6,7 +6,7 @@
 use relay_core::{
     AppSettings, ChatMessage, FrontEnd, ModelSelection, PersonalityPreset, PromptContext,
     PromptTool, Provider, ReasoningEffort, ReasoningKind, ToolSpec, build_system_prompt,
-    find_builtin_preset, find_model, fit_history, request_history, tool_specs,
+    find_builtin_preset, find_model, fit_history, memory_tool_specs, request_history, tool_specs,
 };
 use std::path::PathBuf;
 
@@ -112,6 +112,7 @@ impl HostInfo {
 
 /// Assemble the prompt inputs for one turn. Reads the project instruction
 /// files from the workspace root (never when there is no workspace).
+#[allow(clippy::too_many_arguments)]
 pub fn prompt_context(
     settings: &AppSettings,
     model: &ModelSelection,
@@ -119,6 +120,7 @@ pub fn prompt_context(
     memories: &[relay_core::Memory],
     workspace: Option<&relay_core::Workspace>,
     front_end: FrontEnd,
+    memory_tools: bool,
     host: HostInfo,
 ) -> PromptContext {
     let preset = presets
@@ -140,8 +142,11 @@ pub fn prompt_context(
         model_name: model.name.clone(),
         provider: model.provider.label().to_owned(),
         is_local: model.is_local(),
+        // The engine adds the memory tools to the request itself; they are
+        // listed here only so the prompt can explain them.
         tools: tools_for(settings)
             .iter()
+            .chain(memory_tools.then(memory_tool_specs).iter().flatten())
             .map(PromptTool::from_spec)
             .collect(),
         project_instructions: workspace
@@ -161,6 +166,7 @@ pub fn system_prompt_text(
     memories: &[relay_core::Memory],
     workspace: Option<&relay_core::Workspace>,
     front_end: FrontEnd,
+    memory_tools: bool,
 ) -> String {
     build_system_prompt(&prompt_context(
         settings,
@@ -169,6 +175,7 @@ pub fn system_prompt_text(
         memories,
         workspace,
         front_end,
+        memory_tools,
         HostInfo::detect(),
     ))
 }
@@ -244,6 +251,7 @@ pub fn delegate_system_prompt(
 /// `messages` is canonical history (including the just-saved user message).
 /// `presets` is the store's preset list and `memories` are the cross-session
 /// memories. The request is fitted to the selected model's context window.
+#[allow(clippy::too_many_arguments)]
 pub fn prepare_request_in(
     settings: &AppSettings,
     model: &ModelSelection,
@@ -252,6 +260,7 @@ pub fn prepare_request_in(
     memories: &[relay_core::Memory],
     workspace: Option<&relay_core::Workspace>,
     front_end: FrontEnd,
+    memory_tools: bool,
 ) -> ChatRequest {
     let reasoning = effective_reasoning(settings, model);
     let tools = tools_for(settings);
@@ -265,7 +274,15 @@ pub fn prepare_request_in(
         .with_max_output_tokens(settings.max_output_tokens)
         .with_tools(tools);
 
-    let system = system_prompt_text(settings, model, presets, memories, workspace, front_end);
+    let system = system_prompt_text(
+        settings,
+        model,
+        presets,
+        memories,
+        workspace,
+        front_end,
+        memory_tools,
+    );
     let system_opt = Some(system);
     request = request.with_system_prompt(system_opt.clone());
     request.messages = fit_history(
@@ -343,6 +360,7 @@ mod tests {
             &[relay_core::Memory::new("id", "likes tea")],
             None,
             FrontEnd::Cli,
+            false,
         );
         let prompt = request.system_prompt().unwrap_or_default();
         assert!(prompt.contains("web_search"));
@@ -350,6 +368,24 @@ mod tests {
         assert!(prompt.contains("## Memory"));
         assert_eq!(request.reasoning, settings.reasoning);
         assert!(request.reasoning != ReasoningEffort::Max);
+    }
+
+    #[test]
+    fn prompt_explains_memory_tools_only_when_offered() {
+        let settings = AppSettings::default();
+        let text = |memory_tools| {
+            system_prompt_text(
+                &settings,
+                &model(),
+                &[],
+                &[],
+                None,
+                FrontEnd::Cli,
+                memory_tools,
+            )
+        };
+        assert!(!text(false).contains("memory_save"));
+        assert!(text(true).contains("`memory_save`"));
     }
 
     #[test]
@@ -366,12 +402,21 @@ mod tests {
             &[],
             Some(&ws),
             FrontEnd::Desktop,
+            false,
         );
         let prompt = with.system_prompt().unwrap_or_default();
         assert!(prompt.contains("Workspace root:"));
         assert!(prompt.contains(&ws.root().display().to_string()));
-        let without =
-            prepare_request_in(&settings, &model(), &msgs, &[], &[], None, FrontEnd::Daemon);
+        let without = prepare_request_in(
+            &settings,
+            &model(),
+            &msgs,
+            &[],
+            &[],
+            None,
+            FrontEnd::Daemon,
+            false,
+        );
         let text = without.system_prompt().unwrap_or_default();
         assert!(!text.contains("Workspace root"));
         assert!(text.contains("No workspace"));
@@ -383,10 +428,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("AGENTS.md"), "Use tabs.").unwrap();
         let ws = relay_core::Workspace::new(dir.path()).unwrap();
-        let with = system_prompt_text(&settings, &model(), &[], &[], Some(&ws), FrontEnd::Cli);
+        let with = system_prompt_text(
+            &settings,
+            &model(),
+            &[],
+            &[],
+            Some(&ws),
+            FrontEnd::Cli,
+            false,
+        );
         assert!(with.contains("## Project instructions"));
         assert!(with.contains("Use tabs."));
-        let without = system_prompt_text(&settings, &model(), &[], &[], None, FrontEnd::Cli);
+        let without = system_prompt_text(&settings, &model(), &[], &[], None, FrontEnd::Cli, false);
         assert!(!without.contains("Use tabs."));
     }
 }

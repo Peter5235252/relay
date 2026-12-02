@@ -60,6 +60,18 @@ pub enum TurnUpdate<'a> {
     },
     /// A user-facing notice. It is not part of the stored message.
     Notice(&'a str),
+    /// A memory tool changed the memory store. It is not part of the stored
+    /// message; front ends show it and offer the undo.
+    MemoryChanged {
+        /// What happened.
+        action: relay_core::MemoryAction,
+        /// Id of the memory.
+        id: &'a str,
+        /// The memory's text on one line.
+        summary: &'a str,
+        /// Reverses the change (see `memory::apply_undo`).
+        undo: &'a relay_core::UndoToken,
+    },
     /// The stream finished normally. Nothing changed in the message.
     Done {
         /// Provider finish reason, when reported.
@@ -153,6 +165,17 @@ impl TurnAccumulator {
                 }
             }
             StreamEvent::Notice(notice) => TurnUpdate::Notice(notice),
+            StreamEvent::MemoryChanged {
+                action,
+                id,
+                summary,
+                undo,
+            } => TurnUpdate::MemoryChanged {
+                action: *action,
+                id,
+                summary,
+                undo,
+            },
             StreamEvent::Done { stop_reason } => TurnUpdate::Done {
                 stop_reason: stop_reason.as_deref(),
             },

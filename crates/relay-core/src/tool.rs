@@ -366,6 +366,11 @@ pub fn should_auto_approve(
     args: &serde_json::Value,
     workspace: Option<&crate::Workspace>,
 ) -> bool {
+    // Memory tools touch only Relay's own database, every change is reported
+    // to the user and reversible, so they never prompt in any mode or policy.
+    if is_memory_tool(name) {
+        return true;
+    }
     // `ToolApproval::All` means all, in Plan mode too.
     let inside =
         |path: &str| policy == ToolApproval::All || workspace.is_none_or(|ws| ws.contains(path));
@@ -524,6 +529,48 @@ mod tests {
             "docs/environment.md",
         ] {
             assert!(!is_sensitive_path(p), "should not be sensitive: {p}");
+        }
+    }
+
+    #[test]
+    fn memory_tools_are_separate_and_auto_approved() {
+        let specs = memory_tool_specs();
+        let names: Vec<_> = specs.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "memory_save",
+                "memory_update",
+                "memory_forget",
+                "memory_search"
+            ]
+        );
+        for spec in &specs {
+            assert!(is_memory_tool(&spec.name));
+            assert_eq!(spec.parameters["type"], "object");
+        }
+        assert_eq!(specs[0].parameters["required"], json!(["content"]));
+        assert!(specs[0].description.contains("secrets"));
+        assert!(!is_memory_tool("read_file") && !is_memory_tool("memory"));
+        for mode in [AgentMode::Plan, AgentMode::Build] {
+            assert!(
+                tool_specs(mode).iter().all(|s| !is_memory_tool(&s.name)),
+                "memory tools are appended by the engine, not tool_specs"
+            );
+            assert!(!Tool::available(mode).iter().any(|n| is_memory_tool(n)));
+            for policy in [
+                ToolApproval::None,
+                ToolApproval::NonDestructive,
+                ToolApproval::All,
+            ] {
+                for spec in &specs {
+                    assert!(
+                        should_auto_approve(mode, policy, &spec.name, &json!({}), None),
+                        "{} in {mode:?}/{policy:?}",
+                        spec.name
+                    );
+                }
+            }
         }
     }
 
@@ -930,6 +977,77 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
         }),
     });
     specs
+}
+
+/// Names of the memory tools (see [`memory_tool_specs`]).
+const MEMORY_TOOLS: [&str; 4] = [
+    "memory_save",
+    "memory_update",
+    "memory_forget",
+    "memory_search",
+];
+
+/// Is `name` one of the memory tools?
+pub fn is_memory_tool(name: &str) -> bool {
+    MEMORY_TOOLS.contains(&name)
+}
+
+/// Specs for the memory tools. They are not part of [`tool_specs`]: the engine
+/// adds them only when a memory store is available. They work in both Plan and
+/// Build mode because they touch Relay's own database, not the user's files.
+pub fn memory_tool_specs() -> Vec<ToolSpec> {
+    vec![
+        ToolSpec {
+            name: "memory_save".into(),
+            description: "Save a durable memory that Relay will show you in future sessions. Save only facts and preferences that stay useful across conversations (how the user likes things done, facts about them or their setup, lasting project conventions). Never save secrets such as passwords, API keys or tokens, and do not save one-off task details or things that are obvious from the workspace. Keep each memory to one short sentence or two. Before saving, use memory_search to check whether a similar memory exists and prefer memory_update over creating a duplicate. The user is told about every saved memory and can undo it.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "content": {"type":"string","description":"The fact or preference to remember, stated briefly and self-contained"},
+                    "kind": {"type":"string","enum":["preference","fact","project","note"],"description":"What the memory is about (default \"note\")"},
+                    "scope": {"type":"string","enum":["global","workspace"],"description":"\"workspace\" applies only in the current workspace, \"global\" everywhere (default: workspace when one is open, otherwise global)"},
+                    "pinned": {"type":"boolean","description":"Always include this memory in the prompt (default false); use sparingly"}
+                },
+                "required": ["content"]
+            }),
+        },
+        ToolSpec {
+            name: "memory_update".into(),
+            description: "Change an existing memory by id (get ids from memory_search). Prefer this over saving a near-duplicate when a remembered fact has changed. Pass at least one of `content`, `kind` or `pinned`. Never put secrets in a memory. The user is told about the change and can undo it.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type":"string","description":"Id of the memory, from memory_search"},
+                    "content": {"type":"string","description":"The new text (replaces the old text)"},
+                    "kind": {"type":"string","enum":["preference","fact","project","note"],"description":"New kind"},
+                    "pinned": {"type":"boolean","description":"New pinned state"}
+                },
+                "required": ["id"]
+            }),
+        },
+        ToolSpec {
+            name: "memory_forget".into(),
+            description: "Delete a memory by id (get ids from memory_search). Use it when a memory is wrong, outdated, or the user asks you to forget something. The user is told about the deletion and can undo it.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "id": {"type":"string","description":"Id of the memory, from memory_search"}
+                },
+                "required": ["id"]
+            }),
+        },
+        ToolSpec {
+            name: "memory_search".into(),
+            description: "Search saved memories visible here (global ones plus this workspace's), read-only. Returns each memory's id, kind, scope, pinned flag and text, so you can target memory_update or memory_forget. Without `query` it lists the most recent memories.".into(),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "query": {"type":"string","description":"Case-insensitive text the memory must contain"},
+                    "limit": {"type":"integer","minimum":1,"maximum":50,"description":"Maximum memories to return (default 20, max 50)"}
+                }
+            }),
+        },
+    ]
 }
 
 /// One catalog slug per cloud provider, quoted, for the `delegate` description.

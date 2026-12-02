@@ -140,6 +140,15 @@ struct ActiveStream {
 }
 
 /// Relay's main view.
+/// What the agent just did to its memories, for the banner above the composer.
+#[derive(Debug, Clone)]
+pub(crate) struct MemoryNotice {
+    /// One-line description.
+    pub text: String,
+    /// Reverses the change; `None` when there is nothing to undo.
+    pub undo: Option<relay_core::UndoToken>,
+}
+
 pub struct RelayApp {
     pub(crate) store: Store,
     pub(crate) runtime: Handle,
@@ -187,6 +196,9 @@ pub struct RelayApp {
     >,
     /// A dismissible message shown above the composer.
     pub(crate) notice: Option<String>,
+    /// The agent's latest memory change, shown above the composer with an Undo
+    /// button (`None` once dismissed, undone, or superseded).
+    pub(crate) memory_notice: Option<MemoryNotice>,
     /// Message currently being edited: (message_id, input_state).
     pub(crate) editing: Option<(String, gpui_kit::Entity<InputState>)>,
     /// Whether any cloud provider has a usable credential.
@@ -347,6 +359,7 @@ impl RelayApp {
             first_frame_traced: false,
             usage_cache: std::cell::Cell::new(None),
             notice: None,
+            memory_notice: None,
             editing: None,
             // Optimistic until the keyring answers (see `check_cloud_keys`), so
             // the welcome screen does not flash a "no key" hint at users who
@@ -1576,6 +1589,7 @@ impl RelayApp {
             &memories,
             workspace.as_ref(),
             relay_core::FrontEnd::Desktop,
+            true,
         );
         relay_engine::memory::touch_injected(&self.store, &memories);
         tracing::debug!(
@@ -1593,11 +1607,14 @@ impl RelayApp {
             .update(cx, |composer, cx| composer.set_value("", window, cx));
         self.focus_composer(window, cx);
         self.notice = None;
+        self.memory_notice = None;
 
         let started = match streaming::start(
             &self.runtime,
             request,
-            streaming::AgentOptions::from_settings(&self.settings).with_workspace(workspace),
+            streaming::AgentOptions::from_settings(&self.settings)
+                .with_workspace(workspace)
+                .with_memory(Some(self.store.clone())),
         ) {
             Ok(started) => started,
             Err(error) => {
@@ -1721,6 +1738,20 @@ impl RelayApp {
                 cx.notify();
                 render = false;
             }
+            TurnUpdate::MemoryChanged {
+                action,
+                summary,
+                undo,
+                ..
+            } => {
+                let noop = undo.undo() == Ok(relay_core::MemoryUndo::Noop);
+                self.memory_notice = Some(MemoryNotice {
+                    text: relay_engine::memory::change_notice(action, summary, undo),
+                    undo: (!noop).then(|| undo.clone()),
+                });
+                cx.notify();
+                render = false;
+            }
             TurnUpdate::Done { .. } => render = false,
         }
         if render {
@@ -1731,6 +1762,23 @@ impl RelayApp {
     /// Re-render for new streamed content, at most about once per frame. The
     /// accumulator's message is mirrored into `messages` only when the render
     /// actually happens, so a burst of deltas costs one copy, not one each.
+    /// Reverse the change the memory banner shows.
+    pub(crate) fn undo_memory_change(&mut self, cx: &mut Context<Self>) {
+        let Some(token) = self.memory_notice.take().and_then(|notice| notice.undo) else {
+            return;
+        };
+        match relay_engine::memory::apply_undo(&self.store, &token) {
+            Ok(message) => {
+                self.memory_notice = Some(MemoryNotice {
+                    text: message,
+                    undo: None,
+                });
+            }
+            Err(error) => self.notice = Some(format!("Could not undo the memory change: {error}")),
+        }
+        cx.notify();
+    }
+
     fn request_stream_render(&mut self, cx: &mut Context<Self>) {
         match self.stream_render.request(std::time::Instant::now()) {
             Decision::FlushNow => self.flush_stream_render(cx),

@@ -48,6 +48,9 @@ pub struct CliContext {
     /// commands run here. Read once at startup (or from `--workspace`), and
     /// changed only by `/workspace`; never re-read from the process cwd.
     pub workspace: Option<relay_core::Workspace>,
+    /// Undo token of the agent's latest memory change, for `/memory undo`.
+    /// Memory only; a run never reads it back from disk.
+    pub last_memory_undo: Option<relay_core::UndoToken>,
 }
 
 impl CliContext {
@@ -61,6 +64,7 @@ impl CliContext {
             exit_code: 0,
             allowances: Default::default(),
             workspace: relay_core::Workspace::from_current_dir(),
+            last_memory_undo: None,
         }
     }
 
@@ -1266,6 +1270,7 @@ fn show_prompt(
         &memories,
         workspace.as_ref(),
         relay_core::FrontEnd::Cli,
+        true,
     );
     if !settings.mcp_servers.is_empty() {
         eprintln!(

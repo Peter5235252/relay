@@ -62,7 +62,7 @@ const REASONING_VALUES: &[&str] = &["off", "low", "medium", "high", "max"];
 #[cfg(test)]
 const REMOVED_COMMANDS: &[&str] = &["mode"];
 const ON_OFF: &[&str] = &["on", "off"];
-const MEMORY_VALUES: &[&str] = &["list", "add", "delete", "summarize"];
+const MEMORY_VALUES: &[&str] = &["list", "add", "delete", "undo", "summarize"];
 const APPROVALS_VALUES: &[&str] = &["reset"];
 
 /// Every slash command, in the order `/help` lists them.
@@ -271,7 +271,7 @@ pub const COMMANDS: &[SlashCommand] = &[
     cmd(
         "memory",
         &[],
-        "[list|add|delete|summarize]",
+        "[list|add|delete|undo|summarize]",
         "Manage cross-session memories",
         ArgKind::Words(MEMORY_VALUES),
     ),

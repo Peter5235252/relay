@@ -415,6 +415,7 @@ impl Daemon {
             "memory.list" => self.memory_list(request.params.clone()),
             "memory.add" => self.memory_add(request.params.clone()),
             "memory.delete" => self.memory_delete(request.params.clone()),
+            "memory.undo" => self.memory_undo(request.params.clone()),
             "chat.start" => self.chat_start(request.params.clone()).await,
             "chat.send" => self.chat_send(request.params.clone()).await,
             "chat.wait" => self.chat_wait(request.params.clone()).await,
@@ -860,6 +861,18 @@ impl Daemon {
         Ok(json!({"id": params.id, "deleted": true}))
     }
 
+    fn memory_undo(&self, params: Option<Value>) -> Result<Value, RpcError> {
+        #[derive(Deserialize)]
+        struct Params {
+            token: String,
+        }
+        let params: Params = parse_params(params)?;
+        let token =
+            relay_core::UndoToken::parse(&params.token).map_err(RpcError::invalid_params)?;
+        let message = memory::apply_undo(&self.store, &token).map_err(RpcError::invalid_params)?;
+        Ok(json!({"undone": true, "message": message}))
+    }
+
     // MARK: Chat turns
 
     async fn chat_start(self: &Arc<Self>, params: Option<Value>) -> Result<Value, RpcError> {
@@ -1099,12 +1112,15 @@ impl Daemon {
             &memories,
             workspace.as_ref(),
             relay_core::FrontEnd::Daemon,
+            true,
         );
         memory::touch_injected(&self.store, &memories);
         let started = streaming::start(
             &self.runtime,
             request,
-            streaming::AgentOptions::from_settings(settings).with_workspace(workspace),
+            streaming::AgentOptions::from_settings(settings)
+                .with_workspace(workspace)
+                .with_memory(Some(self.store.clone())),
         )
         .map_err(|error| RpcError::internal(format!("could not start the request: {error}")))?;
 
@@ -1203,6 +1219,16 @@ impl Daemon {
                                 "turn_id": turn.id,
                                 "conversation_id": turn.conversation_id,
                                 "message": notice,
+                            }));
+                        }
+                        TurnUpdate::MemoryChanged { action, id, summary, undo } => {
+                            self.broadcast("turn.memory_changed", json!({
+                                "turn_id": turn.id,
+                                "conversation_id": turn.conversation_id,
+                                "action": action.as_str(),
+                                "id": id,
+                                "summary": summary,
+                                "undo": undo.as_str(),
                             }));
                         }
                         TurnUpdate::Done { .. } => {}

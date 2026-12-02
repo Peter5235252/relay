@@ -6,7 +6,7 @@ use std::path::PathBuf;
 
 use relay_core::{
     AgentMode, FrontEnd, Memory, MemoryKind, MemoryScope, PromptContext, PromptTool, ToolApproval,
-    build_system_prompt, tool_specs,
+    build_system_prompt, memory_tool_specs, tool_specs,
 };
 
 fn context(front_end: FrontEnd, mode: AgentMode) -> PromptContext {
@@ -122,6 +122,19 @@ fn memories_have_their_own_section() {
     assert!(prompt.contains("- [project, this workspace] Works on the relay repo"));
     assert!(prompt.contains("- [fact, global] Lives in Budapest"));
     check("memories", &prompt);
+}
+
+#[test]
+fn memory_tools_are_described_when_offered() {
+    let mut ctx = context(FrontEnd::Cli, AgentMode::Build);
+    assert!(!build_system_prompt(&ctx).contains("`memory_save`"));
+    ctx.tools
+        .extend(memory_tool_specs().iter().map(PromptTool::from_spec));
+    ctx.memories = vec![Memory::new("1", "Lives in Budapest")];
+    let prompt = build_system_prompt(&ctx);
+    assert!(prompt.contains("Memory: `memory_save`"));
+    assert!(prompt.contains("use `memory_search` to find one"));
+    check("memory_tools", &prompt);
 }
 
 #[test]
