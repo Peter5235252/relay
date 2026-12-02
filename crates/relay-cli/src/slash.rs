@@ -276,6 +276,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         ArgKind::Words(MEMORY_VALUES),
     ),
     cmd(
+        "prompt",
+        &[],
+        "",
+        "Show the system prompt that would be sent now",
+        ArgKind::None,
+    ),
+    cmd(
         "tools",
         &[],
         "",

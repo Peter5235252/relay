@@ -529,18 +529,18 @@ async fn run_delegate(
         );
     }
 
-    let mut req = ChatRequest::new(model.clone(), vec![RequestMessage {
-        role: Role::User,
-        text: prompt,
-        images: Vec::new(),
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }])
+    let mut req = ChatRequest::new(
+        model.clone(),
+        vec![RequestMessage {
+            role: Role::User,
+            text: prompt,
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }],
+    )
     .with_reasoning(model.default_effort)
-    .with_system_prompt(Some(
-        "You are a delegated subagent. Complete the requested subtask accurately and concisely. Return your result directly."
-            .to_owned(),
-    ));
+    .with_system_prompt(Some(crate::agent::delegate_system_prompt(&model)));
     if model.provider.is_local() {
         let endpoint = match model.provider {
             Provider::Ollama => ctx.ollama_base_url.clone(),

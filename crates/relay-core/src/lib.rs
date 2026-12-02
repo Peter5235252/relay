@@ -31,6 +31,7 @@ pub mod platform;
 mod preset;
 mod prompt;
 mod settings;
+mod system_prompt;
 mod tool;
 mod usage;
 mod workspace;
@@ -41,11 +42,8 @@ pub use error::{CoreError, Result};
 pub use model::{
     DEFAULT_MODEL_SLUG, ModelSelection, ModelSpec, Provider, ReasoningKind, find_model, models,
 };
-pub use platform::{ShellFlavor, default_shell, shell_command, shell_flavor, shell_instructions};
-pub use preset::{
-    BASE_SYSTEM_PROMPT, PersonalityPreset, builtin_presets, compose_system_prompt,
-    find_builtin_preset,
-};
+pub use platform::{ShellFlavor, default_shell, shell_command, shell_flavor};
+pub use preset::{PersonalityPreset, builtin_presets, find_builtin_preset};
 pub use prompt::{
     RequestMessage, conversation_markdown, estimate_tokens, fit_history, request_history,
     title_from_prompt,
@@ -54,6 +52,7 @@ pub use settings::{
     AppSettings, Appearance, ColorPreset, DEFAULT_MAX_AGENT_ITERATIONS, MAX_AGENT_ITERATIONS,
     MIN_AGENT_ITERATIONS, ProviderKeys, ReasoningEffort,
 };
+pub use system_prompt::{FrontEnd, PromptContext, PromptTool, build_system_prompt};
 pub use tool::{
     AgentMode, McpServerConfig, Tool, ToolApproval, ToolCall, ToolResult, ToolSpec,
     is_command_nondestructive, is_sensitive_path, should_auto_approve, tool_specs,

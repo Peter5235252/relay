@@ -645,7 +645,7 @@ fn open_session(
 /// Resolve a workspace directory given as `--workspace` or `/workspace`: `~`
 /// expands to the home directory, a relative path is taken from `base` (or the
 /// process directory), and the result must be an existing directory.
-fn resolve_workspace_dir(
+pub(crate) fn resolve_workspace_dir(
     dir: &std::path::Path,
     base: Option<&std::path::Path>,
 ) -> Result<relay_core::Workspace, String> {
@@ -948,6 +948,7 @@ async fn stream_assistant(
         &presets,
         &memories,
         workspace.as_ref(),
+        relay_core::FrontEnd::Cli,
     );
     let started = streaming::start(
         &ctx.runtime,
@@ -1915,6 +1916,25 @@ async fn run_slash(
                 }
                 other => return Err(format!("Unknown /memory command: {other}")),
             }
+        }
+        "prompt" => {
+            let model = agent::resolve_model(&session.model_slug);
+            let presets = ctx.store.presets().map_err(|error| error.to_string())?;
+            let memories = ctx
+                .store
+                .list_memories()
+                .map_err(|error| error.to_string())?;
+            println!(
+                "{}",
+                agent::system_prompt_text(
+                    ctx.settings(),
+                    &model,
+                    &presets,
+                    &memories,
+                    ctx.workspace.as_ref(),
+                    relay_core::FrontEnd::Cli,
+                )
+            );
         }
         "tools" => {
             let tools = agent::tools_for(ctx.settings());

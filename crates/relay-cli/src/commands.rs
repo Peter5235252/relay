@@ -127,6 +127,7 @@ pub fn needs_mcp(command: &Command) -> bool {
         | Command::Keys(_)
         | Command::Presets(_)
         | Command::Memory(_)
+        | Command::ShowPrompt { .. }
         | Command::Bundled(_)
         | Command::Ollama(_)
         | Command::Web { .. }
@@ -153,6 +154,11 @@ pub async fn dispatch(command: Command, ctx: &mut CliContext) -> Result<(), CliE
         Command::Keys(command) => provider_keys(command),
         Command::Presets(command) => presets(ctx, command),
         Command::Memory(command) => memory_command(ctx, command).await.map_err(CliError::from),
+        Command::ShowPrompt {
+            mode,
+            model,
+            workspace,
+        } => show_prompt(ctx, mode, model, workspace).map_err(CliError::from),
         Command::Mcp(command) => mcp_command(ctx, command).map_err(CliError::from),
         Command::Bundled(command) => bundled_command(ctx, command).await.map_err(CliError::from),
         Command::Ollama(command) => ollama_command(ctx, command).await.map_err(CliError::from),
@@ -1229,6 +1235,49 @@ fn find_preset(ctx: &CliContext, id: &str) -> Result<PersonalityPreset, CliError
 }
 
 // MARK: Memory
+
+/// `relay prompt show`: print the system prompt a turn would send now. MCP
+/// servers are not started for this command, so their tools are not listed.
+fn show_prompt(
+    ctx: &mut CliContext,
+    mode: Option<relay_core::AgentMode>,
+    model: Option<String>,
+    workspace: Option<std::path::PathBuf>,
+) -> Result<(), String> {
+    let mut settings = ctx.settings().clone();
+    if let Some(mode) = mode {
+        settings.agent_mode = mode;
+    }
+    let slug = model.unwrap_or_else(|| settings.default_model.clone());
+    if !agent::is_known_model(&slug) {
+        return Err(format!("unknown model: {slug}"));
+    }
+    let model = agent::resolve_model(&slug);
+    let workspace = match workspace {
+        Some(dir) => Some(crate::chat::resolve_workspace_dir(&dir, None)?),
+        None => ctx.workspace.clone(),
+    };
+    let presets = ctx.store.presets().map_err(|error| error.to_string())?;
+    let memories = ctx
+        .store
+        .list_memories()
+        .map_err(|error| error.to_string())?;
+    let text = agent::system_prompt_text(
+        &settings,
+        &model,
+        &presets,
+        &memories,
+        workspace.as_ref(),
+        relay_core::FrontEnd::Cli,
+    );
+    if !settings.mcp_servers.is_empty() {
+        eprintln!(
+            "note: MCP servers are not started for this command, so their tools are not listed."
+        );
+    }
+    println!("{text}");
+    Ok(())
+}
 
 async fn memory_command(ctx: &mut CliContext, command: MemoryCommand) -> Result<(), String> {
     match command {

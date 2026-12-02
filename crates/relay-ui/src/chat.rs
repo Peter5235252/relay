@@ -4,6 +4,7 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
     button::{Button, ButtonVariants as _, Toggle},
+    dialog::DialogFooter,
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
     select::Select,
@@ -218,6 +219,16 @@ impl RelayApp {
                             .disabled(no_messages)
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.copy_conversation(window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new("view-system-prompt")
+                            .ghost()
+                            .small()
+                            .icon(Icon::new(IconName::Info))
+                            .tooltip("View system prompt")
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.view_system_prompt(window, cx);
                             })),
                     ),
             )
@@ -1704,6 +1715,60 @@ impl RelayApp {
                             ),
                     ),
             )
+    }
+
+    /// Open a read-only dialog with the exact system prompt a turn started
+    /// now would send, with a Copy button.
+    fn view_system_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let model = self.current_model();
+        let memories = self.store.list_memories().unwrap_or_default();
+        let workspace = relay_core::Workspace::new(&self.workspace_folder).ok();
+        let text = relay_engine::agent::system_prompt_text(
+            &self.settings,
+            &model,
+            &self.chat.presets,
+            &memories,
+            workspace.as_ref(),
+            relay_core::FrontEnd::Desktop,
+        );
+        let text = SharedString::from(text);
+        window.open_dialog(cx, move |dialog, _, _| {
+            let copy_text = text.clone();
+            dialog
+                .title("System prompt")
+                .w(px(760.))
+                .child(
+                    div()
+                        .id("system-prompt-text")
+                        .max_h(px(440.))
+                        .overflow_y_scroll()
+                        .text_xs()
+                        .child(text.clone()),
+                )
+                .footer(
+                    DialogFooter::new().child(
+                        h_flex()
+                            .gap_2()
+                            .child(
+                                Button::new("copy-system-prompt")
+                                    .label("Copy")
+                                    .icon(Icon::new(IconName::Copy))
+                                    .on_click(move |_, window, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.to_string(),
+                                        ));
+                                        window.push_notification("System prompt copied", cx);
+                                    }),
+                            )
+                            .child(
+                                Button::new("close-system-prompt")
+                                    .primary()
+                                    .label("Close")
+                                    .on_click(|_, window, cx| window.close_dialog(cx)),
+                            ),
+                    ),
+                )
+        });
     }
 
     fn copy_conversation(&mut self, window: &mut Window, cx: &mut Context<Self>) {

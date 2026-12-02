@@ -824,7 +824,7 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
     let mut specs = vec![
         ToolSpec {
             name: "read_file".into(),
-            description: "Read the contents of a file on the user's machine (read-only). Optionally pass `offset` (1-based start line) and/or `limit` (max number of lines) to read only a slice of a large file; a header with the total line count is then included. Very large outputs are truncated.".into(),
+            description: "Read the contents of a file on the user's machine (read-only). Relative paths resolve against the workspace root; a path outside it needs user approval. Optionally pass `offset` (1-based start line) and/or `limit` (max number of lines) to read only a slice of a large file; a header with the total line count is then included. Very large outputs are truncated.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -837,7 +837,7 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "list_dir".into(),
-            description: "List entries in a directory (read-only).".into(),
+            description: "List entries in a directory (read-only). Relative paths resolve against the workspace root; a path outside it needs user approval.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": { "path": {"type":"string","description":"Directory path"} },
@@ -846,7 +846,7 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "grep".into(),
-            description: "Search file contents with a Rust regex (read-only). Prefer this over run_command with grep/rg. Respects .gitignore, skips hidden files, binary files and files over 2 MB, and never searches credential files. Returns lines as `path:line_number: text`.".into(),
+            description: "Search file contents with a Rust regex (read-only). Prefer this over run_command with grep/rg. Relative paths resolve against the workspace root; searching outside it needs user approval. Respects .gitignore, skips hidden files, binary files and files over 2 MB, and never searches credential files. Returns lines as `path:line_number: text`.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -861,7 +861,7 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
         },
         ToolSpec {
             name: "glob".into(),
-            description: "Find files by glob pattern such as \"**/*.rs\" (read-only). Prefer this over run_command with find/ls. Respects .gitignore, skips hidden files and credential files. Returns sorted paths relative to the search root (at most 500).".into(),
+            description: "Find files by glob pattern such as \"**/*.rs\" (read-only). Prefer this over run_command with find/ls. Relative paths resolve against the workspace root; searching outside it needs user approval. Respects .gitignore, skips hidden files and credential files. Returns sorted paths relative to the search root (at most 500).".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -877,7 +877,7 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
     if mode.allows_writes() {
         specs.push(ToolSpec {
             name: "run_command".into(),
-            description: "Run a shell command and return its output. Uses PowerShell on Windows and zsh/bash on macOS/Linux. Times out after 120 seconds by default (override with `timeout_secs`, 1-600) and output is truncated if very large. Requires user approval unless auto-approved.".into(),
+            description: "Run a shell command in the workspace root and return its output. Uses PowerShell on Windows and zsh/bash on macOS/Linux. Times out after 120 seconds by default (override with `timeout_secs`, 1-600) and output is truncated if very large. Requires user approval unless auto-approved.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -889,7 +889,7 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
         });
         specs.push(ToolSpec {
             name: "edit_file".into(),
-            description: "Edit an existing text file by replacing `old_string` with `new_string`. Prefer this over write_file when changing an existing file. `old_string` must match the file exactly (including whitespace) and occur exactly once, so include enough surrounding context to be unique, unless `replace_all` is true. Requires user approval unless auto-approved.".into(),
+            description: "Edit an existing text file by replacing `old_string` with `new_string`. Prefer this over write_file when changing an existing file. `old_string` must match the file exactly (including whitespace) and occur exactly once, so include enough surrounding context to be unique, unless `replace_all` is true. Relative paths resolve against the workspace root; a path outside it needs user approval. Requires user approval unless auto-approved.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -903,7 +903,7 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
         });
         specs.push(ToolSpec {
             name: "write_file".into(),
-            description: "Write text content to a file (creates or overwrites the whole file). To change part of an existing file prefer edit_file, which is safer and cheaper. Requires user approval unless auto-approved.".into(),
+            description: "Write text content to a file (creates or overwrites the whole file). To change part of an existing file prefer edit_file, which is safer and cheaper. Relative paths resolve against the workspace root; a path outside it needs user approval. Requires user approval unless auto-approved.".into(),
             parameters: serde_json::json!({
                 "type": "object",
                 "properties": {
@@ -916,7 +916,10 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
     }
     specs.push(ToolSpec {
         name: "delegate".into(),
-        description: "Delegate a subtask to another configured model/provider and return its response. Use a model slug (e.g. 'gemini-2.5-pro', 'claude-sonnet-4', 'gpt-4o', 'ollama/<model>', 'local/<model>') or 'ollama'/'local' to use the configured default local model. Works with cloud and local models that are configured/available.".into(),
+        description: format!(
+            "Delegate one self-contained subtask to another configured model/provider and return its response. The sub-agent has no tools and no conversation context, so put everything it needs in `prompt`. Use a model slug (e.g. {}, 'ollama/<model>', 'local/<model>') or 'ollama'/'local' for the configured default local model. Works with cloud and local models that are configured and available.",
+            delegate_example_slugs()
+        ),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
@@ -927,6 +930,19 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
         }),
     });
     specs
+}
+
+/// One catalog slug per cloud provider, quoted, for the `delegate` description.
+fn delegate_example_slugs() -> String {
+    let mut seen = Vec::new();
+    let mut slugs = Vec::new();
+    for spec in crate::models() {
+        if !seen.contains(&spec.provider) {
+            seen.push(spec.provider);
+            slugs.push(format!("'{}'", spec.slug));
+        }
+    }
+    slugs.join(", ")
 }
 
 fn web_search_spec() -> ToolSpec {

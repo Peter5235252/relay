@@ -15,6 +15,7 @@ pub mod keys;
 pub mod local;
 pub mod mcp;
 pub mod memory;
+pub mod project;
 pub mod search;
 pub mod streaming;
 pub mod turn;

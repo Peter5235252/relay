@@ -59,26 +59,6 @@ pub const fn platform_name() -> &'static str {
     }
 }
 
-/// Guidance appended to the system prompt so models use the right shell.
-pub fn shell_instructions() -> &'static str {
-    #[cfg(target_os = "windows")]
-    {
-        "Host platform: Windows. Shell commands run in PowerShell (pwsh when available, otherwise Windows PowerShell). Use PowerShell syntax and cmdlets: $env:NAME for environment variables, Get-ChildItem/Get-Content/Select-String, and PowerShell quoting rules. Do not assume bash, zsh, or Unix utilities are present."
-    }
-    #[cfg(target_os = "macos")]
-    {
-        "Host platform: macOS. Shell commands run in zsh. Use macOS/zsh syntax and paths (for example ~/Desktop, /Applications, /opt/homebrew/bin). Do not assume Linux-only tools are present."
-    }
-    #[cfg(target_os = "linux")]
-    {
-        "Host platform: Linux. Shell commands run in bash (or the user's login shell). Use POSIX/bash syntax and standard Linux paths."
-    }
-    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "linux")))]
-    {
-        "Host platform: unknown. Prefer portable shell syntax."
-    }
-}
-
 /// Classify a shell executable by name.
 pub fn shell_flavor(shell: &str) -> ShellFlavor {
     let name = shell

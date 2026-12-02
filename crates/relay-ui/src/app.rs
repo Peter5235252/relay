@@ -1575,6 +1575,7 @@ impl RelayApp {
             &self.chat.presets,
             &memories,
             workspace.as_ref(),
+            relay_core::FrontEnd::Desktop,
         );
         tracing::debug!(
             mode = ?self.settings.agent_mode,

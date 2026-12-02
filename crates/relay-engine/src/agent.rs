@@ -1,13 +1,15 @@
-//! Shared request assembly for the desktop app and CLI.
+//! Shared request assembly for the desktop app, the CLI and the daemon.
 //!
-//! Both front ends call [`prepare_request`] so system prompts, tool sets,
+//! Every front end calls [`prepare_request_in`] so system prompts, tool sets,
 //! history fitting, endpoint selection, and credentials cannot drift apart.
 
 use relay_core::{
-    AppSettings, ChatMessage, ModelSelection, PersonalityPreset, Provider, ReasoningEffort,
-    ReasoningKind, ToolSpec, compose_system_prompt, find_builtin_preset, find_model, fit_history,
-    request_history, tool_specs,
+    AppSettings, ChatMessage, FrontEnd, ModelSelection, PersonalityPreset, PromptContext,
+    PromptTool, Provider, ReasoningEffort, ReasoningKind, ToolSpec, build_system_prompt,
+    find_builtin_preset, find_model, fit_history, request_history, tool_specs,
 };
+use std::path::PathBuf;
+
 use relay_providers::ChatRequest;
 
 use crate::{keys, mcp};
@@ -75,12 +77,133 @@ pub fn context_window(settings: &AppSettings, model: &ModelSelection) -> u32 {
     }
 }
 
-/// The system-prompt line describing the workspace root.
-fn workspace_prompt(workspace: &relay_core::Workspace) -> String {
-    format!(
-        "\n\nWorkspace root: {}. Relative paths resolve there, and commands run there; paths outside it need user approval.",
-        workspace.root().display()
-    )
+/// Facts about the machine and the moment that the system prompt reports.
+///
+/// Gathered once per turn by [`HostInfo::detect`]; tests build one by hand so
+/// the rendered prompt is reproducible.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostInfo {
+    pub home_dir: Option<PathBuf>,
+    pub os: String,
+    pub shell: String,
+    pub local_time: String,
+    pub timezone: String,
+}
+
+impl HostInfo {
+    /// Read the home directory, shell and clock from this process.
+    pub fn detect() -> Self {
+        let home_dir = relay_core::platform::home_dir();
+        let now = chrono::Local::now();
+        let offset = format!("UTC{}", now.format("%:z"));
+        let timezone = match std::env::var("TZ") {
+            Ok(name) if !name.trim().is_empty() => format!("{offset} ({})", name.trim()),
+            _ => offset,
+        };
+        Self {
+            home_dir,
+            os: relay_core::platform::platform_name().to_owned(),
+            shell: relay_core::platform::default_shell(),
+            local_time: now.format("%Y-%m-%d %H:%M (%A)").to_string(),
+            timezone,
+        }
+    }
+}
+
+/// Assemble the prompt inputs for one turn. Reads the project instruction
+/// files from the workspace root (never when there is no workspace).
+pub fn prompt_context(
+    settings: &AppSettings,
+    model: &ModelSelection,
+    presets: &[PersonalityPreset],
+    memories: &[(String, String)],
+    workspace: Option<&relay_core::Workspace>,
+    front_end: FrontEnd,
+    host: HostInfo,
+) -> PromptContext {
+    let preset = presets
+        .iter()
+        .find(|preset| preset.id == settings.active_preset_id)
+        .cloned()
+        .or_else(|| find_builtin_preset(&settings.active_preset_id));
+    PromptContext {
+        front_end,
+        mode: settings.agent_mode,
+        approval: settings.tool_approval,
+        workspace_root: workspace.map(|ws| ws.root().to_path_buf()),
+        home_dir: host.home_dir,
+        os: host.os,
+        shell: host.shell,
+        local_time: host.local_time,
+        timezone: host.timezone,
+        version: relay_core::VERSION.to_owned(),
+        model_name: model.name.clone(),
+        provider: model.provider.label().to_owned(),
+        is_local: model.is_local(),
+        tools: tools_for(settings)
+            .iter()
+            .map(PromptTool::from_spec)
+            .collect(),
+        project_instructions: workspace
+            .and_then(|ws| crate::project::load_project_instructions(ws.root()))
+            .map(|loaded| loaded.text),
+        memories: memories
+            .iter()
+            .map(|(_, content)| content.clone())
+            .collect(),
+        preset_style: preset.map(|preset| preset.instructions),
+        custom_instructions: settings.custom_instructions.clone(),
+    }
+}
+
+/// The exact system prompt a turn started now would send.
+pub fn system_prompt_text(
+    settings: &AppSettings,
+    model: &ModelSelection,
+    presets: &[PersonalityPreset],
+    memories: &[(String, String)],
+    workspace: Option<&relay_core::Workspace>,
+    front_end: FrontEnd,
+) -> String {
+    build_system_prompt(&prompt_context(
+        settings,
+        model,
+        presets,
+        memories,
+        workspace,
+        front_end,
+        HostInfo::detect(),
+    ))
+}
+
+/// Prompt context for a `delegate` sub-agent: no tools, no user text, no
+/// workspace; only the environment it needs to answer well.
+pub fn delegate_prompt_context(model: &ModelSelection, host: HostInfo) -> PromptContext {
+    PromptContext {
+        front_end: FrontEnd::Delegate,
+        mode: relay_core::AgentMode::Plan,
+        approval: relay_core::ToolApproval::None,
+        workspace_root: None,
+        home_dir: host.home_dir,
+        os: host.os,
+        shell: host.shell,
+        local_time: host.local_time,
+        timezone: host.timezone,
+        version: relay_core::VERSION.to_owned(),
+        model_name: model.name.clone(),
+        provider: model.provider.label().to_owned(),
+        is_local: model.is_local(),
+        tools: Vec::new(),
+        project_instructions: None,
+        memories: Vec::new(),
+        preset_style: None,
+        custom_instructions: String::new(),
+    }
+}
+
+/// The system prompt for a `delegate` sub-agent running `model`.
+pub fn delegate_system_prompt(model: &ModelSelection) -> String {
+    build_system_prompt(&delegate_prompt_context(model, HostInfo::detect()))
 }
 
 /// Build the complete provider request for one turn.
@@ -88,18 +211,6 @@ fn workspace_prompt(workspace: &relay_core::Workspace) -> String {
 /// `messages` is canonical history (including the just-saved user message).
 /// `presets` is the store's preset list and `memories` are the cross-session
 /// memories. The request is fitted to the selected model's context window.
-pub fn prepare_request(
-    settings: &AppSettings,
-    model: &ModelSelection,
-    messages: &[ChatMessage],
-    presets: &[PersonalityPreset],
-    memories: &[(String, String)],
-) -> ChatRequest {
-    prepare_request_in(settings, model, messages, presets, memories, None)
-}
-
-/// Like [`prepare_request`], and tells the model about the workspace root
-/// when there is one.
 pub fn prepare_request_in(
     settings: &AppSettings,
     model: &ModelSelection,
@@ -107,6 +218,7 @@ pub fn prepare_request_in(
     presets: &[PersonalityPreset],
     memories: &[(String, String)],
     workspace: Option<&relay_core::Workspace>,
+    front_end: FrontEnd,
 ) -> ChatRequest {
     let reasoning = effective_reasoning(settings, model);
     let tools = tools_for(settings);
@@ -120,39 +232,8 @@ pub fn prepare_request_in(
         .with_max_output_tokens(settings.max_output_tokens)
         .with_tools(tools);
 
-    let preset = presets
-        .iter()
-        .find(|preset| preset.id == settings.active_preset_id)
-        .cloned()
-        .or_else(|| find_builtin_preset(&settings.active_preset_id));
-
-    let mut custom = settings.custom_instructions.clone();
-    if !memories.is_empty() {
-        custom.push_str("\n\nCross-session memory:\n");
-        for (_, content) in memories {
-            custom.push_str("- ");
-            custom.push_str(content);
-            custom.push('\n');
-        }
-    }
-
-    let mut system = compose_system_prompt(preset.as_ref(), &custom)
-        .unwrap_or_else(|| relay_core::BASE_SYSTEM_PROMPT.to_owned());
-    system.push_str("\n\n");
-    system.push_str(relay_core::shell_instructions());
-    if let Some(ws) = workspace {
-        system.push_str(&workspace_prompt(ws));
-    }
-    if model.is_local() {
-        system.push_str("\n\nLocal model tool-use rules: Use the provided function/tool calls exactly as specified—do not invent tool call syntax in plain text. Before claiming a file was created/changed, ensure a write tool call succeeded; before claiming contents, ensure read/list tool results show them. For Desktop on localized systems (e.g. Hungarian 'Asztal'), locate it via the home directory reported by the platform (run `echo $HOME` in a POSIX shell or `echo $env:USERPROFILE` in PowerShell, then list_dir) rather than guessing paths. If unsure, inspect first, then act, then verify with a tool.");
-    }
-    system.push_str("\n\nYou have access to tools including web_search, fetch_url, file, and terminal operations (when enabled). Use them when needed to obtain current information or perform actions. Never say you cannot access the internet or live data—use web_search instead.");
-
-    let system_opt = if system.trim().is_empty() {
-        None
-    } else {
-        Some(system)
-    };
+    let system = system_prompt_text(settings, model, presets, memories, workspace, front_end);
+    let system_opt = Some(system);
     request = request.with_system_prompt(system_opt.clone());
     request.messages = fit_history(
         request_history(messages),
@@ -221,16 +302,19 @@ mod tests {
     #[test]
     fn prompt_mentions_web_and_memory() {
         let settings = AppSettings::default();
-        let request = prepare_request(
+        let request = prepare_request_in(
             &settings,
             &model(),
             &[ChatMessage::user("hello")],
             &[],
             &[("id".to_owned(), "likes tea".to_owned())],
+            None,
+            FrontEnd::Cli,
         );
         let prompt = request.system_prompt().unwrap_or_default();
         assert!(prompt.contains("web_search"));
         assert!(prompt.contains("likes tea"));
+        assert!(prompt.contains("## Memory"));
         assert_eq!(request.reasoning, settings.reasoning);
         assert!(request.reasoning != ReasoningEffort::Max);
     }
@@ -241,16 +325,35 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let ws = relay_core::Workspace::new(dir.path()).unwrap();
         let msgs = [ChatMessage::user("hi")];
-        let with = prepare_request_in(&settings, &model(), &msgs, &[], &[], Some(&ws));
+        let with = prepare_request_in(
+            &settings,
+            &model(),
+            &msgs,
+            &[],
+            &[],
+            Some(&ws),
+            FrontEnd::Desktop,
+        );
         let prompt = with.system_prompt().unwrap_or_default();
         assert!(prompt.contains("Workspace root:"));
         assert!(prompt.contains(&ws.root().display().to_string()));
-        let without = prepare_request(&settings, &model(), &msgs, &[], &[]);
-        assert!(
-            !without
-                .system_prompt()
-                .unwrap_or_default()
-                .contains("Workspace root")
-        );
+        let without =
+            prepare_request_in(&settings, &model(), &msgs, &[], &[], None, FrontEnd::Daemon);
+        let text = without.system_prompt().unwrap_or_default();
+        assert!(!text.contains("Workspace root"));
+        assert!(text.contains("No workspace"));
+    }
+
+    #[test]
+    fn project_files_are_loaded_only_with_a_workspace() {
+        let settings = AppSettings::default();
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("AGENTS.md"), "Use tabs.").unwrap();
+        let ws = relay_core::Workspace::new(dir.path()).unwrap();
+        let with = system_prompt_text(&settings, &model(), &[], &[], Some(&ws), FrontEnd::Cli);
+        assert!(with.contains("## Project instructions"));
+        assert!(with.contains("Use tabs."));
+        let without = system_prompt_text(&settings, &model(), &[], &[], None, FrontEnd::Cli);
+        assert!(!without.contains("Use tabs."));
     }
 }

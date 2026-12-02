@@ -1063,6 +1063,7 @@ impl Daemon {
             &presets,
             &memories,
             workspace.as_ref(),
+            relay_core::FrontEnd::Daemon,
         );
         let started = streaming::start(
             &self.runtime,

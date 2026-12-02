@@ -35,6 +35,12 @@ pub enum Command {
     Keys(KeysCommand),
     Presets(PresetsCommand),
     Memory(MemoryCommand),
+    /// `prompt show`: print the system prompt a turn started now would send.
+    ShowPrompt {
+        mode: Option<AgentMode>,
+        model: Option<String>,
+        workspace: Option<PathBuf>,
+    },
     Mcp(McpCommand),
     Bundled(BundledCommand),
     Ollama(OllamaCommand),
@@ -871,7 +877,7 @@ enum Sub {
     #[command(aliases = ["repl"], override_usage = "relay-cli chat [OPTIONS] [PROMPT]...")]
     Chat(PromptArgs),
     /// Ask once and print the answer (reads stdin when no prompt is given)
-    #[command(aliases = ["prompt", "say"], override_usage = "relay-cli ask [OPTIONS] [PROMPT]...")]
+    #[command(aliases = ["say"], override_usage = "relay-cli ask [OPTIONS] [PROMPT]...")]
     Ask(PromptArgs),
     /// List, search, show, new, rename, pin, archive, model, delete, export
     #[command(aliases = ["conversations", "history"], after_help = "Ids may be full UUIDs or unique prefixes.")]
@@ -908,6 +914,8 @@ enum Sub {
         after_help = "Automatic summaries use a local model only, at most once every 10 hours."
     )]
     Memory(MemoryArgs),
+    /// Inspect the system prompt Relay sends to the model
+    Prompt(PromptInspectArgs),
     /// List servers/tools, add/remove servers, call a tool
     #[command(
         after_help = "MCP servers use the same stdio configuration stored in Relay settings."
@@ -986,6 +994,7 @@ impl Sub {
             Sub::Keys(args) => Command::Keys(args.into_command()),
             Sub::Presets(args) => Command::Presets(args.into_command()),
             Sub::Memory(args) => Command::Memory(args.into_command()),
+            Sub::Prompt(args) => args.into_command(),
             Sub::Mcp(args) => Command::Mcp(args.into_command()),
             Sub::Bundled(args) => Command::Bundled(args.into_command()),
             Sub::Ollama(args) => Command::Ollama(args.into_command()),
@@ -1528,6 +1537,58 @@ impl MemoryArgs {
             Some(MemorySub::Delete { id, yes }) => MemoryCommand::Delete { id, yes },
             Some(MemorySub::Summarize { force }) => MemoryCommand::Summarize { force },
         }
+    }
+}
+
+// MARK: prompt
+
+#[derive(Args, Debug)]
+struct PromptInspectArgs {
+    #[command(subcommand)]
+    sub: PromptSub,
+}
+
+#[derive(Subcommand, Debug)]
+enum PromptSub {
+    /// Print the exact system prompt that would be sent now
+    #[command(
+        after_help = "Uses your saved settings, presets and memories plus the project files of the\n\
+            workspace. MCP tools are listed only in chat, where MCP servers are started."
+    )]
+    Show {
+        /// Agent mode to render: plan | build (default: your saved mode)
+        #[arg(long, value_name = "MODE", value_parser = parse_agent_mode)]
+        mode: Option<AgentMode>,
+        /// Model to render for (default: your saved model)
+        #[arg(short, long, value_name = "SLUG")]
+        model: Option<String>,
+        /// Workspace root (default: current directory)
+        #[arg(short = 'C', long, value_name = "DIR", env = "RELAY_WORKSPACE")]
+        workspace: Option<PathBuf>,
+    },
+}
+
+impl PromptInspectArgs {
+    fn into_command(self) -> Command {
+        match self.sub {
+            PromptSub::Show {
+                mode,
+                model,
+                workspace,
+            } => Command::ShowPrompt {
+                mode,
+                model,
+                workspace,
+            },
+        }
+    }
+}
+
+fn parse_agent_mode(value: &str) -> Result<AgentMode, String> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "plan" => Ok(AgentMode::Plan),
+        "build" => Ok(AgentMode::Build),
+        _ => Err("Mode must be plan or build".to_owned()),
     }
 }
 
@@ -2300,6 +2361,26 @@ mod tests {
     }
 
     #[test]
+    fn prompt_show_parses_its_options() {
+        match parse_tty(&["prompt", "show", "--mode", "plan", "-m", "x", "-C", "d"]) {
+            Command::ShowPrompt {
+                mode,
+                model,
+                workspace,
+            } => {
+                assert_eq!(mode, Some(AgentMode::Plan));
+                assert_eq!(model.as_deref(), Some("x"));
+                assert_eq!(workspace, Some(PathBuf::from("d")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            parse_err(&["prompt", "show", "--mode", "nope"]).exit_code(),
+            2
+        );
+    }
+
+    #[test]
     fn aliases_still_resolve() {
         for (alias, expect) in [
             ("conversations", "sessions"),
@@ -2314,7 +2395,6 @@ mod tests {
             ("terminal", "shell"),
             ("completion", "completions"),
             ("repl", "chat"),
-            ("prompt", "ask"),
             ("say", "ask"),
         ] {
             let cmd = command();
