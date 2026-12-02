@@ -5,7 +5,8 @@
 use std::path::PathBuf;
 
 use relay_core::{
-    AgentMode, FrontEnd, PromptContext, PromptTool, ToolApproval, build_system_prompt, tool_specs,
+    AgentMode, FrontEnd, Memory, MemoryKind, MemoryScope, PromptContext, PromptTool, ToolApproval,
+    build_system_prompt, tool_specs,
 };
 
 fn context(front_end: FrontEnd, mode: AgentMode) -> PromptContext {
@@ -97,16 +98,29 @@ fn local_model_rules() {
 fn memories_have_their_own_section() {
     let mut ctx = context(FrontEnd::Cli, AgentMode::Build);
     ctx.custom_instructions = "Always answer in Hungarian.".to_owned();
-    ctx.memories = vec![
-        "Prefers tabs".to_owned(),
-        "Works on the relay repo".to_owned(),
-    ];
+    let mut preference = Memory::new("1", "Prefers tabs over spaces");
+    preference.kind = MemoryKind::Preference;
+    preference.pinned = true;
+    let mut project = Memory::new(
+        "2",
+        "Works on the relay repo; run cargo test before committing",
+    );
+    project.kind = MemoryKind::Project;
+    project.scope = MemoryScope::Workspace(PathBuf::from("/home/user/project"));
+    let mut fact = Memory::new("3", "Lives in Budapest");
+    fact.kind = MemoryKind::Fact;
+    ctx.memories = vec![preference, project, fact];
     let prompt = build_system_prompt(&ctx);
     let standing = prompt.find("## Standing instructions").unwrap();
     let memory = prompt.find("## Memory").unwrap();
     assert!(standing < memory);
     assert!(!prompt[standing..memory].contains("Prefers tabs"));
+    assert!(prompt.contains("memories from earlier sessions"));
     assert!(prompt.contains("may be outdated"));
+    assert!(prompt.contains("current request always wins"));
+    assert!(prompt.contains("- [preference, global, pinned] Prefers tabs over spaces"));
+    assert!(prompt.contains("- [project, this workspace] Works on the relay repo"));
+    assert!(prompt.contains("- [fact, global] Lives in Budapest"));
     check("memories", &prompt);
 }
 

@@ -1,15 +1,34 @@
-//! Cross-session memory summarization shared by the desktop app and CLI.
+//! Cross-session memory shared by the desktop app, CLI and daemon: choosing
+//! what goes into a prompt, and the rolling automatic summary.
 //!
 //! Relay stores explicit memories and one rolling automatic summary. The
 //! summary is produced by a local model only, at most once every ten hours.
 
 use std::time::Duration;
 
-use relay_core::AppSettings;
-use relay_store::Store;
+use relay_core::{
+    AppSettings, Memory, MemoryKind, MemoryScope, MemorySource, PROMPT_MEMORY_BUDGET_CHARS,
+    Workspace,
+};
+use relay_store::{MemoryFilter, NewMemory, Store};
 
 /// Minimum time between automatic summaries.
 pub const SUMMARY_INTERVAL_SECS: i64 = 10 * 60 * 60;
+
+/// The memories to put in the system prompt for `workspace`: global ones plus
+/// that workspace's, ranked and capped to the prompt budget. A storage error
+/// means no memories rather than a failed turn.
+pub fn prompt_memories(store: &Store, workspace: Option<&Workspace>) -> Vec<Memory> {
+    store
+        .memories_for_prompt(workspace.map(Workspace::root), PROMPT_MEMORY_BUDGET_CHARS)
+        .unwrap_or_default()
+}
+
+/// Record that `memories` went into a request. Best effort.
+pub fn touch_injected(store: &Store, memories: &[Memory]) {
+    let ids: Vec<&str> = memories.iter().map(|memory| memory.id.as_str()).collect();
+    let _ = store.touch_memories(&ids);
+}
 
 /// Whether an automatic summary is due.
 pub fn due(settings: &AppSettings) -> bool {
@@ -150,15 +169,22 @@ pub async fn maybe_summarize(
         .filter(|summary| !summary.is_empty())
         .ok_or_else(|| "memory summary endpoint returned no text".to_owned())?;
 
-    if let Ok(memories) = store.list_memories() {
-        for (id, content) in memories {
-            if content.starts_with("[Auto-summary]") {
-                let _ = store.delete_memory(&id);
+    // The summary replaces the previous one rather than piling up.
+    if let Ok(memories) = store.list_memories(&MemoryFilter::global()) {
+        for memory in memories {
+            if memory.source == MemorySource::Reflection {
+                let _ = store.delete_memory(&memory.id);
             }
         }
     }
     store
-        .add_memory(&format!("[Auto-summary] {summary}"))
+        .add_memory(NewMemory {
+            content: summary.to_owned(),
+            scope: MemoryScope::Global,
+            kind: MemoryKind::Note,
+            source: MemorySource::Reflection,
+            pinned: false,
+        })
         .map_err(|error| error.to_string())?;
     settings.last_memory_summary_at = chrono::Utc::now().timestamp();
     store
@@ -168,8 +194,35 @@ pub async fn maybe_summarize(
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
-    use super::chat_completions_url;
+    use super::{chat_completions_url, prompt_memories, touch_injected};
+    use relay_core::{MemoryScope, Workspace};
+    use relay_store::{DatabaseKey, NewMemory, Store};
+
+    #[test]
+    fn prompt_memories_follow_the_workspace_and_touch_marks_use() {
+        let store = Store::open_in_memory(&DatabaseKey::new([1; 32])).unwrap();
+        let dir = std::env::temp_dir();
+        let workspace = Workspace::new(&dir).unwrap();
+        store.add_memory(NewMemory::new("global")).unwrap();
+        store
+            .add_memory(NewMemory {
+                scope: MemoryScope::workspace(workspace.root()),
+                ..NewMemory::new("local")
+            })
+            .unwrap();
+        assert_eq!(prompt_memories(&store, None).len(), 1);
+        let both = prompt_memories(&store, Some(&workspace));
+        assert_eq!(both.len(), 2);
+        assert!(both.iter().all(|m| m.last_used_at.is_none()));
+        touch_injected(&store, &both);
+        assert!(
+            prompt_memories(&store, None)
+                .iter()
+                .all(|m| m.last_used_at.is_some())
+        );
+    }
 
     #[test]
     fn builds_openai_compatible_urls() {

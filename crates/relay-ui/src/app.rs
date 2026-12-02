@@ -1565,8 +1565,8 @@ impl RelayApp {
         cx: &mut Context<Self>,
     ) {
         let model = self.current_model();
-        let memories = self.store.list_memories().unwrap_or_default();
         let workspace = relay_core::Workspace::new(&self.workspace_folder).ok();
+        let memories = relay_engine::memory::prompt_memories(&self.store, workspace.as_ref());
         let history: Vec<ChatMessage> = self.messages.iter().map(|m| (**m).clone()).collect();
         let request = relay_engine::agent::prepare_request_in(
             &self.settings,
@@ -1577,6 +1577,7 @@ impl RelayApp {
             workspace.as_ref(),
             relay_core::FrontEnd::Desktop,
         );
+        relay_engine::memory::touch_injected(&self.store, &memories);
         tracing::debug!(
             mode = ?self.settings.agent_mode,
             tools = request.tools.len(),

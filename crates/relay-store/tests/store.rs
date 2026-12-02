@@ -1,9 +1,10 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use relay_core::{
-    AppSettings, ChatMessage, ContentBlock, PersonalityPreset, ReasoningEffort, Usage,
+    AppSettings, ChatMessage, ContentBlock, MemoryKind, MemoryScope, MemorySource,
+    PersonalityPreset, ReasoningEffort, Usage,
 };
-use relay_store::{DatabaseKey, Store};
+use relay_store::{DatabaseKey, MemoryFilter, MemoryPatch, NewMemory, Store};
 
 fn key() -> DatabaseKey {
     DatabaseKey::new([0x5a; 32])
@@ -420,4 +421,371 @@ fn search_results_carry_the_workspace() {
         .expect("append");
     let hits = store.search_conversations("zebrafish").expect("search");
     assert_eq!(hits[0].workspace.as_deref(), Some("/work/b"));
+}
+
+// MARK: Memories
+
+fn note(text: &str) -> NewMemory {
+    NewMemory::new(text)
+}
+
+fn scoped(text: &str, scope: &MemoryScope, kind: MemoryKind) -> NewMemory {
+    NewMemory {
+        scope: scope.clone(),
+        kind,
+        ..note(text)
+    }
+}
+
+#[test]
+fn memory_add_get_update_delete() {
+    let store = store();
+    let memory = store.add_memory(note("  likes tea \n")).expect("add");
+    assert_eq!(memory.content, "likes tea");
+    assert_eq!(memory.scope, MemoryScope::Global);
+    assert_eq!(memory.kind, MemoryKind::Note);
+    assert_eq!(memory.source, MemorySource::User);
+    assert!(!memory.pinned);
+    assert_eq!(memory.created_at, memory.updated_at);
+    assert_eq!(memory.last_used_at, None);
+    assert_eq!(
+        store.get_memory(&memory.id).expect("get"),
+        Some(memory.clone())
+    );
+
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let updated = store
+        .update_memory(
+            &memory.id,
+            MemoryPatch {
+                content: Some(" likes green tea ".to_owned()),
+                kind: Some(MemoryKind::Preference),
+                pinned: Some(true),
+                ..MemoryPatch::default()
+            },
+        )
+        .expect("update");
+    assert_eq!(updated.content, "likes green tea");
+    assert_eq!(updated.kind, MemoryKind::Preference);
+    assert!(updated.pinned);
+    assert_eq!(updated.scope, MemoryScope::Global);
+    assert_eq!(updated.created_at, memory.created_at);
+    assert!(updated.updated_at > memory.updated_at);
+
+    assert!(
+        store
+            .update_memory("missing", MemoryPatch::default())
+            .is_err()
+    );
+    assert!(
+        store
+            .update_memory(
+                &memory.id,
+                MemoryPatch {
+                    content: Some("  ".to_owned()),
+                    ..MemoryPatch::default()
+                }
+            )
+            .is_err()
+    );
+
+    store.delete_memory(&memory.id).expect("delete");
+    assert_eq!(store.get_memory(&memory.id).expect("get"), None);
+    store.delete_memory(&memory.id).expect("delete again");
+}
+
+#[test]
+fn memory_content_is_validated() {
+    let store = store();
+    let empty = store.add_memory(note("   ")).unwrap_err().to_string();
+    assert!(empty.contains("empty"), "{empty}");
+    let long = store
+        .add_memory(note(&"x".repeat(2_001)))
+        .unwrap_err()
+        .to_string();
+    assert!(long.contains("too long") && long.contains("2000"), "{long}");
+    store.add_memory(note(&"x".repeat(2_000))).expect("limit");
+    // The limit counts characters, not bytes.
+    store.add_memory(note(&"é".repeat(2_000))).expect("chars");
+}
+
+#[test]
+fn memory_dedupes_within_a_scope_only() {
+    let store = store();
+    let dir = tempfile::tempdir().expect("dir");
+    let workspace = MemoryScope::workspace(dir.path());
+
+    let first = store.add_memory(note("likes tea")).expect("add");
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    let again = store.add_memory(note("  likes tea  ")).expect("again");
+    assert_eq!(again.id, first.id);
+    assert!(again.updated_at > first.updated_at);
+    assert_eq!(store.list_memories(&MemoryFilter::all()).unwrap().len(), 1);
+
+    let other = store
+        .add_memory(scoped("likes tea", &workspace, MemoryKind::Note))
+        .expect("workspace copy");
+    assert_ne!(other.id, first.id);
+    assert_eq!(store.list_memories(&MemoryFilter::all()).unwrap().len(), 2);
+}
+
+#[test]
+fn memory_filter_and_search() {
+    let store = store();
+    let dir_a = tempfile::tempdir().expect("a");
+    let dir_b = tempfile::tempdir().expect("b");
+    let a = MemoryScope::workspace(dir_a.path());
+    let b = MemoryScope::workspace(dir_b.path());
+    store.add_memory(note("Global Tea")).unwrap();
+    store
+        .add_memory(scoped("project A uses tea", &a, MemoryKind::Project))
+        .unwrap();
+    store
+        .add_memory(scoped("project B notes", &b, MemoryKind::Project))
+        .unwrap();
+
+    let texts = |filter: MemoryFilter| -> Vec<String> {
+        let mut texts: Vec<String> = store
+            .list_memories(&filter)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.content)
+            .collect();
+        texts.sort();
+        texts
+    };
+    assert_eq!(texts(MemoryFilter::all()).len(), 3);
+    assert_eq!(texts(MemoryFilter::global()), ["Global Tea"]);
+    assert_eq!(
+        texts(MemoryFilter {
+            scope: Some(a.clone()),
+            ..MemoryFilter::default()
+        }),
+        ["project A uses tea"]
+    );
+    assert_eq!(
+        texts(MemoryFilter {
+            scope: Some(a.clone()),
+            include_global: true,
+            query: None,
+        }),
+        ["Global Tea", "project A uses tea"]
+    );
+    assert_eq!(
+        texts(MemoryFilter {
+            query: Some("TEA".to_owned()),
+            ..MemoryFilter::default()
+        }),
+        ["Global Tea", "project A uses tea"]
+    );
+    assert_eq!(
+        texts(MemoryFilter {
+            scope: Some(b),
+            include_global: true,
+            query: Some("tea".to_owned()),
+        }),
+        ["Global Tea"]
+    );
+}
+
+#[test]
+fn memory_list_puts_pinned_first_then_newest() {
+    let store = store();
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(3));
+    store.add_memory(note("old")).unwrap();
+    pause();
+    let pinned = store.add_memory(note("pinned")).unwrap();
+    store
+        .update_memory(
+            &pinned.id,
+            MemoryPatch {
+                pinned: Some(true),
+                ..MemoryPatch::default()
+            },
+        )
+        .unwrap();
+    pause();
+    store.add_memory(note("new")).unwrap();
+    let order: Vec<String> = store
+        .list_memories(&MemoryFilter::all())
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect();
+    assert_eq!(order, ["pinned", "new", "old"]);
+}
+
+#[test]
+fn memory_touch_sets_last_used() {
+    let store = store();
+    let used = store.add_memory(note("used")).unwrap();
+    let idle = store.add_memory(note("idle")).unwrap();
+    store.touch_memories::<String>(&[]).expect("empty");
+    store
+        .touch_memories(std::slice::from_ref(&used.id))
+        .expect("touch");
+    assert!(
+        store
+            .get_memory(&used.id)
+            .unwrap()
+            .unwrap()
+            .last_used_at
+            .is_some()
+    );
+    assert_eq!(
+        store.get_memory(&idle.id).unwrap().unwrap().last_used_at,
+        None
+    );
+    // Touching does not count as an edit.
+    assert_eq!(
+        store.get_memory(&used.id).unwrap().unwrap().updated_at,
+        used.updated_at
+    );
+}
+
+fn prompt_texts(store: &Store, workspace: Option<&std::path::Path>, budget: usize) -> Vec<String> {
+    store
+        .memories_for_prompt(workspace, budget)
+        .unwrap()
+        .into_iter()
+        .map(|m| m.content)
+        .collect()
+}
+
+#[test]
+fn prompt_memories_are_isolated_by_workspace() {
+    let store = store();
+    let dir_a = tempfile::tempdir().expect("a");
+    let dir_b = tempfile::tempdir().expect("b");
+    store.add_memory(note("global")).unwrap();
+    store
+        .add_memory(scoped(
+            "only a",
+            &MemoryScope::workspace(dir_a.path()),
+            MemoryKind::Project,
+        ))
+        .unwrap();
+    store
+        .add_memory(scoped(
+            "only b",
+            &MemoryScope::workspace(dir_b.path()),
+            MemoryKind::Project,
+        ))
+        .unwrap();
+
+    assert_eq!(prompt_texts(&store, None, 6_000), ["global"]);
+    let a = prompt_texts(&store, Some(dir_a.path()), 6_000);
+    assert!(a.contains(&"only a".to_owned()) && a.contains(&"global".to_owned()));
+    assert!(!a.contains(&"only b".to_owned()));
+    let b = prompt_texts(&store, Some(dir_b.path()), 6_000);
+    assert!(b.contains(&"only b".to_owned()) && !b.contains(&"only a".to_owned()));
+    // A non-canonical spelling of the same directory finds the same memories.
+    let dotted = dir_a.path().join(".");
+    assert!(prompt_texts(&store, Some(&dotted), 6_000).contains(&"only a".to_owned()));
+}
+
+#[test]
+fn prompt_memories_rank_pinned_preference_workspace_recent() {
+    let store = store();
+    let dir = tempfile::tempdir().expect("dir");
+    let ws = MemoryScope::workspace(dir.path());
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(3));
+
+    store.add_memory(note("global old note")).unwrap();
+    pause();
+    store.add_memory(note("global new note")).unwrap();
+    pause();
+    store
+        .add_memory(scoped("workspace note", &ws, MemoryKind::Note))
+        .unwrap();
+    pause();
+    store
+        .add_memory(scoped(
+            "global preference",
+            &MemoryScope::Global,
+            MemoryKind::Preference,
+        ))
+        .unwrap();
+    pause();
+    store
+        .add_memory(scoped("workspace preference", &ws, MemoryKind::Preference))
+        .unwrap();
+    pause();
+    store
+        .add_memory(NewMemory {
+            pinned: true,
+            ..note("pinned global note")
+        })
+        .unwrap();
+
+    assert_eq!(
+        prompt_texts(&store, Some(dir.path()), 6_000),
+        [
+            "pinned global note",
+            "workspace preference",
+            "global preference",
+            "workspace note",
+            "global new note",
+            "global old note",
+        ]
+    );
+}
+
+#[test]
+fn prompt_memories_recent_use_breaks_ties() {
+    let store = store();
+    let older = store.add_memory(note("older")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    store.add_memory(note("newer")).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(3));
+    store.touch_memories(&[older.id]).unwrap();
+    assert_eq!(prompt_texts(&store, None, 6_000), ["older", "newer"]);
+}
+
+#[test]
+fn prompt_memories_respect_the_budget_without_cutting_items() {
+    let store = store();
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(3));
+    store.add_memory(note(&"a".repeat(40))).unwrap();
+    pause();
+    store.add_memory(note(&"b".repeat(40))).unwrap();
+    pause();
+    store.add_memory(note(&"c".repeat(40))).unwrap();
+    // Newest first; 100 chars hold two whole items, never two and a half.
+    let texts = prompt_texts(&store, None, 100);
+    assert_eq!(texts, ["c".repeat(40), "b".repeat(40)]);
+    assert!(texts.iter().all(|t| t.len() == 40));
+    assert!(prompt_texts(&store, None, 10).is_empty());
+    assert!(prompt_texts(&store, None, 0).is_empty());
+}
+
+#[test]
+fn prompt_memories_always_include_pinned_up_to_twice_the_budget() {
+    let store = store();
+    let pause = || std::thread::sleep(std::time::Duration::from_millis(3));
+    for letter in ["a", "b", "c", "d"] {
+        store
+            .add_memory(NewMemory {
+                pinned: true,
+                ..note(&letter.repeat(60))
+            })
+            .unwrap();
+        pause();
+    }
+    store.add_memory(note("unpinned")).unwrap();
+    // Budget 100: pinned items go over it (up to 200 = three of four), and the
+    // unpinned one no longer fits.
+    let texts = prompt_texts(&store, None, 100);
+    assert_eq!(texts.len(), 3);
+    assert!(texts.iter().all(|t| t.len() == 60));
+    // A pinned item alone larger than the budget is still included.
+    let store = self::store();
+    store
+        .add_memory(NewMemory {
+            pinned: true,
+            ..note(&"p".repeat(150))
+        })
+        .unwrap();
+    assert_eq!(prompt_texts(&store, None, 100).len(), 1);
+    assert!(prompt_texts(&store, None, 50).is_empty());
 }

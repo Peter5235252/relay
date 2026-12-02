@@ -104,8 +104,8 @@ server version.
 | `models.ensure` | `model`, optional `download` | model readiness and updated settings |
 | `tools.list` | none | tools available under current settings |
 | `presets.list` | none | personality presets |
-| `memory.list` | none | `memories` (`id`, `content`) |
-| `memory.add` | `content` | `id` |
+| `memory.list` | optional `scope`, `include_global`, `query` | `memories` (see Memory below) |
+| `memory.add` | `content`, optional `scope`, `kind`, `pinned` | the memory, including `id` (see Memory below) |
 | `memory.delete` | `id` | `deleted: true` |
 | `chat.start` | turn params | `turn_id`, `conversation_id`, `model` |
 | `chat.send` | turn params | `TurnResult` after the turn finishes |
@@ -185,6 +185,38 @@ patching so a structured value such as `mcp_servers` stays complete.
 `models.ensure` with `download: true` can download and start the bundled
 Nemotron llama-server. Without it, a missing bundled model returns error
 `-32004` and the caller decides whether to trigger the download.
+
+### Memory
+
+A memory is a short note carried between sessions. `memory.list` and
+`memory.add` return memories with these fields:
+
+| Field | Meaning |
+| --- | --- |
+| `id`, `content` | Identity and text (trimmed, 1 to 2,000 characters) |
+| `scope` | `global`, or `workspace:<canonical absolute path>` |
+| `kind` | `preference`, `fact`, `project`, or `note` |
+| `source` | `user`, `agent`, or `reflection` |
+| `pinned` | Pinned memories always go into the prompt |
+| `created_at`, `updated_at`, `last_used_at` | RFC 3339; `last_used_at` is `null` until a prompt carries it |
+
+`memory.list` takes optional `scope` (`global` or `workspace:<absolute path>`),
+`include_global` (default `false`; with a workspace `scope`, also return global
+memories) and `query` (case-insensitive text match). With no params it returns
+every memory in every scope, ordered pinned first, then newest update first.
+
+`memory.add` takes `content` and optional `scope` (default `global`), `kind`
+(default `note`) and `pinned` (default `false`); the source is always `user`.
+Adding text identical to an existing memory in the same scope returns that
+memory with a fresh `updated_at` instead of a copy. Empty or over-long content,
+an unknown `kind`, or a malformed `scope` fails with `-32602`.
+
+Older clients that send only `content` and read only `id` and `content` keep
+working: the new params all have defaults and the new fields are additive.
+
+Each turn's system prompt includes the global memories plus those whose
+workspace is the turn's workspace root, ranked and capped at about 6,000
+characters (pinned first), and marks them as used.
 
 ## Events
 

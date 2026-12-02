@@ -1258,10 +1258,7 @@ fn show_prompt(
         None => ctx.workspace.clone(),
     };
     let presets = ctx.store.presets().map_err(|error| error.to_string())?;
-    let memories = ctx
-        .store
-        .list_memories()
-        .map_err(|error| error.to_string())?;
+    let memories = relay_engine::memory::prompt_memories(&ctx.store, workspace.as_ref());
     let text = agent::system_prompt_text(
         &settings,
         &model,
@@ -1279,67 +1276,169 @@ fn show_prompt(
     Ok(())
 }
 
+/// The workspace a memory command applies to: `-C DIR`, else the one the CLI
+/// started in (the same resolution `relay prompt show` uses).
+fn memory_workspace(
+    ctx: &CliContext,
+    dir: Option<&std::path::Path>,
+) -> Result<Option<relay_core::Workspace>, String> {
+    match dir {
+        Some(dir) => Ok(Some(crate::chat::resolve_workspace_dir(dir, None)?)),
+        None => Ok(ctx.workspace.clone()),
+    }
+}
+
+/// `(scope/kind[, pinned])`: the compact tag shown next to a memory.
+pub(crate) fn memory_tag(memory: &relay_core::Memory) -> String {
+    let scope = match memory.scope {
+        relay_core::MemoryScope::Global => "global",
+        relay_core::MemoryScope::Workspace(_) => "ws",
+    };
+    let pinned = if memory.pinned { ", pinned" } else { "" };
+    format!("({scope}/{}{pinned})", memory.kind)
+}
+
+/// One list line: `[id] (scope/kind) text`.
+pub(crate) fn memory_line(memory: &relay_core::Memory) -> String {
+    format!(
+        "[{}] {} {}",
+        output::short_id(&memory.id),
+        memory_tag(memory),
+        memory.content
+    )
+}
+
+fn memory_json(memory: &relay_core::Memory) -> serde_json::Value {
+    json!({
+        "id": memory.id,
+        "content": memory.content,
+        "scope": memory.scope.to_db_string(),
+        "kind": memory.kind.as_str(),
+        "source": memory.source.as_str(),
+        "pinned": memory.pinned,
+        "created_at": memory.created_at,
+        "updated_at": memory.updated_at,
+        "last_used_at": memory.last_used_at,
+    })
+}
+
+/// The single memory whose id starts with `prefix`.
+pub(crate) fn find_memory(
+    store: &relay_store::Store,
+    prefix: &str,
+) -> Result<relay_core::Memory, String> {
+    let memories = store
+        .list_memories(&relay_store::MemoryFilter::all())
+        .map_err(|error| error.to_string())?;
+    let mut matches = memories
+        .into_iter()
+        .filter(|memory| !prefix.is_empty() && memory.id.starts_with(prefix));
+    match (matches.next(), matches.next()) {
+        (Some(memory), None) => Ok(memory),
+        (None, _) => Err(format!("No memory matches “{prefix}”.")),
+        _ => Err(format!(
+            "“{prefix}” matches more than one memory; use more characters."
+        )),
+    }
+}
+
+/// The memories `relay memory list` and `/memory` show by default: global
+/// ones plus the current workspace's.
+pub(crate) fn default_memory_filter(
+    workspace: Option<&relay_core::Workspace>,
+) -> relay_store::MemoryFilter {
+    match workspace {
+        Some(workspace) => relay_store::MemoryFilter {
+            scope: Some(relay_core::MemoryScope::workspace(workspace.root())),
+            include_global: true,
+            query: None,
+        },
+        None => relay_store::MemoryFilter::global(),
+    }
+}
+
 async fn memory_command(ctx: &mut CliContext, command: MemoryCommand) -> Result<(), String> {
     match command {
-        MemoryCommand::List { json } => {
+        MemoryCommand::List {
+            json,
+            all,
+            workspace,
+            dir,
+            search,
+        } => {
+            let current = memory_workspace(ctx, dir.as_deref())?;
+            let mut filter = if all {
+                relay_store::MemoryFilter::all()
+            } else if workspace {
+                let current = current
+                    .as_ref()
+                    .ok_or_else(|| "no workspace here; use -C DIR".to_owned())?;
+                relay_store::MemoryFilter {
+                    scope: Some(relay_core::MemoryScope::workspace(current.root())),
+                    ..relay_store::MemoryFilter::default()
+                }
+            } else {
+                default_memory_filter(current.as_ref())
+            };
+            filter.query = search;
             let memories = ctx
                 .store
-                .list_memories()
+                .list_memories(&filter)
                 .map_err(|error| error.to_string())?;
             if json {
-                let items = memories
-                    .iter()
-                    .map(|(id, content)| json!({"id": id, "content": content}))
-                    .collect::<Vec<_>>();
+                let items = memories.iter().map(memory_json).collect::<Vec<_>>();
                 return output::json(&items);
             }
             if memories.is_empty() {
                 println!("No cross-session memories yet.");
                 return Ok(());
             }
-            for (id, content) in memories {
-                println!("[{}] {}", output::short_id(&id), content);
+            for memory in &memories {
+                println!("{}", memory_line(memory));
             }
             Ok(())
         }
-        MemoryCommand::Add { text } => {
-            let id = ctx
+        MemoryCommand::Add {
+            text,
+            workspace,
+            pin,
+            kind,
+            dir,
+        } => {
+            let scope = if workspace {
+                let current = memory_workspace(ctx, dir.as_deref())?
+                    .ok_or_else(|| "no workspace here; use -C DIR".to_owned())?;
+                relay_core::MemoryScope::workspace(current.root())
+            } else {
+                relay_core::MemoryScope::Global
+            };
+            let memory = ctx
                 .store
-                .add_memory(&text)
+                .add_memory(relay_store::NewMemory {
+                    content: text,
+                    scope,
+                    kind: kind.unwrap_or_default(),
+                    source: relay_core::MemorySource::User,
+                    pinned: pin,
+                })
                 .map_err(|error| error.to_string())?;
-            println!("{}", output::short_id(&id));
+            println!("{}", output::short_id(&memory.id));
             eprintln!("Remembered.");
             Ok(())
         }
         MemoryCommand::Delete { id, yes } => {
-            let memories = ctx
-                .store
-                .list_memories()
-                .map_err(|error| error.to_string())?;
-            let matches: Vec<(String, String)> = memories
-                .into_iter()
-                .filter(|(memory_id, _)| memory_id.starts_with(&id))
-                .collect();
-            let (memory_id, content) = match matches.len() {
-                1 => matches
-                    .into_iter()
-                    .next()
-                    .ok_or_else(|| "No match.".to_owned())?,
-                0 => return Err(format!("No memory matches “{id}”.")),
-                _ => {
-                    return Err(format!(
-                        "“{id}” matches more than one memory; use more characters."
-                    ));
-                }
-            };
+            let memory = find_memory(&ctx.store, &id)?;
             if !output::confirm(
-                &format!("Forget this memory?\n  {}", output::truncate(&content, 160)),
+                &format!(
+                    "Forget this memory?\n  {}",
+                    output::truncate(&memory.content, 160)
+                ),
                 yes,
             ) {
                 return Err(output::cancelled());
             }
             ctx.store
-                .delete_memory(&memory_id)
+                .delete_memory(&memory.id)
                 .map_err(|error| error.to_string())?;
             println!("Memory forgotten.");
             Ok(())

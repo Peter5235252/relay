@@ -19,5 +19,6 @@ mod store;
 pub use error::{Result, StoreError};
 pub use key::DatabaseKey;
 pub use store::{
-    AppendOutcome, LatestConversation, Store, StoreStats, default_data_dir, default_database_path,
+    AppendOutcome, LatestConversation, MemoryFilter, MemoryPatch, NewMemory, Store, StoreStats,
+    default_data_dir, default_database_path,
 };

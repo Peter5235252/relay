@@ -882,3 +882,92 @@ async fn turn_workspace_resolution() {
     stop(&mut client, handle).await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn memory_rpcs_accept_old_and_new_params() {
+    let dir = runtime_dir("memory-v2");
+    let handle = start_daemon(&dir, AppSettings::default()).await;
+    let mut client = connect(&dir).await;
+    let workspace = runtime_dir("memory-workspace");
+    let canonical = std::fs::canonicalize(&workspace).expect("canonical");
+    let scope = format!("workspace:{}", canonical.display());
+
+    // Old shape: content only, no params to list.
+    let old = client
+        .call("memory.add", json!({"content": "  old style  "}))
+        .await
+        .expect("old add");
+    assert!(old["id"].is_string());
+    assert_eq!(old["content"], json!("old style"));
+    assert_eq!(old["scope"], json!("global"));
+    assert_eq!(old["kind"], json!("note"));
+    assert_eq!(old["source"], json!("user"));
+    assert_eq!(old["pinned"], json!(false));
+
+    // Re-adding the same text returns the same memory.
+    let again = client
+        .call("memory.add", json!({"content": "old style"}))
+        .await
+        .expect("dedupe");
+    assert_eq!(again["id"], old["id"]);
+
+    let new = client
+        .call(
+            "memory.add",
+            json!({
+                "content": "uses cargo",
+                "scope": scope,
+                "kind": "project",
+                "pinned": true,
+            }),
+        )
+        .await
+        .expect("new add");
+    assert_eq!(new["scope"], json!(scope));
+    assert_eq!(new["kind"], json!("project"));
+    assert_eq!(new["pinned"], json!(true));
+
+    let all = client
+        .call("memory.list", json!({}))
+        .await
+        .expect("list all");
+    let items = all["memories"].as_array().expect("array");
+    assert_eq!(items.len(), 2);
+    // Pinned first.
+    assert_eq!(items[0]["content"], json!("uses cargo"));
+    assert!(items[1].get("id").is_some() && items[1].get("content").is_some());
+
+    let global_only = client
+        .call("memory.list", json!({"scope": "global"}))
+        .await
+        .expect("global");
+    assert_eq!(global_only["memories"].as_array().map(Vec::len), Some(1));
+    let workspace_only = client
+        .call("memory.list", json!({"scope": scope}))
+        .await
+        .expect("workspace");
+    assert_eq!(workspace_only["memories"].as_array().map(Vec::len), Some(1));
+    let both = client
+        .call(
+            "memory.list",
+            json!({"scope": scope, "include_global": true, "query": "STYLE"}),
+        )
+        .await
+        .expect("both");
+    assert_eq!(both["memories"].as_array().map(Vec::len), Some(1));
+
+    for bad in [
+        json!({"content": "x", "kind": "bogus"}),
+        json!({"content": "x", "scope": "elsewhere"}),
+        json!({"content": "x", "scope": "workspace:relative/path"}),
+        json!({"content": "   "}),
+    ] {
+        let error = client
+            .call("memory.add", bad.clone())
+            .await
+            .expect_err("rejected");
+        assert!(!error.is_empty(), "{bad}");
+    }
+
+    stop(&mut client, handle).await;
+}

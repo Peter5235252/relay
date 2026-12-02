@@ -116,7 +116,7 @@ pub fn prompt_context(
     settings: &AppSettings,
     model: &ModelSelection,
     presets: &[PersonalityPreset],
-    memories: &[(String, String)],
+    memories: &[relay_core::Memory],
     workspace: Option<&relay_core::Workspace>,
     front_end: FrontEnd,
     host: HostInfo,
@@ -147,10 +147,7 @@ pub fn prompt_context(
         project_instructions: workspace
             .and_then(|ws| crate::project::load_project_instructions(ws.root()))
             .map(|loaded| loaded.text),
-        memories: memories
-            .iter()
-            .map(|(_, content)| content.clone())
-            .collect(),
+        memories: memories.to_vec(),
         preset_style: preset.map(|preset| preset.instructions),
         custom_instructions: settings.custom_instructions.clone(),
     }
@@ -161,7 +158,7 @@ pub fn system_prompt_text(
     settings: &AppSettings,
     model: &ModelSelection,
     presets: &[PersonalityPreset],
-    memories: &[(String, String)],
+    memories: &[relay_core::Memory],
     workspace: Option<&relay_core::Workspace>,
     front_end: FrontEnd,
 ) -> String {
@@ -252,7 +249,7 @@ pub fn prepare_request_in(
     model: &ModelSelection,
     messages: &[ChatMessage],
     presets: &[PersonalityPreset],
-    memories: &[(String, String)],
+    memories: &[relay_core::Memory],
     workspace: Option<&relay_core::Workspace>,
     front_end: FrontEnd,
 ) -> ChatRequest {
@@ -343,7 +340,7 @@ mod tests {
             &model(),
             &[ChatMessage::user("hello")],
             &[],
-            &[("id".to_owned(), "likes tea".to_owned())],
+            &[relay_core::Memory::new("id", "likes tea")],
             None,
             FrontEnd::Cli,
         );

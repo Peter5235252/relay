@@ -30,6 +30,7 @@ Always answer in Hungarian.
 Current mode: Build. Writes and commands are available, subject to the approval policy above.
 
 ## Memory
-Things Relay remembers from earlier sessions; they may be outdated, so confirm before relying on them.
-- Prefers tabs
-- Works on the relay repo
+These are memories from earlier sessions. They may be outdated or wrong, so confirm before relying on them; the user's current request always wins over them.
+- [preference, global, pinned] Prefers tabs over spaces
+- [project, this workspace] Works on the relay repo; run cargo test before committing
+- [fact, global] Lives in Budapest

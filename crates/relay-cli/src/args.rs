@@ -15,7 +15,7 @@ use std::process::ExitCode;
 use clap::error::ErrorKind;
 use clap::{Args, CommandFactory as _, FromArgMatches as _, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
-use relay_core::{AgentMode, ReasoningEffort, ToolApproval};
+use relay_core::{AgentMode, MemoryKind, ReasoningEffort, ToolApproval};
 
 use crate::chat::ChatOptions;
 
@@ -172,10 +172,31 @@ pub enum PresetsCommand {
 
 #[derive(Debug, Clone)]
 pub enum MemoryCommand {
-    List { json: bool },
-    Add { text: String },
-    Delete { id: String, yes: bool },
-    Summarize { force: bool },
+    List {
+        json: bool,
+        /// Every scope instead of global plus the current workspace.
+        all: bool,
+        /// Only the current workspace's memories.
+        workspace: bool,
+        /// Workspace directory (`-C`); the current directory otherwise.
+        dir: Option<PathBuf>,
+        search: Option<String>,
+    },
+    Add {
+        text: String,
+        /// Scope to the current workspace instead of global.
+        workspace: bool,
+        pin: bool,
+        kind: Option<MemoryKind>,
+        dir: Option<PathBuf>,
+    },
+    Delete {
+        id: String,
+        yes: bool,
+    },
+    Summarize {
+        force: bool,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1496,17 +1517,49 @@ struct MemoryArgs {
 enum MemorySub {
     /// List memories (the default)
     #[command(aliases = ["ls"])]
+    #[command(
+        after_help = "By default lists global memories plus the current workspace's. Each line shows\n\
+            (scope/kind[, pinned]); --json has every field."
+    )]
     List {
         /// Machine-readable output
         #[arg(long)]
         json: bool,
+        /// Every memory, in every scope
+        #[arg(long, conflicts_with = "workspace")]
+        all: bool,
+        /// Only the current workspace's memories
+        #[arg(short = 'w', long)]
+        workspace: bool,
+        /// Only memories whose text contains this (case-insensitive)
+        #[arg(long, value_name = "TEXT")]
+        search: Option<String>,
+        /// Workspace directory (default: current directory)
+        #[arg(short = 'C', long = "dir", value_name = "DIR", env = "RELAY_WORKSPACE")]
+        dir: Option<PathBuf>,
     },
     /// Remember a fact
-    #[command(aliases = ["remember"])]
+    #[command(
+        aliases = ["remember"],
+        after_help = "Memories are global unless --workspace scopes them to the current workspace\n\
+            (or the one given with -C). Pinned memories are always included in the prompt."
+    )]
     Add {
         /// Text to remember
         #[arg(required = true, value_name = "TEXT")]
         text: Vec<String>,
+        /// Remember this only in the current workspace
+        #[arg(short = 'w', long)]
+        workspace: bool,
+        /// Always include this memory in the prompt
+        #[arg(long)]
+        pin: bool,
+        /// What it is about: preference | fact | project | note (default: note)
+        #[arg(long, value_name = "KIND", value_parser = parse_memory_kind)]
+        kind: Option<MemoryKind>,
+        /// Workspace directory (default: current directory)
+        #[arg(short = 'C', long = "dir", value_name = "DIR", env = "RELAY_WORKSPACE")]
+        dir: Option<PathBuf>,
     },
     /// Forget a memory
     #[command(aliases = ["rm", "forget"])]
@@ -1529,10 +1582,38 @@ enum MemorySub {
 impl MemoryArgs {
     fn into_command(self) -> MemoryCommand {
         match self.sub {
-            None => MemoryCommand::List { json: false },
-            Some(MemorySub::List { json }) => MemoryCommand::List { json },
-            Some(MemorySub::Add { text }) => MemoryCommand::Add {
+            None => MemoryCommand::List {
+                json: false,
+                all: false,
+                workspace: false,
+                dir: None,
+                search: None,
+            },
+            Some(MemorySub::List {
+                json,
+                all,
+                workspace,
+                search,
+                dir,
+            }) => MemoryCommand::List {
+                json,
+                all,
+                workspace,
+                dir,
+                search,
+            },
+            Some(MemorySub::Add {
+                text,
+                workspace,
+                pin,
+                kind,
+                dir,
+            }) => MemoryCommand::Add {
                 text: text.join(" "),
+                workspace,
+                pin,
+                kind,
+                dir,
             },
             Some(MemorySub::Delete { id, yes }) => MemoryCommand::Delete { id, yes },
             Some(MemorySub::Summarize { force }) => MemoryCommand::Summarize { force },
@@ -1582,6 +1663,10 @@ impl PromptInspectArgs {
             },
         }
     }
+}
+
+fn parse_memory_kind(value: &str) -> Result<MemoryKind, String> {
+    value.parse()
 }
 
 fn parse_agent_mode(value: &str) -> Result<AgentMode, String> {
@@ -1845,6 +1930,78 @@ mod tests {
             Command::Prompt(options, prompt) => (options, prompt),
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn memory_add_parses_scope_pin_and_kind() {
+        match parse_tty(&["memory", "add", "likes", "tea"]) {
+            Command::Memory(MemoryCommand::Add {
+                text,
+                workspace,
+                pin,
+                kind,
+                dir,
+            }) => {
+                assert_eq!(text, "likes tea");
+                assert!(!workspace && !pin && kind.is_none() && dir.is_none());
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_tty(&[
+            "memory", "add", "-w", "--pin", "--kind", "project", "-C", "repo", "uses", "cargo",
+        ]) {
+            Command::Memory(MemoryCommand::Add {
+                text,
+                workspace,
+                pin,
+                kind,
+                dir,
+            }) => {
+                assert_eq!(text, "uses cargo");
+                assert!(workspace && pin);
+                assert_eq!(kind, Some(MemoryKind::Project));
+                assert_eq!(dir, Some(PathBuf::from("repo")));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(
+            parse_err(&["memory", "add", "--kind", "bogus", "x"]).exit_code(),
+            2
+        );
+    }
+
+    #[test]
+    fn memory_list_parses_filters() {
+        match parse_tty(&["memory"]) {
+            Command::Memory(MemoryCommand::List {
+                json,
+                all,
+                workspace,
+                search,
+                ..
+            }) => assert!(!json && !all && !workspace && search.is_none()),
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_tty(&["memory", "list", "--all", "--json", "--search", "tea"]) {
+            Command::Memory(MemoryCommand::List {
+                json,
+                all,
+                workspace,
+                search,
+                ..
+            }) => {
+                assert!(json && all && !workspace);
+                assert_eq!(search.as_deref(), Some("tea"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match parse_tty(&["memory", "ls", "-w"]) {
+            Command::Memory(MemoryCommand::List { workspace, all, .. }) => {
+                assert!(workspace && !all);
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert_eq!(parse_err(&["memory", "list", "--all", "-w"]).exit_code(), 2);
     }
 
     #[test]

@@ -25,6 +25,7 @@
 mod content;
 mod conversation;
 mod error;
+pub mod memory;
 mod model;
 pub mod pipe;
 pub mod platform;
@@ -39,6 +40,9 @@ mod workspace;
 pub use content::{ChatMessage, ContentBlock, ImageAttachment, Role};
 pub use conversation::ConversationSummary;
 pub use error::{CoreError, Result};
+pub use memory::{
+    MAX_MEMORY_CHARS, Memory, MemoryKind, MemoryScope, MemorySource, PROMPT_MEMORY_BUDGET_CHARS,
+};
 pub use model::{
     DEFAULT_MODEL_SLUG, ModelSelection, ModelSpec, Provider, ReasoningKind, find_model, models,
 };

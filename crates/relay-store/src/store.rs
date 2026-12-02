@@ -9,8 +9,9 @@ use std::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use directories::BaseDirs;
 use relay_core::{
-    AppSettings, ChatMessage, ContentBlock, ConversationSummary, PersonalityPreset, Role, Usage,
-    builtin_presets, conversation_markdown, title_from_prompt,
+    AppSettings, ChatMessage, ContentBlock, ConversationSummary, MAX_MEMORY_CHARS, Memory,
+    MemoryKind, MemoryScope, MemorySource, PersonalityPreset, Role, Usage, builtin_presets,
+    conversation_markdown, title_from_prompt,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use zeroize::Zeroizing;
@@ -19,7 +20,7 @@ use crate::{DatabaseKey, Result, StoreError};
 
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
-const SCHEMA_VERSION: i32 = 4;
+const SCHEMA_VERSION: i32 = 5;
 
 /// The result of appending a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -538,34 +539,213 @@ impl Store {
     }
 
     /// Add a cross-session memory.
-    pub fn add_memory(&self, content: &str) -> Result<String> {
-        let id = uuid::Uuid::new_v4().to_string();
+    ///
+    /// The content is trimmed; empty content and content over
+    /// [`MAX_MEMORY_CHARS`] characters are rejected. Identical trimmed content
+    /// in the same scope returns the existing memory with `updated_at` bumped
+    /// (and pinned, if the new request pins it) instead of adding a copy.
+    pub fn add_memory(&self, new: NewMemory) -> Result<Memory> {
+        let content = validate_memory_content(&new.content)?;
+        let scope = normalize_scope(&new.scope);
+        let scope_text = scope.to_db_string();
         let now = timestamp();
-        let conn = self.conn()?;
-        conn.execute(
-            "INSERT INTO memories (id, content, created_at) VALUES (?1, ?2, ?3)",
-            params![id, content, now],
-        )?;
-        Ok(id)
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        let existing: Option<String> = tx
+            .query_row(
+                "SELECT id FROM memories WHERE scope = ?1 AND content = ?2 LIMIT 1",
+                params![scope_text, content],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let id = if let Some(id) = existing {
+            tx.execute(
+                "UPDATE memories SET updated_at = ?2, pinned = MAX(pinned, ?3) WHERE id = ?1",
+                params![id, now, i64::from(new.pinned)],
+            )?;
+            id
+        } else {
+            let id = uuid::Uuid::new_v4().to_string();
+            tx.execute(
+                "INSERT INTO memories
+                 (id, content, created_at, scope, kind, source, pinned, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?3)",
+                params![
+                    id,
+                    content,
+                    now,
+                    scope_text,
+                    new.kind.as_str(),
+                    new.source.as_str(),
+                    i64::from(new.pinned)
+                ],
+            )?;
+            id
+        };
+        let memory = query_memory(&tx, &id)?.ok_or_else(|| StoreError::MemoryNotFound(id))?;
+        tx.commit()?;
+        Ok(memory)
     }
 
-    /// List all memories.
-    pub fn list_memories(&self) -> Result<Vec<(String, String)>> {
-        let conn = self.conn()?;
-        let mut stmt = conn.prepare("SELECT id, content FROM memories ORDER BY created_at DESC")?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r?);
+    /// Apply a patch to a memory and bump its `updated_at`.
+    pub fn update_memory(&self, id: &str, patch: MemoryPatch) -> Result<Memory> {
+        let content = patch
+            .content
+            .as_deref()
+            .map(validate_memory_content)
+            .transpose()?;
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        if query_memory(&tx, id)?.is_none() {
+            return Err(StoreError::MemoryNotFound(id.to_owned()));
         }
-        Ok(out)
+        let now = timestamp();
+        tx.execute(
+            "UPDATE memories SET
+                content = COALESCE(?2, content),
+                scope = COALESCE(?3, scope),
+                kind = COALESCE(?4, kind),
+                pinned = COALESCE(?5, pinned),
+                updated_at = ?6
+             WHERE id = ?1",
+            params![
+                id,
+                content,
+                patch
+                    .scope
+                    .as_ref()
+                    .map(|scope| normalize_scope(scope).to_db_string()),
+                patch.kind.map(MemoryKind::as_str),
+                patch.pinned.map(i64::from),
+                now
+            ],
+        )?;
+        let memory = query_memory(&tx, id)?.ok_or_else(|| StoreError::MemoryNotFound(id.into()))?;
+        tx.commit()?;
+        Ok(memory)
     }
 
-    /// Delete a memory.
+    /// Delete a memory. Deleting a missing id is not an error.
     pub fn delete_memory(&self, id: &str) -> Result<()> {
         let conn = self.conn()?;
         conn.execute("DELETE FROM memories WHERE id = ?1", params![id])?;
         Ok(())
+    }
+
+    /// One memory by id.
+    pub fn get_memory(&self, id: &str) -> Result<Option<Memory>> {
+        let conn = self.conn()?;
+        query_memory(&conn, id)
+    }
+
+    /// List memories matching `filter`: pinned first, then newest update first.
+    pub fn list_memories(&self, filter: &MemoryFilter) -> Result<Vec<Memory>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {MEMORY_COLUMNS} FROM memories ORDER BY pinned DESC, updated_at DESC, rowid DESC"
+        ))?;
+        let rows = stmt.query_map([], memory_from_row)?;
+        let needle = filter
+            .query
+            .as_deref()
+            .map(str::trim)
+            .filter(|query| !query.is_empty())
+            .map(str::to_lowercase);
+        let wanted = filter.scope.as_ref().map(normalize_scope);
+        let mut out = Vec::new();
+        for row in rows {
+            let memory = row?;
+            let in_scope = match &wanted {
+                None => true,
+                Some(scope) => {
+                    memory.scope == *scope
+                        || (filter.include_global && memory.scope == MemoryScope::Global)
+                }
+            };
+            if in_scope
+                && needle
+                    .as_deref()
+                    .is_none_or(|needle| memory.content.to_lowercase().contains(needle))
+            {
+                out.push(memory);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Record that these memories were just put in a prompt.
+    pub fn touch_memories<S: AsRef<str>>(&self, ids: &[S]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let now = timestamp();
+        let mut conn = self.conn()?;
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare("UPDATE memories SET last_used_at = ?2 WHERE id = ?1")?;
+            for id in ids {
+                stmt.execute(params![id.as_ref(), now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The memories to inject into a system prompt for `workspace`.
+    ///
+    /// Candidates are all global memories plus those scoped to `workspace`
+    /// (global only when there is none); another workspace's memories are
+    /// never returned. Ranking: pinned, then preferences, then workspace
+    /// before global, then most recently updated or used. Items are taken in
+    /// that order while their content fits in `budget_chars`; an item is never
+    /// cut, and the first non-pinned item that does not fit ends the list.
+    /// Pinned items ignore the budget but stop at a hard cap of twice it.
+    pub fn memories_for_prompt(
+        &self,
+        workspace: Option<&Path>,
+        budget_chars: usize,
+    ) -> Result<Vec<Memory>> {
+        let workspace_scope = workspace.map(MemoryScope::workspace);
+        let mut candidates = {
+            let conn = self.conn()?;
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {MEMORY_COLUMNS} FROM memories WHERE scope = 'global' OR scope = ?1"
+            ))?;
+            let scope_text = workspace_scope
+                .as_ref()
+                .map_or_else(|| "global".to_owned(), MemoryScope::to_db_string);
+            let rows = stmt.query_map(params![scope_text], memory_from_row)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        candidates.sort_by(|a, b| {
+            b.pinned
+                .cmp(&a.pinned)
+                .then_with(|| {
+                    (b.kind == MemoryKind::Preference).cmp(&(a.kind == MemoryKind::Preference))
+                })
+                .then_with(|| {
+                    (b.scope != MemoryScope::Global).cmp(&(a.scope != MemoryScope::Global))
+                })
+                .then_with(|| b.recency().cmp(a.recency()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let hard_cap = budget_chars.saturating_mul(2);
+        let mut used = 0usize;
+        let mut picked = Vec::new();
+        for memory in candidates {
+            let cost = memory.content.chars().count();
+            let limit = if memory.pinned {
+                hard_cap
+            } else {
+                budget_chars
+            };
+            if used.saturating_add(cost) > limit {
+                break;
+            }
+            used += cost;
+            picked.push(memory);
+        }
+        Ok(picked)
     }
 
     /// Export a conversation as Markdown.
@@ -1067,8 +1247,65 @@ fn migrate(conn: &mut Connection) -> Result<()> {
             )?;
         }
     }
+    if version < 5 {
+        migrate_memories_v5(&tx)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
+    Ok(())
+}
+
+/// Prefix the old rolling summarizer put on its row.
+const LEGACY_SUMMARY_PREFIX: &str = "[Auto-summary] ";
+
+/// Memory storage v2: scope, kind, source, pin and timestamps. Each column is
+/// added only if missing, and the data fix-ups run only when the column they
+/// fill was just added, so a half-applied upgrade stays idempotent.
+fn migrate_memories_v5(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    let existing = {
+        let mut stmt = tx.prepare("PRAGMA table_info(memories)")?;
+        let names = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        names.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let missing = |name: &str| !existing.iter().any(|existing| existing == name);
+    for (name, definition) in [
+        ("scope", "TEXT NOT NULL DEFAULT 'global'"),
+        ("kind", "TEXT NOT NULL DEFAULT 'note'"),
+        ("source", "TEXT NOT NULL DEFAULT 'user'"),
+        ("pinned", "INTEGER NOT NULL DEFAULT 0"),
+        ("updated_at", "TEXT NOT NULL DEFAULT ''"),
+        ("last_used_at", "TEXT"),
+    ] {
+        if missing(name) {
+            tx.execute(
+                &format!("ALTER TABLE memories ADD COLUMN {name} {definition}"),
+                [],
+            )?;
+            match name {
+                "updated_at" => {
+                    tx.execute("UPDATE memories SET updated_at = created_at", [])?;
+                }
+                "source" => {
+                    tx.execute(
+                        "UPDATE memories SET content = substr(content, ?1), source = 'reflection'
+                         WHERE substr(content, 1, ?2) = ?3",
+                        params![
+                            i64::try_from(LEGACY_SUMMARY_PREFIX.chars().count() + 1)
+                                .unwrap_or(i64::MAX),
+                            i64::try_from(LEGACY_SUMMARY_PREFIX.chars().count())
+                                .unwrap_or(i64::MAX),
+                            LEGACY_SUMMARY_PREFIX
+                        ],
+                    )?;
+                }
+                _ => {}
+            }
+        }
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS memories_scope ON memories(scope)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -1237,6 +1474,135 @@ fn parse_timestamp(value: &str) -> Result<DateTime<Utc>> {
     DateTime::parse_from_rfc3339(value)
         .map(|time| time.with_timezone(&Utc))
         .map_err(|_| StoreError::Timestamp(value.to_owned()))
+}
+
+/// A memory to add.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewMemory {
+    /// The text to remember.
+    pub content: String,
+    /// Where it applies.
+    pub scope: MemoryScope,
+    /// What it is about.
+    pub kind: MemoryKind,
+    /// Who is writing it.
+    pub source: MemorySource,
+    /// Whether it starts pinned.
+    pub pinned: bool,
+}
+
+impl NewMemory {
+    /// A global, unpinned note typed by the user.
+    pub fn new(content: impl Into<String>) -> Self {
+        Self {
+            content: content.into(),
+            scope: MemoryScope::Global,
+            kind: MemoryKind::Note,
+            source: MemorySource::User,
+            pinned: false,
+        }
+    }
+}
+
+/// Fields of a memory to change; `None` leaves a field alone.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryPatch {
+    /// New text.
+    pub content: Option<String>,
+    /// New scope.
+    pub scope: Option<MemoryScope>,
+    /// New kind.
+    pub kind: Option<MemoryKind>,
+    /// New pinned state.
+    pub pinned: Option<bool>,
+}
+
+/// Which memories [`Store::list_memories`] returns.
+///
+/// `scope: None` means every scope. `Some(Global)` is global only.
+/// `Some(Workspace(path))` is that workspace, plus global memories when
+/// `include_global` is set. `query` is a case-insensitive substring match over
+/// the content.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct MemoryFilter {
+    /// Scope restriction.
+    pub scope: Option<MemoryScope>,
+    /// Also return global memories when `scope` is a workspace.
+    pub include_global: bool,
+    /// Text the content must contain.
+    pub query: Option<String>,
+}
+
+impl MemoryFilter {
+    /// Everything, in every scope.
+    pub fn all() -> Self {
+        Self::default()
+    }
+
+    /// Global memories only.
+    pub fn global() -> Self {
+        Self {
+            scope: Some(MemoryScope::Global),
+            ..Self::default()
+        }
+    }
+}
+
+const MEMORY_COLUMNS: &str =
+    "id, content, scope, kind, source, pinned, created_at, updated_at, last_used_at";
+
+fn validate_memory_content(content: &str) -> Result<String> {
+    let content = content.trim();
+    if content.is_empty() {
+        return Err(StoreError::InvalidMemory(
+            "memory cannot be empty".to_owned(),
+        ));
+    }
+    let chars = content.chars().count();
+    if chars > MAX_MEMORY_CHARS {
+        return Err(StoreError::InvalidMemory(format!(
+            "memory is too long ({chars} characters; the limit is {MAX_MEMORY_CHARS})"
+        )));
+    }
+    Ok(content.to_owned())
+}
+
+/// Workspace scopes are stored canonical, whatever path the caller had.
+fn normalize_scope(scope: &MemoryScope) -> MemoryScope {
+    match scope {
+        MemoryScope::Global => MemoryScope::Global,
+        MemoryScope::Workspace(path) => MemoryScope::workspace(path),
+    }
+}
+
+fn memory_from_row(row: &Row<'_>) -> rusqlite::Result<Memory> {
+    let scope: String = row.get(2)?;
+    let kind: String = row.get(3)?;
+    let source: String = row.get(4)?;
+    Ok(Memory {
+        id: row.get(0)?,
+        content: row.get(1)?,
+        // An unreadable scope must never widen to global, so it becomes a
+        // workspace scope that matches no real workspace.
+        scope: MemoryScope::from_db_string(&scope)
+            .unwrap_or_else(|| MemoryScope::Workspace(PathBuf::from(scope))),
+        kind: kind.parse().unwrap_or_default(),
+        source: source.parse().unwrap_or_default(),
+        pinned: row.get::<_, i64>(5)? != 0,
+        created_at: row.get(6)?,
+        updated_at: row.get(7)?,
+        last_used_at: row.get(8)?,
+    })
+}
+
+fn query_memory(conn: &Connection, id: &str) -> Result<Option<Memory>> {
+    Ok(conn
+        .query_row(
+            &format!("SELECT {MEMORY_COLUMNS} FROM memories WHERE id = ?1"),
+            params![id],
+            memory_from_row,
+        )
+        .optional()?)
 }
 
 fn timestamp() -> String {
@@ -1437,6 +1803,145 @@ mod workspace_migration_tests {
             "{plan}"
         );
         assert!(!plan.contains("SCAN"), "{plan}");
+    }
+}
+
+#[cfg(test)]
+mod memory_migration_tests {
+    #![allow(clippy::expect_used, clippy::unwrap_used)]
+    use super::*;
+
+    fn v4_connection() -> Connection {
+        let conn = Connection::open_in_memory().expect("memory db");
+        prepare_connection(&conn, &DatabaseKey::new([0x5a; 32])).expect("key");
+        conn.execute_batch(SCHEMA_V1).expect("v1");
+        conn.execute_batch(SCHEMA_V2).expect("v2");
+        for (id, content, at) in [
+            ("a", "Prefers tabs", "2026-01-01T00:00:00.000Z"),
+            (
+                "b",
+                "[Auto-summary] Works on relay.",
+                "2026-02-01T00:00:00.000Z",
+            ),
+            (
+                "c",
+                "[Auto-summary]no space stays",
+                "2026-03-01T00:00:00.000Z",
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO memories (id, content, created_at) VALUES (?1, ?2, ?3)",
+                params![id, content, at],
+            )
+            .expect("row");
+        }
+        // The v4 schema also had the conversation workspace column.
+        conn.execute(
+            "ALTER TABLE conversations ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0",
+            [],
+        )
+        .ok();
+        conn.pragma_update(None, "user_version", 4)
+            .expect("version");
+        conn
+    }
+
+    fn columns(conn: &Connection) -> Vec<String> {
+        conn.prepare("PRAGMA table_info(memories)")
+            .expect("info")
+            .query_map([], |row| row.get::<_, String>(1))
+            .expect("rows")
+            .collect::<rusqlite::Result<_>>()
+            .expect("names")
+    }
+
+    fn check_upgraded(store: &Store) {
+        let all = store.list_memories(&MemoryFilter::all()).expect("list");
+        assert_eq!(all.len(), 3);
+        let by_id = |id: &str| store.get_memory(id).expect("get").expect("exists");
+
+        let plain = by_id("a");
+        assert_eq!(plain.content, "Prefers tabs");
+        assert_eq!(plain.scope, MemoryScope::Global);
+        assert_eq!(plain.kind, MemoryKind::Note);
+        assert_eq!(plain.source, MemorySource::User);
+        assert!(!plain.pinned);
+        assert_eq!(plain.updated_at, plain.created_at);
+        assert_eq!(plain.updated_at, "2026-01-01T00:00:00.000Z");
+        assert_eq!(plain.last_used_at, None);
+
+        let summary = by_id("b");
+        assert_eq!(summary.content, "Works on relay.");
+        assert_eq!(summary.source, MemorySource::Reflection);
+        assert_eq!(summary.kind, MemoryKind::Note);
+        assert_eq!(summary.scope, MemoryScope::Global);
+
+        // Only the exact legacy prefix (with its space) is treated as a summary.
+        let odd = by_id("c");
+        assert_eq!(odd.content, "[Auto-summary]no space stays");
+        assert_eq!(odd.source, MemorySource::User);
+    }
+
+    #[test]
+    fn upgrades_a_v4_database_with_mixed_rows() {
+        let store =
+            Store::from_connection(v4_connection(), PathBuf::from(":memory:")).expect("upgrade");
+        check_upgraded(&store);
+        let conn = store.conn().expect("conn");
+        let version: i32 = conn
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, SCHEMA_VERSION);
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'memories_scope'",
+                [],
+                |row| row.get(0),
+            )
+            .expect("index");
+        assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn rerunning_the_migration_changes_nothing() {
+        let mut conn = v4_connection();
+        migrate(&mut conn).expect("first");
+        let before = columns(&conn);
+        // Force the migration to run again against the upgraded schema.
+        conn.pragma_update(None, "user_version", 4).expect("rewind");
+        migrate(&mut conn).expect("second");
+        assert_eq!(columns(&conn), before);
+        let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("open");
+        check_upgraded(&store);
+    }
+
+    #[test]
+    fn half_applied_upgrade_is_completed() {
+        let conn = v4_connection();
+        conn.execute(
+            "ALTER TABLE memories ADD COLUMN scope TEXT NOT NULL DEFAULT 'global'",
+            [],
+        )
+        .expect("pre-add");
+        let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("upgrade");
+        check_upgraded(&store);
+    }
+
+    #[test]
+    fn fresh_database_has_the_memory_columns() {
+        let store = Store::open_in_memory(&DatabaseKey::new([0x5a; 32])).expect("store");
+        let conn = store.conn().expect("conn");
+        let names = columns(&conn);
+        for name in [
+            "scope",
+            "kind",
+            "source",
+            "pinned",
+            "updated_at",
+            "last_used_at",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name}");
+        }
     }
 }
 

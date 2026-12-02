@@ -111,7 +111,7 @@ pub struct SettingsView {
     preset_description: Entity<InputState>,
     preset_instructions: Entity<TextareaState>,
     stats: StoreStats,
-    memories: Vec<(String, String)>,
+    memories: Vec<relay_core::Memory>,
     memory_input: Entity<InputState>,
     scroll: gpui_kit::ScrollHandle,
 }
@@ -219,7 +219,9 @@ impl SettingsView {
         let preset_description = text_input(window, cx, "One-line description", "");
         let preset_instructions = textarea(window, cx, "Instructions for this personality…", "");
         let memory_input = text_input(window, cx, "Remember something across sessions…", "");
-        let memories = store.list_memories().unwrap_or_default();
+        let memories = store
+            .list_memories(&relay_store::MemoryFilter::all())
+            .unwrap_or_default();
         let presets = store
             .presets()
             .unwrap_or_else(|_| relay_core::builtin_presets());
@@ -1267,7 +1269,9 @@ impl SettingsView {
                                     if text.is_empty() {
                                         return;
                                     }
-                                    if let Err(e) = this.store.add_memory(&text) {
+                                    if let Err(e) =
+                                        this.store.add_memory(relay_store::NewMemory::new(text))
+                                    {
                                         window.push_notification(
                                             Notification::error(format!("{e}")),
                                             cx,
@@ -1276,24 +1280,43 @@ impl SettingsView {
                                     }
                                     this.memory_input
                                         .update(cx, |s, cx| s.set_value("", window, cx));
-                                    this.memories = this.store.list_memories().unwrap_or_default();
+                                    this.memories = this
+                                        .store
+                                        .list_memories(&relay_store::MemoryFilter::all())
+                                        .unwrap_or_default();
                                     window.push_notification("Memory saved", cx);
                                     cx.notify();
                                 }),
                             )),
                     )
-                    .children(self.memories.iter().map(|(id, content)| {
-                        let id = id.clone();
+                    .children(self.memories.iter().map(|memory| {
+                        let id = memory.id.clone();
+                        let content = memory.content.clone();
+                        let tag = SharedString::from(format!(
+                            "{} · {}{}",
+                            memory.kind,
+                            match memory.scope {
+                                relay_core::MemoryScope::Global => "global",
+                                relay_core::MemoryScope::Workspace(_) => "workspace",
+                            },
+                            if memory.pinned { " · pinned" } else { "" }
+                        ));
                         h_flex()
                             .w_full()
                             .justify_between()
                             .items_center()
                             .py_1()
                             .child(
-                                div()
-                                    .text_sm()
+                                v_flex()
                                     .flex_1()
-                                    .child(SharedString::from(content.clone())),
+                                    .gap_0p5()
+                                    .child(div().text_sm().child(SharedString::from(content)))
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(theme.muted_foreground)
+                                            .child(tag),
+                                    ),
                             )
                             .child(
                                 Button::new(SharedString::from(format!("del-mem-{id}")))
@@ -1302,8 +1325,10 @@ impl SettingsView {
                                     .icon(Icon::new(IconName::Trash))
                                     .on_click(cx.listener(move |this, _, _window, cx| {
                                         let _ = this.store.delete_memory(&id);
-                                        this.memories =
-                                            this.store.list_memories().unwrap_or_default();
+                                        this.memories = this
+                                            .store
+                                            .list_memories(&relay_store::MemoryFilter::all())
+                                            .unwrap_or_default();
                                         cx.notify();
                                     })),
                             )

@@ -11,7 +11,7 @@ use relay_core::{
 };
 use relay_engine::turn::attachments;
 use relay_engine::turn::{self, TurnAccumulator, TurnOutcome, TurnUpdate};
-use relay_engine::{agent, bundled, keys, mcp, streaming};
+use relay_engine::{agent, bundled, keys, mcp, memory, streaming};
 use relay_store::Store;
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -412,7 +412,7 @@ impl Daemon {
             "models.ensure" => self.models_ensure(request.params.clone()).await,
             "tools.list" => self.tools_list(),
             "presets.list" => self.presets_list(),
-            "memory.list" => self.memory_list(),
+            "memory.list" => self.memory_list(request.params.clone()),
             "memory.add" => self.memory_add(request.params.clone()),
             "memory.delete" => self.memory_delete(request.params.clone()),
             "chat.start" => self.chat_start(request.params.clone()).await,
@@ -790,12 +790,29 @@ impl Daemon {
 
     // MARK: Memory
 
-    fn memory_list(&self) -> Result<Value, RpcError> {
-        let memories = self.store.list_memories().map_err(map_store)?;
-        let items: Vec<Value> = memories
-            .into_iter()
-            .map(|(id, content)| json!({"id": id, "content": content}))
-            .collect();
+    fn memory_list(&self, params: Option<Value>) -> Result<Value, RpcError> {
+        #[derive(Deserialize, Default)]
+        #[serde(default)]
+        struct Params {
+            /// `global` or `workspace:<absolute path>`; every scope when absent.
+            scope: Option<String>,
+            /// With a workspace `scope`, also return global memories.
+            include_global: bool,
+            /// Case-insensitive text the content must contain.
+            query: Option<String>,
+        }
+        let params: Params = parse_params(params)?;
+        let filter = relay_store::MemoryFilter {
+            scope: params
+                .scope
+                .as_deref()
+                .map(parse_memory_scope)
+                .transpose()?,
+            include_global: params.include_global,
+            query: params.query,
+        };
+        let memories = self.store.list_memories(&filter).map_err(map_store)?;
+        let items: Vec<Value> = memories.iter().map(memory_json).collect();
         Ok(json!({"memories": items}))
     }
 
@@ -803,16 +820,34 @@ impl Daemon {
         #[derive(Deserialize)]
         struct Params {
             content: String,
+            /// `global` (the default) or `workspace:<absolute path>`.
+            #[serde(default)]
+            scope: Option<String>,
+            #[serde(default)]
+            kind: Option<String>,
+            #[serde(default)]
+            pinned: bool,
         }
         let params: Params = parse_params(params)?;
-        if params.content.trim().is_empty() {
-            return Err(RpcError::invalid_params("content must not be empty"));
-        }
-        let id = self
+        let scope = match params.scope.as_deref() {
+            Some(scope) => parse_memory_scope(scope)?,
+            None => relay_core::MemoryScope::Global,
+        };
+        let kind = match params.kind.as_deref() {
+            Some(kind) => kind.parse().map_err(RpcError::invalid_params)?,
+            None => relay_core::MemoryKind::Note,
+        };
+        let memory = self
             .store
-            .add_memory(params.content.trim())
+            .add_memory(relay_store::NewMemory {
+                content: params.content,
+                scope,
+                kind,
+                source: relay_core::MemorySource::User,
+                pinned: params.pinned,
+            })
             .map_err(map_store)?;
-        Ok(json!({"id": id}))
+        Ok(memory_json(&memory))
     }
 
     fn memory_delete(&self, params: Option<Value>) -> Result<Value, RpcError> {
@@ -1055,7 +1090,7 @@ impl Daemon {
             .map_err(map_store)?;
         let messages = self.store.messages(&conversation.id).map_err(map_store)?;
         let presets = self.store.presets().map_err(map_store)?;
-        let memories = self.store.list_memories().map_err(map_store)?;
+        let memories = memory::prompt_memories(&self.store, workspace.as_ref());
         let request = agent::prepare_request_in(
             settings,
             model,
@@ -1065,6 +1100,7 @@ impl Daemon {
             workspace.as_ref(),
             relay_core::FrontEnd::Daemon,
         );
+        memory::touch_injected(&self.store, &memories);
         let started = streaming::start(
             &self.runtime,
             request,
@@ -1484,11 +1520,42 @@ fn default_true() -> bool {
 }
 
 fn map_store(error: relay_store::StoreError) -> RpcError {
-    if matches!(&error, relay_store::StoreError::NotFound(_)) {
-        RpcError::not_found(error.to_string())
-    } else {
-        RpcError::new(-32010, error.to_string())
+    match &error {
+        relay_store::StoreError::NotFound(_) | relay_store::StoreError::MemoryNotFound(_) => {
+            RpcError::not_found(error.to_string())
+        }
+        relay_store::StoreError::InvalidMemory(_) => RpcError::invalid_params(error.to_string()),
+        _ => RpcError::new(-32010, error.to_string()),
     }
+}
+
+/// A memory scope parameter: `global`, or `workspace:<absolute path>`.
+fn parse_memory_scope(text: &str) -> Result<relay_core::MemoryScope, RpcError> {
+    let scope = relay_core::MemoryScope::from_db_string(text.trim()).ok_or_else(|| {
+        RpcError::invalid_params("scope must be \"global\" or \"workspace:<absolute path>\"")
+    })?;
+    match scope {
+        relay_core::MemoryScope::Workspace(path) if !path.is_absolute() => Err(
+            RpcError::invalid_params("a workspace scope needs an absolute path"),
+        ),
+        relay_core::MemoryScope::Workspace(path) => Ok(relay_core::MemoryScope::workspace(path)),
+        global => Ok(global),
+    }
+}
+
+/// A memory as the protocol shows it.
+fn memory_json(memory: &relay_core::Memory) -> Value {
+    json!({
+        "id": memory.id,
+        "content": memory.content,
+        "scope": memory.scope.to_db_string(),
+        "kind": memory.kind.as_str(),
+        "source": memory.source.as_str(),
+        "pinned": memory.pinned,
+        "created_at": memory.created_at,
+        "updated_at": memory.updated_at,
+        "last_used_at": memory.last_used_at,
+    })
 }
 
 fn generate_token() -> String {

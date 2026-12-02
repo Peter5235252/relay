@@ -13,7 +13,7 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use crate::{AgentMode, ShellFlavor, ToolApproval, ToolSpec, shell_flavor};
+use crate::{AgentMode, Memory, ShellFlavor, ToolApproval, ToolSpec, shell_flavor};
 
 /// Most MCP tools listed by name in the prompt; the rest are summarized.
 const MAX_MCP_TOOLS_LISTED: usize = 20;
@@ -99,8 +99,9 @@ pub struct PromptContext {
     pub tools: Vec<PromptTool>,
     /// Project instruction files, already loaded and labeled by source.
     pub project_instructions: Option<String>,
-    /// Remembered facts from earlier sessions.
-    pub memories: Vec<String>,
+    /// Memories from earlier sessions, already selected and ranked for this
+    /// prompt (see `Store::memories_for_prompt`).
+    pub memories: Vec<Memory>,
     /// Style text of the active personality preset.
     pub preset_style: Option<String>,
     /// The user's custom standing instructions.
@@ -436,20 +437,27 @@ fn mode(out: &mut String, ctx: &PromptContext) {
 }
 
 fn memory(out: &mut String, ctx: &PromptContext) {
-    let memories: Vec<&str> = ctx
+    let memories: Vec<(&Memory, &str)> = ctx
         .memories
         .iter()
-        .map(|memory| memory.trim())
-        .filter(|memory| !memory.is_empty())
+        .map(|memory| (memory, memory.content.trim()))
+        .filter(|(_, content)| !content.is_empty())
         .collect();
     if memories.is_empty() {
         return;
     }
     out.push_str(
-        "\n## Memory\nThings Relay remembers from earlier sessions; they may be outdated, so confirm before relying on them.\n",
+        "\n## Memory\nThese are memories from earlier sessions. They may be outdated or wrong, so confirm before relying on them; the user's current request always wins over them.\n",
     );
-    for memory in memories {
-        let _ = writeln!(out, "- {memory}");
+    for (memory, content) in memories {
+        let pinned = if memory.pinned { ", pinned" } else { "" };
+        let content = content.replace('\n', "\n  ");
+        let _ = writeln!(
+            out,
+            "- [{}, {}{pinned}] {content}",
+            memory.kind.as_str(),
+            memory.scope.label()
+        );
     }
 }
 
@@ -526,7 +534,7 @@ mod tests {
     fn user_text_is_labeled_and_memory_is_separate() {
         let mut ctx = base(AgentMode::Build);
         ctx.custom_instructions = "Answer in Hungarian.".to_owned();
-        ctx.memories = vec!["likes tea".to_owned()];
+        ctx.memories = vec![Memory::new("1", "likes tea")];
         let prompt = build_system_prompt(&ctx);
         let custom = prompt.find("Answer in Hungarian.").unwrap();
         let memory = prompt.find("likes tea").unwrap();

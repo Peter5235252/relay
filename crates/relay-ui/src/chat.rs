@@ -1736,8 +1736,8 @@ impl RelayApp {
     /// now would send, with a Copy button.
     fn view_system_prompt(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let model = self.current_model();
-        let memories = self.store.list_memories().unwrap_or_default();
         let workspace = relay_core::Workspace::new(&self.workspace_folder).ok();
+        let memories = relay_engine::memory::prompt_memories(&self.store, workspace.as_ref());
         let text = relay_engine::agent::system_prompt_text(
             &self.settings,
             &model,

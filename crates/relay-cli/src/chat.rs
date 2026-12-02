@@ -924,6 +924,19 @@ fn tool_result_line(name: &str, output: &str, is_error: bool) -> String {
     )
 }
 
+/// The memories this turn's prompt carries. An ephemeral (`--no-save`) run
+/// neither reads nor writes memory, so it gets none.
+fn injected_memories(
+    ctx: &CliContext,
+    session: &ChatSession,
+    workspace: Option<&relay_core::Workspace>,
+) -> Vec<relay_core::Memory> {
+    if session.ephemeral {
+        return Vec::new();
+    }
+    memory::prompt_memories(&ctx.store, workspace)
+}
+
 async fn stream_assistant(
     ctx: &mut CliContext,
     session: &mut ChatSession,
@@ -934,13 +947,10 @@ async fn stream_assistant(
         return Err("No active conversation.".to_owned());
     }
     let presets = ctx.store.presets().map_err(|error| error.to_string())?;
-    let memories = ctx
-        .store
-        .list_memories()
-        .map_err(|error| error.to_string())?;
     // Held in the context (from `--workspace`, the startup directory, or
     // `/workspace`), not re-read from the process directory each turn.
     let workspace = ctx.workspace.clone();
+    let memories = injected_memories(ctx, session, workspace.as_ref());
     let request = agent::prepare_request_in(
         ctx.settings(),
         model,
@@ -950,6 +960,7 @@ async fn stream_assistant(
         workspace.as_ref(),
         relay_core::FrontEnd::Cli,
     );
+    memory::touch_injected(&ctx.store, &memories);
     let started = streaming::start(
         &ctx.runtime,
         request,
@@ -1874,50 +1885,49 @@ async fn run_slash(
                 "" | "list" => {
                     let memories = ctx
                         .store
-                        .list_memories()
+                        .list_memories(&commands::default_memory_filter(ctx.workspace.as_ref()))
                         .map_err(|error| error.to_string())?;
                     if memories.is_empty() {
                         println!("No cross-session memories yet.");
                     } else {
-                        for (id, content) in memories {
-                            println!("[{}] {}", output::short_id(&id), content);
+                        for memory in &memories {
+                            println!("{}", commands::memory_line(memory));
                         }
                     }
                 }
                 "add" | "remember" => {
-                    if argument.is_empty() {
-                        return Err("Usage: /memory add <text>".to_owned());
-                    }
-                    let id = ctx
+                    let add = parse_memory_add(argument)?;
+                    let scope = if add.workspace {
+                        let workspace = ctx
+                            .workspace
+                            .as_ref()
+                            .ok_or_else(|| "No workspace to scope this memory to.".to_owned())?;
+                        relay_core::MemoryScope::workspace(workspace.root())
+                    } else {
+                        relay_core::MemoryScope::Global
+                    };
+                    let memory = ctx
                         .store
-                        .add_memory(argument)
+                        .add_memory(relay_store::NewMemory {
+                            content: add.text,
+                            scope,
+                            kind: add.kind,
+                            source: relay_core::MemorySource::User,
+                            pinned: add.pin,
+                        })
                         .map_err(|error| error.to_string())?;
-                    println!("Remembered [{}].", output::short_id(&id));
+                    println!("Remembered [{}].", output::short_id(&memory.id));
                 }
                 "delete" | "forget" => {
                     if argument.is_empty() {
                         return Err("Usage: /memory delete <id>".to_owned());
                     }
-                    let memories = ctx
-                        .store
-                        .list_memories()
-                        .map_err(|error| error.to_string())?;
-                    let matches: Vec<_> = memories
-                        .into_iter()
-                        .filter(|(id, _)| id.starts_with(argument))
-                        .collect();
-                    if matches.len() != 1 {
-                        return Err("Use a unique memory id prefix.".to_owned());
-                    }
-                    let (id, _) = matches
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| "No match.".to_owned())?;
+                    let memory = commands::find_memory(&ctx.store, argument)?;
                     if !output::confirm("Forget this memory?", false) {
                         return Err(output::cancelled());
                     }
                     ctx.store
-                        .delete_memory(&id)
+                        .delete_memory(&memory.id)
                         .map_err(|error| error.to_string())?;
                     println!("Memory forgotten.");
                 }
@@ -1930,10 +1940,11 @@ async fn run_slash(
         "prompt" => {
             let model = agent::resolve_model(&session.model_slug);
             let presets = ctx.store.presets().map_err(|error| error.to_string())?;
-            let memories = ctx
-                .store
-                .list_memories()
-                .map_err(|error| error.to_string())?;
+            let memories = if session.ephemeral {
+                Vec::new()
+            } else {
+                memory::prompt_memories(&ctx.store, ctx.workspace.as_ref())
+            };
             println!(
                 "{}",
                 agent::system_prompt_text(
@@ -2372,6 +2383,53 @@ fn apply_bundled_settings(
     .map_err(String::from)
 }
 
+/// Arguments of `/memory add`: optional leading flags, then the text.
+struct MemoryAdd {
+    text: String,
+    workspace: bool,
+    pin: bool,
+    kind: relay_core::MemoryKind,
+}
+
+const MEMORY_ADD_USAGE: &str =
+    "Usage: /memory add [--workspace] [--pin] [--kind preference|fact|project|note] <text>";
+
+fn parse_memory_add(argument: &str) -> Result<MemoryAdd, String> {
+    let mut add = MemoryAdd {
+        text: String::new(),
+        workspace: false,
+        pin: false,
+        kind: relay_core::MemoryKind::default(),
+    };
+    let mut rest = argument.trim();
+    loop {
+        let (word, tail) = match rest.split_once(char::is_whitespace) {
+            Some((word, tail)) => (word, tail.trim_start()),
+            None => (rest, ""),
+        };
+        match word {
+            "--workspace" | "-w" => add.workspace = true,
+            "--pin" => add.pin = true,
+            "--kind" => {
+                let (kind, tail) = match tail.split_once(char::is_whitespace) {
+                    Some((kind, tail)) => (kind, tail.trim_start()),
+                    None => (tail, ""),
+                };
+                add.kind = kind.parse().map_err(|_| MEMORY_ADD_USAGE.to_owned())?;
+                rest = tail;
+                continue;
+            }
+            _ => break,
+        }
+        rest = tail;
+    }
+    if rest.is_empty() {
+        return Err(MEMORY_ADD_USAGE.to_owned());
+    }
+    add.text = rest.to_owned();
+    Ok(add)
+}
+
 // MARK: Memory summaries
 
 /// Run a cross-session summary now or only when one is due.
@@ -2683,6 +2741,44 @@ mod save_and_exit_tests {
         assert!(session.conversation_id.is_none());
         assert!(ctx.store.list_conversations().expect("list").is_empty());
         assert_eq!(ctx.store.stats().expect("stats").messages, 0);
+    }
+
+    #[test]
+    fn no_save_neither_reads_nor_touches_memory() {
+        let (ctx, _runtime) = test_context();
+        let memory = ctx
+            .store
+            .add_memory(relay_store::NewMemory::new("likes tea"))
+            .expect("add");
+
+        let ephemeral = ephemeral_session(&ctx, true);
+        let none = injected_memories(&ctx, &ephemeral, None);
+        assert!(none.is_empty());
+        memory::touch_injected(&ctx.store, &none);
+        let stored = ctx.store.get_memory(&memory.id).expect("get").expect("row");
+        assert_eq!(stored.last_used_at, None);
+
+        let saved = ephemeral_session(&ctx, false);
+        let some = injected_memories(&ctx, &saved, None);
+        assert_eq!(some.len(), 1);
+        memory::touch_injected(&ctx.store, &some);
+        let stored = ctx.store.get_memory(&memory.id).expect("get").expect("row");
+        assert!(stored.last_used_at.is_some());
+    }
+
+    #[test]
+    fn memory_add_arguments_parse_flags_then_text() {
+        let add = parse_memory_add("likes tea").expect("plain");
+        assert_eq!(add.text, "likes tea");
+        assert!(!add.workspace && !add.pin);
+        assert_eq!(add.kind, relay_core::MemoryKind::Note);
+        let add = parse_memory_add("--pin -w --kind fact  lives in Budapest").expect("flags");
+        assert_eq!(add.text, "lives in Budapest");
+        assert!(add.workspace && add.pin);
+        assert_eq!(add.kind, relay_core::MemoryKind::Fact);
+        assert!(parse_memory_add("").is_err());
+        assert!(parse_memory_add("--pin").is_err());
+        assert!(parse_memory_add("--kind bogus text").is_err());
     }
 
     #[test]

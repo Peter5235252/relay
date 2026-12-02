@@ -157,9 +157,28 @@ async fn run() -> Result<(), String> {
                 print_value(&value, json_output);
             }
             "add" => {
-                let content = rest[1..].join(" ");
+                let mut params = serde_json::Map::new();
+                let mut words = rest[1..].iter().peekable();
+                while let Some(word) = words.peek() {
+                    match word.as_str() {
+                        "--pin" => {
+                            params.insert("pinned".to_owned(), json!(true));
+                            words.next();
+                        }
+                        "--kind" => {
+                            words.next();
+                            let kind = words.next().ok_or_else(|| {
+                                "usage: memory add --kind <kind> <text>".to_owned()
+                            })?;
+                            params.insert("kind".to_owned(), json!(kind));
+                        }
+                        _ => break,
+                    }
+                }
+                let content = words.cloned().collect::<Vec<_>>().join(" ");
+                params.insert("content".to_owned(), json!(content));
                 let value = client
-                    .call("memory.add", json!({"content": content}))
+                    .call("memory.add", serde_json::Value::Object(params))
                     .await?;
                 print_value(&value, json_output);
             }
@@ -389,7 +408,7 @@ Commands:
   presets                List personality presets
   settings [update JSON] Read settings, or merge a JSON object into them
   conversations [list|search <query>|show <id>]
-  memory [list|add <text>|delete <id>]
+  memory [list|add [--pin] [--kind K] <text>|delete <id>]
   send [PROMPT]          Send a prompt and stream the answer (stdin if omitted)
   approve <ID> [--deny]  Answer a pending tool approval
   shutdown               Stop the daemon"

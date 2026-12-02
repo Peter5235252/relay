@@ -18,6 +18,12 @@ pub enum StoreError {
     /// A requested conversation does not exist.
     #[error("conversation not found: {0}")]
     NotFound(String),
+    /// A requested memory does not exist.
+    #[error("memory not found: {0}")]
+    MemoryNotFound(String),
+    /// A memory was empty, too long, or otherwise unusable.
+    #[error("{0}")]
+    InvalidMemory(String),
     /// Built-in presets cannot be edited or deleted.
     #[error("built-in presets cannot be modified: {0}")]
     BuiltinPreset(String),
