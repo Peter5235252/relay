@@ -122,23 +122,19 @@ pub fn build_system_prompt(ctx: &PromptContext) -> String {
     let mut out = String::with_capacity(6 * 1024);
     identity(&mut out, ctx);
     how_to_work(&mut out, ctx);
-    if ctx.is_delegate() {
-        out.push_str(
-            "\n## Tools\nYou have no tools. Work only from the task text and return the result directly; do not ask follow-up questions or pretend to run commands, read files or browse.\n",
-        );
-    } else {
-        tools(&mut out, ctx);
-        safety(&mut out, ctx);
-        project(&mut out, ctx);
+    tools(&mut out, ctx);
+    safety(&mut out, ctx);
+    project(&mut out, ctx);
+    if !ctx.is_delegate() {
         user_sections(&mut out, ctx);
     }
     environment(&mut out, ctx);
+    mode(&mut out, ctx);
     if !ctx.is_delegate() {
-        mode(&mut out, ctx);
         memory(&mut out, ctx);
-        if ctx.is_local {
-            local_rules(&mut out, ctx);
-        }
+    }
+    if ctx.is_local {
+        local_rules(&mut out, ctx);
     }
     out.truncate(out.trim_end().len());
     out
@@ -148,7 +144,7 @@ fn identity(out: &mut String, ctx: &PromptContext) {
     out.push_str("# Identity\n");
     match ctx.front_end {
         FrontEnd::Delegate => out.push_str(
-            "You are a sub-agent of Relay's agent. Relay is a local-first agentic work client with a desktop app, a CLI and a daemon. Another agent delegated one self-contained subtask to you.\n",
+            "You are a sub-agent working for Relay's main agent. Relay is a local-first agentic work client with a desktop app, a CLI and a daemon. The main agent delegated one self-contained task to you. You see no conversation: the task is entirely in the user message. You cannot delegate to other agents.\n",
         ),
         front_end => {
             let place = match front_end {
@@ -166,16 +162,22 @@ fn identity(out: &mut String, ctx: &PromptContext) {
 
 fn how_to_work(out: &mut String, ctx: &PromptContext) {
     out.push_str("\n## How to work\n");
+    let blocked = if ctx.is_delegate() {
+        "Choose sensibly when something is unclear and say what you chose."
+    } else {
+        "Ask the user when you are blocked or a wrong guess would be costly; otherwise choose sensibly and say what you chose."
+    };
+    let _ = write!(
+        out,
+        "Be accurate, direct and useful. Act with tools instead of describing what you would do: inspect before changing, then verify (re-read the file, run the tests) before you claim success. Report results honestly, including errors, empty or unexpected tool output and anything left unfinished. {} Prefer the smallest change that solves the problem.\n\
+         Call tools only through the real tool-calling mechanism. Never write or narrate fake tool calls (such as `[tool ...]`) in text, and never state that an action succeeded unless a tool result confirms it.\n",
+        blocked
+    );
     if ctx.is_delegate() {
         out.push_str(
-            "Be accurate, direct and concise. Say plainly what you could not determine instead of guessing. Return only the result the caller needs.\n",
+            "You cannot ask the user or the main agent questions. Finish with a concise, complete report of what you did and found, including file paths, facts and anything unfinished. That report is all the main agent sees; it does not see your tool calls.\n",
         );
-        return;
     }
-    out.push_str(
-        "Be accurate, direct and useful. Act with tools instead of describing what you would do: inspect before changing, then verify (re-read the file, run the tests) before you claim success. Report results honestly, including errors, empty or unexpected tool output and anything left unfinished. Ask the user when you are blocked or a wrong guess would be costly; otherwise choose sensibly and say what you chose. Prefer the smallest change that solves the problem.\n\
-         Call tools only through the real tool-calling mechanism. Never write or narrate fake tool calls (such as `[tool ...]`) in text, and never state that an action succeeded unless a tool result confirms it.\n",
-    );
 }
 
 fn tools(out: &mut String, ctx: &PromptContext) {
@@ -236,7 +238,7 @@ fn tools(out: &mut String, ctx: &PromptContext) {
     }
     if ctx.has_tool("delegate") {
         out.push_str(
-            "Delegation: `delegate` hands one self-contained subtask to another configured model. It has no tools and sees no conversation, so put everything it needs in the prompt, and report its answer faithfully.\n",
+            "Delegation: `delegate` hands one self-contained task to a sub-agent on another configured model. It has the same tools as you except `delegate`, runs in the same mode and workspace, and its tool calls still need the user's approval under the same policy. It sees no conversation, so give it a self-contained task; its final report is all you get back, so relay it faithfully.\n",
         );
     }
     let mcp: Vec<&PromptTool> = ctx
@@ -285,8 +287,14 @@ fn safety(out: &mut String, ctx: &PromptContext) {
         ToolApproval::NonDestructive => "Approval policy: read-only and clearly non-destructive actions inside the workspace run automatically; writes, edits, other commands and `fetch_url` wait for the user's approval. ",
         ToolApproval::All => "Approval policy: everything is auto-approved, so nothing will stop a mistake. Be extra careful with destructive or irreversible actions and prefer the smallest change. ",
     });
-    out.push_str(
-        "Paths outside the workspace and non-trivial commands ask the user (unless everything is auto-approved). If a call is declined, do not retry it unchanged; adapt or ask. Never request, print or store API keys or other secrets. ",
+    let _ = write!(
+        out,
+        "Paths outside the workspace and non-trivial commands ask the user (unless everything is auto-approved). If a call is declined, do not retry it unchanged; {}. Never request, print or store API keys or other secrets. ",
+        if ctx.is_delegate() {
+            "adapt, or note it in your report"
+        } else {
+            "adapt or ask"
+        }
     );
     out.push_str(elevation_guidance(&ctx.os));
     out.push('\n');
@@ -359,29 +367,27 @@ fn shell_guidance(os: &str, shell: &str) -> &'static str {
 fn environment(out: &mut String, ctx: &PromptContext) {
     out.push_str("\n## Environment\n");
     let _ = writeln!(out, "- Front end: {}", ctx.front_end.label());
-    if !ctx.is_delegate() {
-        let _ = writeln!(
-            out,
-            "- OS: {}; shell: {} ({})",
-            ctx.os,
-            ctx.shell,
-            shell_guidance(&ctx.os, &ctx.shell)
-        );
-        if let Some(home) = &ctx.home_dir {
-            let _ = writeln!(out, "- Home directory: {}", home.display());
+    let _ = writeln!(
+        out,
+        "- OS: {}; shell: {} ({})",
+        ctx.os,
+        ctx.shell,
+        shell_guidance(&ctx.os, &ctx.shell)
+    );
+    if let Some(home) = &ctx.home_dir {
+        let _ = writeln!(out, "- Home directory: {}", home.display());
+    }
+    match &ctx.workspace_root {
+        Some(root) => {
+            let _ = writeln!(
+                out,
+                "- Workspace root: {} (relative paths and commands resolve here)",
+                root.display()
+            );
         }
-        match &ctx.workspace_root {
-            Some(root) => {
-                let _ = writeln!(
-                    out,
-                    "- Workspace root: {} (relative paths and commands resolve here)",
-                    root.display()
-                );
-            }
-            None => out.push_str(
-                "- No workspace: relative paths resolve against the process working directory.\n",
-            ),
-        }
+        None => out.push_str(
+            "- No workspace: relative paths resolve against the process working directory.\n",
+        ),
     }
     let _ = writeln!(out, "- Date and time: {} {}", ctx.local_time, ctx.timezone);
     let _ = writeln!(
@@ -409,13 +415,19 @@ fn mode(out: &mut String, ctx: &PromptContext) {
                     if missing.len() == 1 { "is" } else { "are" }
                 );
             }
-            out.push_str(
-                "Inspect, research and plan: describe the exact changes you would make. If doing the work requires them, tell the user they can switch to Build mode",
-            );
-            if ctx.front_end == FrontEnd::Cli {
-                out.push_str(" (`/build`)");
+            if ctx.is_delegate() {
+                out.push_str(
+                    "Inspect, research and plan: describe the exact changes you would make. If doing the work requires them, say so in your report.\n",
+                );
+            } else {
+                out.push_str(
+                    "Inspect, research and plan: describe the exact changes you would make. If doing the work requires them, tell the user they can switch to Build mode",
+                );
+                if ctx.front_end == FrontEnd::Cli {
+                    out.push_str(" (`/build`)");
+                }
+                out.push_str(".\n");
             }
-            out.push_str(".\n");
         }
         AgentMode::Build => out.push_str(
             "Current mode: Build. Writes and commands are available, subject to the approval policy above.\n",

@@ -176,14 +176,34 @@ pub fn system_prompt_text(
     ))
 }
 
-/// Prompt context for a `delegate` sub-agent: no tools, no user text, no
-/// workspace; only the environment it needs to answer well.
-pub fn delegate_prompt_context(model: &ModelSelection, host: HostInfo) -> PromptContext {
+/// Tools a `delegate` sub-agent is offered: the same set as its parent in
+/// `mode` (built-ins plus MCP tools) minus `delegate`, since sub-agents do not
+/// nest.
+pub fn subagent_tools(mode: relay_core::AgentMode) -> Vec<ToolSpec> {
+    let mut specs = tool_specs(mode);
+    specs.retain(|spec| spec.name != "delegate");
+    specs.extend(mcp::global_tools());
+    specs
+}
+
+/// Prompt context for a `delegate` sub-agent: the parent's mode, approval
+/// policy and workspace, the tools it is offered and the workspace's project
+/// instructions, but no user text, style or memories (it sees no
+/// conversation).
+pub fn delegate_prompt_context(
+    model: &ModelSelection,
+    mode: relay_core::AgentMode,
+    approval: relay_core::ToolApproval,
+    workspace: Option<&relay_core::Workspace>,
+    tools: &[ToolSpec],
+    project_instructions: Option<String>,
+    host: HostInfo,
+) -> PromptContext {
     PromptContext {
         front_end: FrontEnd::Delegate,
-        mode: relay_core::AgentMode::Plan,
-        approval: relay_core::ToolApproval::None,
-        workspace_root: None,
+        mode,
+        approval,
+        workspace_root: workspace.map(|ws| ws.root().to_path_buf()),
         home_dir: host.home_dir,
         os: host.os,
         shell: host.shell,
@@ -193,8 +213,8 @@ pub fn delegate_prompt_context(model: &ModelSelection, host: HostInfo) -> Prompt
         model_name: model.name.clone(),
         provider: model.provider.label().to_owned(),
         is_local: model.is_local(),
-        tools: Vec::new(),
-        project_instructions: None,
+        tools: tools.iter().map(PromptTool::from_spec).collect(),
+        project_instructions,
         memories: Vec::new(),
         preset_style: None,
         custom_instructions: String::new(),
@@ -202,8 +222,24 @@ pub fn delegate_prompt_context(model: &ModelSelection, host: HostInfo) -> Prompt
 }
 
 /// The system prompt for a `delegate` sub-agent running `model`.
-pub fn delegate_system_prompt(model: &ModelSelection) -> String {
-    build_system_prompt(&delegate_prompt_context(model, HostInfo::detect()))
+pub fn delegate_system_prompt(
+    model: &ModelSelection,
+    mode: relay_core::AgentMode,
+    approval: relay_core::ToolApproval,
+    workspace: Option<&relay_core::Workspace>,
+    tools: &[ToolSpec],
+    project_instructions: Option<String>,
+    host: HostInfo,
+) -> String {
+    build_system_prompt(&delegate_prompt_context(
+        model,
+        mode,
+        approval,
+        workspace,
+        tools,
+        project_instructions,
+        host,
+    ))
 }
 
 /// Build the complete provider request for one turn.

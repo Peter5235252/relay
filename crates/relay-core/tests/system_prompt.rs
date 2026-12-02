@@ -125,12 +125,21 @@ fn project_instructions_and_approval_policies() {
 #[test]
 fn delegate_prompt() {
     let mut ctx = context(FrontEnd::Delegate, AgentMode::Plan);
-    ctx.tools.clear();
-    ctx.workspace_root = None;
+    ctx.tools.retain(|tool| tool.name != "delegate");
+    ctx.project_instructions = Some("### /home/user/project/AGENTS.md\nDo not commit.".to_owned());
     let prompt = build_system_prompt(&ctx);
-    assert!(prompt.contains("You have no tools."));
-    assert!(prompt.contains("sub-agent"));
-    assert!(!prompt.contains("## Safety"));
+    assert!(prompt.contains("## Project instructions") && prompt.contains("Do not commit."));
+    assert!(prompt.contains("adapt, or note it in your report"));
+    assert!(!prompt.contains("adapt or ask"));
+    assert!(!prompt.contains("You have no tools."));
+    assert!(prompt.contains("sub-agent working for Relay's main agent"));
+    assert!(prompt.contains("cannot delegate"));
+    assert!(prompt.contains("## Tools") && prompt.contains("`read_file`"));
+    assert!(prompt.contains("## Safety and approvals"));
+    assert!(prompt.contains("- Workspace root:"));
+    assert!(prompt.contains("Current mode: Plan (read-only)"));
+    assert!(!prompt.contains("Delegation:"));
+    assert!(!prompt.contains("switch to Build mode"));
     check("delegate", &prompt);
 }
 

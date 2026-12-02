@@ -285,12 +285,19 @@ async fn run() -> Result<(), String> {
                             {
                                 eprintln!("\n[approval] proposed change:\n{preview}");
                             }
+                            let requester = event
+                                .params
+                                .get("agent")
+                                .and_then(Value::as_str)
+                                .map(|agent| format!(" ({agent})"))
+                                .unwrap_or_default();
                             eprintln!(
-                                "\n[approval] {} requires approval:\n{}\n\
+                                "\n[approval] {}{} requires approval:\n{}\n\
                                  Run `relay-daemon-client approve {}` (or `--deny`) in another terminal.",
                                 call.and_then(|call| call.get("name"))
                                     .and_then(Value::as_str)
                                     .unwrap_or("?"),
+                                requester,
                                 call.and_then(|call| call.get("arguments"))
                                     .map(|arguments| serde_json::to_string_pretty(arguments)
                                         .unwrap_or_else(|_| arguments.to_string()))

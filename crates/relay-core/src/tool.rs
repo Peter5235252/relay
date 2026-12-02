@@ -917,14 +917,14 @@ pub fn tool_specs(mode: AgentMode) -> Vec<ToolSpec> {
     specs.push(ToolSpec {
         name: "delegate".into(),
         description: format!(
-            "Delegate one self-contained subtask to another configured model/provider and return its response. The sub-agent has no tools and no conversation context, so put everything it needs in `prompt`. Use a model slug (e.g. {}, 'ollama/<model>', 'local/<model>') or 'ollama'/'local' for the configured default local model. Works with cloud and local models that are configured and available.",
+            "Delegate one self-contained task to a sub-agent running on another configured model/provider. The sub-agent has the same tools as you except `delegate`, runs in the same mode and workspace, and its tool calls still need the user's approval under the same policy. It sees no conversation, so put everything it needs in `prompt`. It returns its final report, preceded by a short log of the tool calls it made. Use a model slug (e.g. {}, 'ollama/<model>', 'local/<model>') or 'ollama'/'local' for the configured default local model. Works with cloud and local models that are configured and available.",
             delegate_example_slugs()
         ),
         parameters: serde_json::json!({
             "type": "object",
             "properties": {
                 "model": {"type":"string","description":"Target model slug/name/provider alias"},
-                "prompt": {"type":"string","description":"Subtask instructions/prompt for the delegated model"}
+                "prompt": {"type":"string","description":"Self-contained task for the sub-agent, with all the context it needs"}
             },
             "required": ["model","prompt"]
         }),

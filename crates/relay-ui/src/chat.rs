@@ -1121,6 +1121,7 @@ impl RelayApp {
                 req.call.name.clone(),
                 tool_arg_summary(&req.call.name, &req.call.arguments),
                 req.preview.clone(),
+                req.agent.clone(),
             )
         });
 
@@ -1195,7 +1196,7 @@ impl RelayApp {
                                 ),
                         )
                     })
-                    .when_some(pending, |this, (name, arg, preview)| {
+                    .when_some(pending, |this, (name, arg, preview, agent)| {
                         let detail = if arg.is_empty() { name.clone() } else { format!("{name}: {arg}") };
                         this.child(
                             div()
@@ -1213,6 +1214,15 @@ impl RelayApp {
                                                 .items_center()
                                                 .child(Icon::new(IconName::TriangleAlert).text_color(gpui_kit::rgb(0xf59e0b)))
                                                 .child(div().text_sm().font_semibold().child("Tool approval required"))
+                                                .when_some(agent, |this, agent| {
+                                                    this.child(
+                                                        div()
+                                                            .text_xs()
+                                                            .font_semibold()
+                                                            .text_color(gpui_kit::rgb(0xf59e0b))
+                                                            .child(SharedString::from(agent)),
+                                                    )
+                                                })
                                                 .child(div().text_xs().text_color(theme.muted_foreground).child(SharedString::from(detail))),
                                         )
                                         .when_some(preview, |this, preview| {

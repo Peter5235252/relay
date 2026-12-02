@@ -202,7 +202,7 @@ not only their own turns. Clients should filter by `conversation_id` or
 | `turn.tool_result` | `turn_id`, `conversation_id`, `id`, `name`, `output`, `is_error` (`true` when the tool failed, was denied, or was cancelled) |
 | `turn.notice` | `turn_id`, `conversation_id`, `message` (e.g. agent iteration limit reached; not persisted) |
 | `turn.completed` | the full `TurnResult` |
-| `approval.requested` | `turn_id`, `conversation_id`, `approval_id`, `call`, `preview` |
+| `approval.requested` | `turn_id`, `conversation_id`, `approval_id`, `call`, `preview`, and `agent` (only when a `delegate` sub-agent asks, e.g. `Sub-agent · <model name>`; absent for the main agent) |
 | `approval.expired` | `approval_id` |
 | `conversations.changed` | `conversation_id`, `action` (`created`, `renamed`, `deleted`, `archived`, `pinned`, `message`) |
 | `settings.changed` | `settings` |

@@ -26,6 +26,10 @@ pub struct ApprovalRequest {
     /// Unified diff (or error message) for `edit_file` / `write_file`, so the
     /// user sees what will change before approving.
     pub preview: Option<String>,
+    /// Who is asking when it is not the top-level agent, e.g.
+    /// `Sub-agent · <model name>` for a `delegate` sub-agent. `None` for the
+    /// agent the user is talking to.
+    pub agent: Option<String>,
     pub respond: oneshot::Sender<bool>,
 }
 
@@ -494,114 +498,289 @@ fn resolve_delegate_model(target: &str, ctx: &DelegateContext) -> Result<ModelSe
     Ok(ModelSelection::openai_compatible(t))
 }
 
-async fn run_delegate(
-    client: &ProviderClient,
-    call: &ToolCall,
-    ctx: &DelegateContext,
-    cancel: &CancellationToken,
-) -> String {
-    let model_name = call
-        .arguments
-        .get("model")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    let prompt = call
-        .arguments
-        .get("prompt")
-        .and_then(|v| v.as_str())
-        .unwrap_or("")
-        .trim()
-        .to_owned();
-    if prompt.is_empty() {
-        return "error: missing delegate prompt".to_owned();
-    }
-    let model = match resolve_delegate_model(&model_name, ctx) {
-        Ok(m) => m,
-        Err(e) => return e,
+/// Most tool calls listed in a sub-agent's activity log.
+const MAX_DELEGATE_LOG_LINES: usize = 30;
+/// Longest one-line summary of a sub-agent tool call.
+const MAX_CALL_SUMMARY_CHARS: usize = 100;
+
+/// A boxed `Send` future; also what breaks the async recursion
+/// `run_agent_loop` -> `run_tool` -> `run_delegate` -> `run_agent_loop`.
+type BoxedString<'a> = Pin<Box<dyn Future<Output = String> + Send + 'a>>;
+
+/// One-line summary of a tool call for the activity log, e.g. `read_file src/x.rs`.
+fn summarize_call(call: &ToolCall) -> String {
+    let arg = |key: &str| call.arguments.get(key).and_then(|v| v.as_str());
+    let key = match call.name.as_str() {
+        "run_command" => "command",
+        "grep" | "glob" => "pattern",
+        "web_search" => "query",
+        "fetch_url" => "url",
+        "read_file" | "list_dir" | "write_file" | "edit_file" => "path",
+        _ => "",
     };
-    if model.provider.requires_api_key() && crate::keys::resolve(model.provider).is_none() {
-        return format!(
-            "error: no API key configured for {} (required for model '{}')",
-            model.provider.label(),
-            model.api_id
-        );
-    }
-
-    let mut req = ChatRequest::new(
-        model.clone(),
-        vec![RequestMessage {
-            role: Role::User,
-            text: prompt,
-            images: Vec::new(),
-            tool_calls: Vec::new(),
-            tool_call_id: None,
-        }],
-    )
-    .with_reasoning(model.default_effort)
-    .with_system_prompt(Some(crate::agent::delegate_system_prompt(&model)));
-    if model.provider.is_local() {
-        let endpoint = match model.provider {
-            Provider::Ollama => ctx.ollama_base_url.clone(),
-            _ => ctx.local_base_url.clone(),
-        };
-        req = req.with_endpoint(endpoint);
-    }
-    if let Some(key) = crate::keys::resolve(model.provider) {
-        req = req.with_api_key(key);
-    }
-
-    let (tx, rx) = unbounded::<StreamEvent>();
-    let client2 = client.clone();
-    let tok = cancel.clone();
-    let jh = tokio::spawn(async move { client2.stream(&mut req.clone(), &tx, &tok).await });
-    let mut out = String::new();
-    while let Ok(ev) = rx.recv().await {
-        if let StreamEvent::Text(t) = ev {
-            out.push_str(&t);
+    let detail = match arg(key) {
+        Some(value) => value.to_owned(),
+        None => match &call.arguments {
+            serde_json::Value::Null => String::new(),
+            serde_json::Value::Object(map) if map.is_empty() => String::new(),
+            other => other.to_string(),
+        },
+    };
+    let detail = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut line = call.name.clone();
+    if !detail.is_empty() {
+        line.push(' ');
+        if detail.chars().count() > MAX_CALL_SUMMARY_CHARS {
+            line.extend(detail.chars().take(MAX_CALL_SUMMARY_CHARS));
+            line.push_str("...");
+        } else {
+            line.push_str(&detail);
         }
     }
-    match jh
-        .await
-        .unwrap_or(Err(relay_providers::ProviderError::Cancelled))
-    {
-        Ok(_) => {
-            let trimmed = out.trim().to_owned();
-            if trimmed.is_empty() {
-                "(delegated model returned an empty response)".to_owned()
-            } else {
-                format!(
-                    "Delegated to {} ({}):\n\n{}",
-                    model.name, model.slug, trimmed
-                )
+    line
+}
+
+/// What a sub-agent did, folded from its event stream.
+#[derive(Default)]
+struct SubAgentReport {
+    /// Announced calls by id, until their result arrives.
+    announced: Vec<(String, String)>,
+    /// One log line per finished call.
+    log: Vec<String>,
+    /// Text of the last model turn that did not end in tool calls.
+    text: String,
+    /// Notices from the loop (iteration limit).
+    notes: Vec<String>,
+}
+
+impl SubAgentReport {
+    fn push(&mut self, event: StreamEvent) {
+        match event {
+            StreamEvent::Text(t) => self.text.push_str(&t),
+            StreamEvent::ToolCall(c) => {
+                // Text before a tool call was narration, not the report.
+                self.text.clear();
+                self.announced.push((c.id.clone(), summarize_call(&c)));
             }
+            StreamEvent::ToolResult { id, name, output } => {
+                let summary = self
+                    .announced
+                    .iter()
+                    .position(|(call_id, _)| *call_id == id)
+                    .map(|i| self.announced.remove(i).1)
+                    .unwrap_or(name);
+                let status = if output == DENIED_OUTPUT {
+                    " (denied)".to_owned()
+                } else if output == PLAN_UNAVAILABLE_OUTPUT {
+                    " (not available in Plan mode)".to_owned()
+                } else if output == CANCELLED_OUTPUT {
+                    " (cancelled)".to_owned()
+                } else if let Some(error) = output.strip_prefix("error:") {
+                    let first = error.trim().lines().next().unwrap_or("");
+                    let first: String = first.chars().take(80).collect();
+                    format!(" (error: {first})")
+                } else {
+                    String::new()
+                };
+                self.log.push(format!("{summary}{status}"));
+            }
+            StreamEvent::Notice(n) => {
+                if n.contains("max_agent_iterations") {
+                    self.notes.push(
+                        "stopped at the iteration limit; the report may be incomplete".to_owned(),
+                    );
+                }
+            }
+            StreamEvent::Thinking(_) | StreamEvent::Usage(_) | StreamEvent::Done { .. } => {}
         }
-        Err(e) => format!("error: delegation to {} failed: {e}", model.slug),
+    }
+
+    fn render(&self, model: &ModelSelection) -> String {
+        let calls = self.log.len();
+        let mut lines: Vec<String> = self
+            .log
+            .iter()
+            .take(MAX_DELEGATE_LOG_LINES)
+            .map(|l| format!("- {l}"))
+            .collect();
+        if calls > MAX_DELEGATE_LOG_LINES {
+            lines.push(format!("- ...and {} more", calls - MAX_DELEGATE_LOG_LINES));
+        }
+        lines.extend(self.notes.iter().map(|n| format!("- ({n})")));
+        let ran = match calls {
+            0 => "it ran no tool calls".to_owned(),
+            1 => "it ran 1 tool call".to_owned(),
+            n => format!("it ran {n} tool calls"),
+        };
+        let mut out = format!(
+            "Delegated to {} ({}); {ran}{}\n",
+            model.name,
+            model.slug,
+            if lines.is_empty() { "." } else { ":" }
+        );
+        for line in &lines {
+            out.push_str(line);
+            out.push('\n');
+        }
+        out.push_str("Result:\n");
+        let text = self.text.trim();
+        if text.is_empty() {
+            out.push_str("(the sub-agent returned an empty report)");
+        } else {
+            out.push_str(text);
+        }
+        out
     }
 }
 
-async fn run_tool(
-    client: &ProviderClient,
+/// Tool output for a call the Plan mode does not offer (sub-agents only).
+const PLAN_UNAVAILABLE_OUTPUT: &str = "error: not available in Plan mode";
+
+/// Whether Plan (read-only) mode runs this tool.
+fn plan_allows(name: &str) -> bool {
+    matches!(
+        name,
+        "read_file" | "list_dir" | "grep" | "glob" | "delegate" | "web_search" | "fetch_url"
+    ) || name.starts_with("mcp__")
+}
+
+/// Tool output for a call the user denied.
+const DENIED_OUTPUT: &str = "error: denied by user";
+/// Tool output for a call cut short by cancellation.
+const CANCELLED_OUTPUT: &str = "error: cancelled";
+
+/// Run a `delegate` call: a sub-agent on another model with its own agent
+/// loop. It gets the parent's mode, approval policy, workspace, cancellation
+/// token and iteration limit, and the parent's tools except `delegate` (no
+/// nesting). Its approvals go to the user through `approval_tx`, labeled with
+/// the sub-agent; its events are folded into an activity log instead of the
+/// parent's transcript.
+fn run_delegate<'a, P: TurnProvider>(
+    provider: &'a P,
+    call: &'a ToolCall,
+    parent: &'a AgentOptions,
+    approval_tx: &'a smol::channel::Sender<ApprovalRequest>,
+    cancel: &'a CancellationToken,
+) -> BoxedString<'a> {
+    Box::pin(async move {
+        let ctx = &parent.delegate_ctx;
+        let model_name = call
+            .arguments
+            .get("model")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        let prompt = call
+            .arguments
+            .get("prompt")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_owned();
+        if prompt.is_empty() {
+            return "error: missing delegate prompt".to_owned();
+        }
+        let model = match resolve_delegate_model(&model_name, ctx) {
+            Ok(m) => m,
+            Err(e) => return e,
+        };
+        if model.provider.requires_api_key() && provider.api_key(model.provider).is_none() {
+            return format!(
+                "error: no API key configured for {} (required for model '{}')",
+                model.provider.label(),
+                model.api_id
+            );
+        }
+
+        let tools = crate::agent::subagent_tools(parent.mode);
+        let system = crate::agent::delegate_system_prompt(
+            &model,
+            parent.mode,
+            parent.approval,
+            parent.workspace.as_ref(),
+            &tools,
+            parent
+                .workspace
+                .as_ref()
+                .and_then(|ws| crate::project::load_project_instructions(ws.root()))
+                .map(|loaded| loaded.text),
+            crate::agent::HostInfo::detect(),
+        );
+        let mut req = ChatRequest::new(
+            model.clone(),
+            vec![RequestMessage {
+                role: Role::User,
+                text: prompt,
+                images: Vec::new(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+            }],
+        )
+        .with_reasoning(model.default_effort)
+        .with_tools(tools)
+        .with_system_prompt(Some(system));
+        if model.provider.is_local() {
+            let endpoint = match model.provider {
+                Provider::Ollama => ctx.ollama_base_url.clone(),
+                _ => ctx.local_base_url.clone(),
+            };
+            req = req.with_endpoint(endpoint);
+        }
+        if let Some(key) = provider.api_key(model.provider) {
+            req = req.with_api_key(key);
+        }
+
+        let (events_tx, events_rx) = unbounded::<StreamEvent>();
+        let (error_tx, error_rx) = unbounded::<String>();
+        run_agent_loop(
+            provider.clone(),
+            req,
+            parent.clone(),
+            events_tx,
+            error_tx,
+            approval_tx.clone(),
+            cancel.clone(),
+            Some(format!("Sub-agent \u{b7} {}", model.name)),
+        )
+        .await;
+        if cancel.is_cancelled() {
+            return CANCELLED_OUTPUT.to_owned();
+        }
+        let mut report = SubAgentReport::default();
+        while let Ok(ev) = events_rx.try_recv() {
+            report.push(ev);
+        }
+        match error_rx.try_recv() {
+            Ok(e) => format!(
+                "error: delegation to {} failed: {e}\n{}",
+                model.slug,
+                report.render(&model)
+            ),
+            Err(_) => report.render(&model),
+        }
+    })
+}
+
+async fn run_tool<P: TurnProvider>(
+    provider: &P,
     call: &ToolCall,
-    mode: AgentMode,
-    delegate_ctx: &DelegateContext,
+    options: &AgentOptions,
+    approval_tx: &smol::channel::Sender<ApprovalRequest>,
     cancel: &CancellationToken,
-    workspace: Option<&Workspace>,
 ) -> String {
     truncate_output(
-        &run_tool_inner(client, call, mode, delegate_ctx, cancel, workspace).await,
+        &run_tool_inner(provider, call, options, approval_tx, cancel).await,
         MAX_TOOL_OUTPUT_BYTES,
     )
 }
 
-async fn run_tool_inner(
-    client: &ProviderClient,
+async fn run_tool_inner<P: TurnProvider>(
+    provider: &P,
     call: &ToolCall,
-    mode: AgentMode,
-    delegate_ctx: &DelegateContext,
+    options: &AgentOptions,
+    approval_tx: &smol::channel::Sender<ApprovalRequest>,
     cancel: &CancellationToken,
-    workspace: Option<&Workspace>,
 ) -> String {
     if call.name.starts_with("mcp__") {
         if let Some(out) = crate::mcp::global_call(&call.name, call.arguments.clone()) {
@@ -610,12 +789,9 @@ async fn run_tool_inner(
         return "error: MCP registry unavailable".to_owned();
     }
     if call.name == "delegate" {
-        if mode == AgentMode::Plan {
-            // allowed in plan per tool spec; treat as read-only external query
-        }
-        return run_delegate(client, call, delegate_ctx, cancel).await;
+        return run_delegate(provider, call, options, approval_tx, cancel).await;
     }
-    run_local_tool(call, mode, cancel, workspace).await
+    run_local_tool(call, options.mode, cancel, options.workspace.as_ref()).await
 }
 
 /// Everything the agent loop needs besides the request itself.
@@ -664,6 +840,12 @@ pub trait TurnProvider: Clone + Send + Sync + 'static {
         events: &'a smol::channel::Sender<StreamEvent>,
         cancel: &'a CancellationToken,
     ) -> TurnFuture<'a>;
+
+    /// The API key for `provider`, used when a `delegate` sub-agent starts on
+    /// another model. Defaults to the keyring/environment lookup.
+    fn api_key(&self, provider: Provider) -> Option<String> {
+        crate::keys::resolve(provider)
+    }
 }
 
 impl TurnProvider for ProviderClient {
@@ -683,21 +865,14 @@ pub fn start(
     options: AgentOptions,
 ) -> Result<StartedStream, String> {
     let client = ProviderClient::new().map_err(|e| e.to_string())?;
-    Ok(spawn_agent(
-        handle,
-        client.clone(),
-        client,
-        request,
-        options,
-    ))
+    Ok(spawn_agent(handle, client, request, options))
 }
 
-/// Spawn the agent loop on `handle`. `provider` streams model turns;
-/// `tool_client` is only used by tools that call a model (`delegate`).
+/// Spawn the agent loop on `handle`. `provider` streams model turns, for the
+/// agent and for any `delegate` sub-agent.
 fn spawn_agent<P: TurnProvider>(
     handle: &Handle,
     provider: P,
-    tool_client: ProviderClient,
     request: ChatRequest,
     options: AgentOptions,
 ) -> StartedStream {
@@ -716,13 +891,13 @@ fn spawn_agent<P: TurnProvider>(
     handle.spawn(async move {
         run_agent_loop(
             provider,
-            tool_client,
             request,
             options,
             events_tx,
             error_tx,
             approval_tx,
             token,
+            None,
         )
         .await;
     });
@@ -735,25 +910,24 @@ fn spawn_agent<P: TurnProvider>(
     }
 }
 
+/// The agent loop. `sub_agent` is `None` for the agent the user talks to and
+/// the approval label (`Sub-agent · <model>`) for a `delegate` sub-agent,
+/// which may not delegate again.
 #[allow(clippy::too_many_arguments)]
 async fn run_agent_loop<P: TurnProvider>(
     provider: P,
-    tool_client: ProviderClient,
     mut request: ChatRequest,
     options: AgentOptions,
     events_tx: smol::channel::Sender<StreamEvent>,
     error_tx: smol::channel::Sender<String>,
     approval_tx: smol::channel::Sender<ApprovalRequest>,
     token: CancellationToken,
+    sub_agent: Option<String>,
 ) {
-    let AgentOptions {
-        mode,
-        approval,
-        delegate_ctx,
-        max_iterations,
-        workspace,
-    } = options;
-    let max_iters = max_iterations.clamp(
+    let mode = options.mode;
+    let approval = options.approval;
+    let workspace = options.workspace.clone();
+    let max_iters = options.max_iterations.clamp(
         relay_core::MIN_AGENT_ITERATIONS,
         relay_core::MAX_AGENT_ITERATIONS,
     );
@@ -802,20 +976,10 @@ async fn run_agent_loop<P: TurnProvider>(
                 tool_calls.push(c);
             }
         }
-        // Enforce mode: drop disallowed tools in Plan.
-        if mode == AgentMode::Plan {
-            tool_calls.retain(|c| {
-                matches!(
-                    c.name.as_str(),
-                    "read_file"
-                        | "list_dir"
-                        | "grep"
-                        | "glob"
-                        | "delegate"
-                        | "web_search"
-                        | "fetch_url"
-                ) || c.name.starts_with("mcp__")
-            });
+        // Enforce mode: drop disallowed tools in Plan. A sub-agent's calls are
+        // kept and rejected at execution instead, so its log shows them.
+        if mode == AgentMode::Plan && sub_agent.is_none() {
+            tool_calls.retain(|c| plan_allows(&c.name));
         }
         let stream_result = jh
             .await
@@ -872,7 +1036,12 @@ async fn run_agent_loop<P: TurnProvider>(
         for call in &tool_calls {
             let output = if cancelled || token.is_cancelled() {
                 cancelled = true;
-                "error: cancelled".to_owned()
+                CANCELLED_OUTPUT.to_owned()
+            } else if mode == AgentMode::Plan && !plan_allows(&call.name) {
+                PLAN_UNAVAILABLE_OUTPUT.to_owned()
+            } else if sub_agent.is_some() && call.name == "delegate" {
+                // Depth 1: the tool is not offered to sub-agents either.
+                "error: sub-agents cannot delegate; do the work with your own tools".to_owned()
             } else {
                 let mut allowed = should_auto_approve(
                     mode,
@@ -888,6 +1057,7 @@ async fn run_agent_loop<P: TurnProvider>(
                         .send(ApprovalRequest {
                             call: call.clone(),
                             preview,
+                            agent: sub_agent.clone(),
                             respond: tx,
                         })
                         .await;
@@ -902,17 +1072,9 @@ async fn run_agent_loop<P: TurnProvider>(
                     }
                 }
                 if cancelled {
-                    "error: cancelled".to_owned()
+                    CANCELLED_OUTPUT.to_owned()
                 } else if allowed {
-                    let o = run_tool(
-                        &tool_client,
-                        call,
-                        mode,
-                        &delegate_ctx,
-                        &token,
-                        workspace.as_ref(),
-                    )
-                    .await;
+                    let o = run_tool(&provider, call, &options, &approval_tx, &token).await;
                     tracing::debug!(
                         tool = %call.name,
                         preview = %o.chars().take(120).collect::<String>(),
@@ -920,7 +1082,7 @@ async fn run_agent_loop<P: TurnProvider>(
                     );
                     o
                 } else {
-                    "error: denied by user".to_owned()
+                    DENIED_OUTPUT.to_owned()
                 }
             };
             // Every announced tool call gets a result (even when cancelled)
@@ -1141,6 +1303,11 @@ mod tests {
     }
 
     impl TurnProvider for Scripted {
+        /// Never read the real keyring in tests.
+        fn api_key(&self, _provider: Provider) -> Option<String> {
+            None
+        }
+
         fn stream_turn<'a>(
             &'a self,
             request: &'a mut ChatRequest,
@@ -1210,7 +1377,6 @@ mod tests {
         spawn_agent(
             &Handle::current(),
             provider.clone(),
-            ProviderClient::new().unwrap(),
             base_request(),
             options,
         )
@@ -1650,7 +1816,6 @@ mod tests {
         let started = spawn_agent(
             &Handle::current(),
             Failing,
-            ProviderClient::new().unwrap(),
             base_request(),
             opts(AgentMode::Plan, ToolApproval::None, 3),
         );
@@ -1731,6 +1896,273 @@ mod tests {
             .collect();
         assert_eq!(flags, [false, true]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // MARK: delegate sub-agents
+
+    fn delegate_turn(prompt: &str) -> Vec<StreamEvent> {
+        tool_turn(
+            "d1",
+            "delegate",
+            serde_json::json!({"model": "ollama/helper", "prompt": prompt}),
+        )
+    }
+
+    fn delegate_result(events: &[StreamEvent]) -> String {
+        results(events)
+            .into_iter()
+            .find(|(name, _)| name == "delegate")
+            .map(|(_, out)| out)
+            .unwrap()
+    }
+
+    fn tool_names(request: &ChatRequest) -> Vec<String> {
+        request.tools.iter().map(|t| t.name.clone()).collect()
+    }
+
+    fn ws_options(mode: AgentMode, approval: ToolApproval, ws: &Workspace) -> AgentOptions {
+        opts(mode, approval, 8).with_workspace(Some(ws.clone()))
+    }
+
+    #[tokio::test]
+    async fn delegate_sub_agent_runs_tools_and_returns_log_and_report() {
+        let (dir, ws) = workspace_dir();
+        std::fs::write(dir.path().join("notes.txt"), "the answer is 42").unwrap();
+        let provider = Scripted::new(vec![
+            delegate_turn("find the answer in notes.txt"),
+            tool_turn("s1", "read_file", serde_json::json!({"path": "notes.txt"})),
+            vec![StreamEvent::Text("The answer is 42.".into())],
+            vec![StreamEvent::Text("relayed".into())],
+        ]);
+        // Plan mode: the delegate call and workspace reads need no approval.
+        let started = launch(
+            &provider,
+            ws_options(AgentMode::Plan, ToolApproval::NonDestructive, &ws),
+        );
+        let (events, errors) = drive(started, |_, _| panic!("no approval expected")).await;
+        assert!(errors.is_empty());
+        let out = delegate_result(&events);
+        assert!(
+            out.starts_with("Delegated to helper (ollama/helper); it ran 1 tool call:\n- read_file notes.txt\nResult:\nThe answer is 42."),
+            "{out}"
+        );
+        // Sub-agent events are not streamed into the parent transcript.
+        assert_eq!(results(&events).len(), 1);
+        assert!(!events.contains(&StreamEvent::Text("The answer is 42.".into())));
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 4);
+        assert_eq!(reqs[1].model.slug, "ollama/helper");
+        let tool_msg = &reqs[2].messages.last().unwrap();
+        assert_eq!(tool_msg.text, "the answer is 42");
+        let last = reqs[3].messages.last().unwrap();
+        assert_eq!(last.role, Role::Tool);
+        assert!(last.text.contains("Result:\nThe answer is 42."));
+    }
+
+    #[tokio::test]
+    async fn delegate_sub_agent_prompt_has_tools_and_cannot_delegate() {
+        let (_dir, ws) = workspace_dir();
+        let provider = Scripted::new(vec![
+            delegate_turn("task"),
+            vec![StreamEvent::Text("report".into())],
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let started = launch(
+            &provider,
+            ws_options(AgentMode::Plan, ToolApproval::NonDestructive, &ws),
+        );
+        let (_events, _) = drive(started, |_, _| {}).await;
+        let reqs = provider.requests();
+        assert!(tool_names(&reqs[0]).is_empty(), "base request has no tools");
+        let sub = &reqs[1];
+        let names = tool_names(sub);
+        assert!(names.contains(&"read_file".to_owned()));
+        assert!(!names.contains(&"delegate".to_owned()), "{names:?}");
+        let prompt = sub.system_prompt().unwrap_or_default();
+        assert!(prompt.contains("## Tools") && prompt.contains("`read_file`"));
+        assert!(prompt.contains("sub-agent") && !prompt.contains("You have no tools."));
+        assert!(prompt.contains(&ws.root().display().to_string()));
+    }
+
+    #[tokio::test]
+    async fn delegate_call_from_a_sub_agent_is_refused() {
+        let (_dir, ws) = workspace_dir();
+        let provider = Scripted::new(vec![
+            delegate_turn("task"),
+            tool_turn(
+                "s1",
+                "delegate",
+                serde_json::json!({"model": "ollama/other", "prompt": "nested"}),
+            ),
+            vec![StreamEvent::Text("could not nest".into())],
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let started = launch(
+            &provider,
+            ws_options(AgentMode::Plan, ToolApproval::NonDestructive, &ws),
+        );
+        let (events, errors) = drive(started, |_, _| panic!("no approval expected")).await;
+        assert!(errors.is_empty());
+        let out = delegate_result(&events);
+        assert!(
+            out.contains("- delegate ollama/other") || out.contains("- delegate {"),
+            "{out}"
+        );
+        assert!(out.contains("(error: sub-agents cannot delegate"), "{out}");
+        assert!(out.ends_with("Result:\ncould not nest"), "{out}");
+        // Parent, sub-agent twice, parent again: no nested sub-agent started.
+        assert_eq!(provider.requests().len(), 4);
+    }
+
+    #[tokio::test]
+    async fn delegate_sub_agent_approval_is_labeled_and_denial_is_logged() {
+        let (dir, ws) = workspace_dir();
+        std::fs::write(dir.path().join("a.txt"), "alpha\n").unwrap();
+        let provider = Scripted::new(vec![
+            delegate_turn("edit a.txt"),
+            tool_turn(
+                "s1",
+                "edit_file",
+                serde_json::json!({"path": "a.txt", "old_string": "alpha", "new_string": "ALPHA"}),
+            ),
+            vec![StreamEvent::Text("The edit was declined.".into())],
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let started = launch(
+            &provider,
+            ws_options(AgentMode::Build, ToolApproval::NonDestructive, &ws),
+        );
+        let mut labels = Vec::new();
+        let (events, errors) = drive(started, |req, _| {
+            labels.push(req.agent.clone());
+            if req.agent.is_some() {
+                // Previews work exactly as for top-level calls.
+                let preview = req.preview.as_deref().unwrap_or("");
+                assert!(
+                    preview.contains("-alpha") && preview.contains("+ALPHA"),
+                    "{preview}"
+                );
+                let _ = req.respond.send(false);
+            } else {
+                assert_eq!(req.call.name, "delegate");
+                let _ = req.respond.send(true);
+            }
+        })
+        .await;
+        assert!(errors.is_empty());
+        assert_eq!(
+            labels,
+            vec![None, Some("Sub-agent \u{b7} helper".to_owned())]
+        );
+        let out = delegate_result(&events);
+        assert!(out.contains("- edit_file a.txt (denied)"), "{out}");
+        assert!(out.ends_with("Result:\nThe edit was declined."), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "alpha\n"
+        );
+        // The sub-agent saw the denial and kept going.
+        let reqs = provider.requests();
+        assert_eq!(reqs[2].messages.last().unwrap().text, DENIED_OUTPUT);
+    }
+
+    #[tokio::test]
+    async fn delegate_sub_agent_in_plan_mode_has_no_write_tools_and_writes_are_dropped() {
+        let (dir, ws) = workspace_dir();
+        let provider = Scripted::new(vec![
+            delegate_turn("write it"),
+            vec![
+                StreamEvent::Text("I cannot write files.".into()),
+                StreamEvent::ToolCall(call_with_id(
+                    "s1",
+                    "write_file",
+                    serde_json::json!({"path": "x.txt", "content": "nope"}),
+                )),
+            ],
+            vec![StreamEvent::Text("Understood, reporting instead.".into())],
+            vec![StreamEvent::Text("ok".into())],
+        ]);
+        let started = launch(
+            &provider,
+            ws_options(AgentMode::Plan, ToolApproval::All, &ws),
+        );
+        let (events, errors) = drive(started, |_, _| panic!("no approval expected")).await;
+        assert!(errors.is_empty());
+        let names = tool_names(&provider.requests()[1]);
+        for write in ["write_file", "edit_file", "run_command", "delegate"] {
+            assert!(!names.contains(&write.to_owned()), "{write} offered");
+        }
+        assert!(!dir.path().join("x.txt").exists());
+        let out = delegate_result(&events);
+        assert!(
+            out.contains("- write_file x.txt (not available in Plan mode)"),
+            "{out}"
+        );
+        assert!(
+            out.ends_with("Result:\nUnderstood, reporting instead."),
+            "{out}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delegate_sub_agent_cancel_during_approval_ends_cleanly() {
+        let (dir, ws) = workspace_dir();
+        std::fs::write(dir.path().join("a.txt"), "alpha").unwrap();
+        let provider = Scripted::new(vec![
+            delegate_turn("read"),
+            tool_turn("s1", "read_file", serde_json::json!({"path": "a.txt"})),
+            vec![StreamEvent::Text("never".into())],
+        ]);
+        let started = launch(
+            &provider,
+            ws_options(AgentMode::Build, ToolApproval::None, &ws),
+        );
+        let mut held = Vec::new();
+        let (events, errors) = drive(started, |req, cancel| {
+            if req.agent.is_some() {
+                held.push(req.respond);
+                cancel.cancel();
+            } else {
+                let _ = req.respond.send(true);
+            }
+        })
+        .await;
+        assert!(errors.is_empty());
+        assert_eq!(held.len(), 1);
+        assert_eq!(delegate_result(&events), CANCELLED_OUTPUT);
+        assert_eq!(provider.requests().len(), 2, "no further provider turns");
+    }
+
+    #[test]
+    fn delegate_log_is_capped_and_notes_the_iteration_limit() {
+        let mut report = SubAgentReport::default();
+        for i in 0..35 {
+            let c = call_with_id(
+                &format!("c{i}"),
+                "read_file",
+                serde_json::json!({"path": format!("f{i}.rs")}),
+            );
+            report.push(StreamEvent::ToolCall(c));
+            report.push(StreamEvent::ToolResult {
+                id: format!("c{i}"),
+                name: "read_file".into(),
+                output: "x".into(),
+            });
+        }
+        report.push(StreamEvent::Notice(
+            "Agent stopped after 8 model turns (the `max_agent_iterations` limit)".into(),
+        ));
+        report.push(StreamEvent::Text("partial".into()));
+        let model = ModelSelection::ollama("helper");
+        let out = report.render(&model);
+        assert!(out.contains("it ran 35 tool calls:"));
+        assert!(
+            out.contains("- read_file f29.rs\n- ...and 5 more\n"),
+            "{out}"
+        );
+        assert!(!out.contains("f30.rs"));
+        assert!(out.contains("iteration limit"));
+        assert!(out.ends_with("Result:\npartial"));
     }
 
     // MARK: workspace root

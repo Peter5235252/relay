@@ -1053,8 +1053,13 @@ async fn stream_assistant(
                             eprintln!(
                                 "{}",
                                 output::err::dim(&format!(
-                                    "auto-approved (session): {}",
-                                    request.call.name
+                                    "auto-approved (session): {}{}",
+                                    request.call.name,
+                                    request
+                                        .agent
+                                        .as_deref()
+                                        .map(|agent| format!(" ({agent})"))
+                                        .unwrap_or_default()
                                 ))
                             );
                             Verdict::Allow
@@ -1063,6 +1068,7 @@ async fn stream_assistant(
                                 ask_approval(
                                 &request.call,
                                 request.preview.as_deref(),
+                                request.agent.as_deref(),
                                 workspace.as_ref(),
                             )
                             .await;
@@ -1193,10 +1199,14 @@ enum Verdict {
 async fn ask_approval(
     call: &relay_core::ToolCall,
     preview: Option<&str>,
+    agent: Option<&str>,
     workspace: Option<&relay_core::Workspace>,
 ) -> Verdict {
     eprintln!();
-    eprintln!("Tool approval required: {}", call.name);
+    match agent {
+        Some(agent) => eprintln!("Tool approval required: {} ({agent})", call.name),
+        None => eprintln!("Tool approval required: {}", call.name),
+    }
     if relay_core::touches_outside_root(call, workspace) {
         eprintln!(
             "{}",

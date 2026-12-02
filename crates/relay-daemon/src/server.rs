@@ -1237,6 +1237,7 @@ impl Daemon {
         let streaming::ApprovalRequest {
             call,
             preview,
+            agent,
             respond,
         } = request;
         let approval_id = format!(
@@ -1253,16 +1254,18 @@ impl Daemon {
             self.deny_turn_approvals(&turn.id);
             return;
         }
-        self.broadcast(
-            "approval.requested",
-            json!({
-                "turn_id": turn.id,
-                "conversation_id": turn.conversation_id,
-                "approval_id": approval_id,
-                "call": call,
-                "preview": preview,
-            }),
-        );
+        let mut payload = json!({
+            "turn_id": turn.id,
+            "conversation_id": turn.conversation_id,
+            "approval_id": approval_id,
+            "call": call,
+            "preview": preview,
+        });
+        // Only sub-agent calls carry `agent`, so older clients see no change.
+        if let (Some(agent), Some(object)) = (agent, payload.as_object_mut()) {
+            object.insert("agent".to_owned(), Value::String(agent));
+        }
+        self.broadcast("approval.requested", payload);
 
         let daemon = Arc::clone(self);
         tokio::spawn(async move {
