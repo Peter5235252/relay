@@ -180,56 +180,61 @@ impl RelayApp {
                     .border_b_1()
                     .border_color(theme.border)
                     .child(
+                        // The title gives way first: it shrinks to an ellipsis
+                        // (and to nothing) before any control is squeezed.
                         div()
                             .flex_1()
                             .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
                             .text_sm()
                             .font_medium()
                             .text_ellipsis()
                             .child(SharedString::from(transcript_title)),
                     )
                     .child(
-                        div()
-                            .flex_1()
-                            .flex()
-                            .justify_end()
+                        h_flex()
+                            .min_w_0()
                             .items_center()
                             .gap_2()
                             .child(
+                                // Fixed at a comfortable width, but it may
+                                // shrink on a very narrow window.
                                 div()
                                     .w(px(244.))
-                                    .flex_shrink_0()
+                                    .min_w(px(140.))
                                     .child(Select::new(&model_select).w_full()),
                             )
-                    )
-                    .when_some(reasoning_select, |this, select| {
-                        this.child(
-                            div()
-                                .w(px(124.))
-                                .flex_shrink_0()
-                                .child(Select::new(&select).w_full()),
-                        )
-                    })
-                    .child(
-                        Button::new("copy-conversation")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::Copy))
-                            .tooltip("Copy conversation as Markdown")
-                            .disabled(no_messages)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.copy_conversation(window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new("view-system-prompt")
-                            .ghost()
-                            .small()
-                            .icon(Icon::new(IconName::Info))
-                            .tooltip("View system prompt")
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.view_system_prompt(window, cx);
-                            })),
+                            .when_some(reasoning_select, |this, select| {
+                                this.child(
+                                    div()
+                                        .w(px(124.))
+                                        .flex_shrink_0()
+                                        .child(Select::new(&select).w_full()),
+                                )
+                            })
+                            .child(
+                                Button::new("copy-conversation")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(IconName::Copy))
+                                    .tooltip("Copy conversation as Markdown")
+                                    .disabled(no_messages)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.copy_conversation(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("view-system-prompt")
+                                    .ghost()
+                                    .small()
+                                    .icon(Icon::new(IconName::Info))
+                                    .label("System prompt")
+                                    .tooltip("View the system prompt sent with each turn")
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.view_system_prompt(window, cx);
+                                    })),
+                            ),
                     ),
             )
             .child(transcript)

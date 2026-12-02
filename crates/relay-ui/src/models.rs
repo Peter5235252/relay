@@ -54,7 +54,12 @@ pub fn resolve(slug: &str) -> ModelSelection {
 }
 
 /// Build grouped picker items for the configured settings.
-pub fn groups(settings: &AppSettings) -> Vec<SelectGroup<ModelChoice>> {
+///
+/// `current` is the slug in use. A local model that is in use but not
+/// configured in settings (a conversation saved with a custom endpoint model,
+/// settings changed since) is still listed, so the picker never shows an empty
+/// "Please select" for a model the chat is actually using.
+pub fn groups(settings: &AppSettings, current: &str) -> Vec<SelectGroup<ModelChoice>> {
     let mut result: Vec<SelectGroup<ModelChoice>> = Vec::new();
 
     for provider in Provider::CLOUD {
@@ -130,6 +135,16 @@ pub fn groups(settings: &AppSettings) -> Vec<SelectGroup<ModelChoice>> {
         }
     }
 
+    let listed = |slug: &str| {
+        ready
+            .iter()
+            .chain(installable.iter())
+            .any(|choice| choice.slug == slug)
+    };
+    if let Some(choice) = unlisted_local_choice(current, listed) {
+        ready.push(choice);
+    }
+
     if !ready.is_empty() {
         result.push(SelectGroup::new("Ready to use (local)").items(ready));
     }
@@ -140,6 +155,30 @@ pub fn groups(settings: &AppSettings) -> Vec<SelectGroup<ModelChoice>> {
     result
 }
 
+/// A picker entry for the in-use local model when nothing else lists it.
+fn unlisted_local_choice(current: &str, listed: impl Fn(&str) -> bool) -> Option<ModelChoice> {
+    if listed(current) {
+        return None;
+    }
+    let model = ModelSelection::local_from_slug(current)?;
+    let (suffix, tagline) = match model.provider {
+        Provider::Ollama => (
+            "Ollama",
+            "In use by this chat; not in the configured Ollama model.",
+        ),
+        _ => (
+            "Local endpoint",
+            "In use by this chat; not in the configured local endpoint model.",
+        ),
+    };
+    Some(ModelChoice {
+        slug: model.slug.clone(),
+        name: format!("{} · {suffix}", model.name),
+        tagline: tagline.to_owned(),
+        provider: model.provider.label().to_owned(),
+    })
+}
+
 /// Build a fresh model select with a committed value.
 pub fn model_select(
     settings: &AppSettings,
@@ -147,7 +186,7 @@ pub fn model_select(
     window: &mut Window,
     cx: &mut App,
 ) -> ModelSelect {
-    let items = SearchableVec::new(groups(settings));
+    let items = SearchableVec::new(groups(settings, slug));
     let slug = slug.to_owned();
     cx.new(|cx| {
         let mut state = SelectState::new(items, None, window, cx).searchable(true);
@@ -170,4 +209,27 @@ pub fn string_select(
         state.set_selected_value(&selected, window, cx);
         state
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn in_use_local_model_is_listed_when_nothing_else_lists_it() {
+        let choice = unlisted_local_choice("local/fake-model", |_| false).expect("choice");
+        assert_eq!(choice.slug, "local/fake-model");
+        assert!(choice.name.starts_with("fake-model"));
+        let ollama = unlisted_local_choice("ollama/qwen3:8b", |_| false).expect("choice");
+        assert_eq!(ollama.slug, "ollama/qwen3:8b");
+    }
+
+    #[test]
+    fn listed_and_cloud_slugs_add_nothing() {
+        assert!(
+            unlisted_local_choice("local/fake-model", |slug| slug == "local/fake-model").is_none()
+        );
+        assert!(unlisted_local_choice("gemini-3-pro", |_| false).is_none());
+    }
 }
