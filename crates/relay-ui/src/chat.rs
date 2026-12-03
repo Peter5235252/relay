@@ -139,6 +139,7 @@ impl RelayApp {
         let can_send =
             !composer.read(cx).value().trim().is_empty() || !self.pending_attachments.is_empty();
         let notice = self.notice.clone();
+        let compacting = self.compacting;
         let no_messages = self.messages.is_empty();
         let transcript_title = title.clone();
 
@@ -222,6 +223,17 @@ impl RelayApp {
                                     .disabled(no_messages)
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         this.copy_conversation(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("compact-context")
+                                    .ghost()
+                                    .small()
+                                    .label(if compacting { "Compacting…" } else { "Compact" })
+                                    .tooltip("Compact context: summarize older messages to free up room (the full conversation is kept)")
+                                    .disabled(no_messages || streaming || compacting)
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        this.compact_context(window, cx);
                                     })),
                             )
                             .child(
@@ -536,6 +548,12 @@ impl RelayApp {
         };
         let last = index + 1 == self.messages.len();
         let body = self.render_message(&message, cx);
+        let dividers: Vec<AnyElement> = self
+            .compactions
+            .iter()
+            .filter(|compaction| compaction.covers_through_message_id == message.id)
+            .map(|compaction| compaction_divider(compaction, cx))
+            .collect();
         div()
             .w_full()
             .flex()
@@ -548,7 +566,8 @@ impl RelayApp {
                     .when(index == 0, |this| this.pt_6())
                     .when(last, |this| this.pb_6())
                     .when(!last, |this| this.pb_8())
-                    .child(body),
+                    .child(body)
+                    .children(dividers),
             )
             .into_any_element()
     }
@@ -1847,6 +1866,40 @@ impl RelayApp {
         cx.write_to_clipboard(ClipboardItem::new_string(markdown));
         window.push_notification("Conversation copied as Markdown", cx);
     }
+}
+
+/// The divider drawn after the last message a compaction summarized. The
+/// messages above it are still saved and shown; the model no longer receives
+/// them verbatim.
+fn compaction_divider(
+    compaction: &relay_core::Compaction,
+    cx: &mut Context<RelayApp>,
+) -> AnyElement {
+    let theme = cx.theme().clone();
+    let detail = format!(
+        "Context compacted · {} → {} tokens{}",
+        format_tokens_exact(compaction.tokens_before),
+        format_tokens_exact(compaction.tokens_after),
+        if compaction.automatic {
+            ""
+        } else {
+            " (manual)"
+        },
+    );
+    h_flex()
+        .w_full()
+        .items_center()
+        .gap_3()
+        .pt_6()
+        .child(div().flex_1().h(px(1.)).bg(theme.border))
+        .child(
+            div()
+                .text_xs()
+                .text_color(theme.muted_foreground)
+                .child(SharedString::from(detail)),
+        )
+        .child(div().flex_1().h(px(1.)).bg(theme.border))
+        .into_any_element()
 }
 
 fn suggestion(

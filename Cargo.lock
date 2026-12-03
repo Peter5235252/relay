@@ -5846,6 +5846,7 @@ dependencies = [
  "syntect",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
  "tracing-subscriber",
  "uuid",
@@ -5907,6 +5908,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "urlencoding",
+ "uuid",
  "zeroize",
  "zip",
 ]

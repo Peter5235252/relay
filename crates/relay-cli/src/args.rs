@@ -509,6 +509,7 @@ fn merge_options(top: ChatOptions, sub: ChatOptions) -> ChatOptions {
         reasoning: sub.reasoning.or(top.reasoning),
         temperature: sub.temperature.or(top.temperature),
         max_output_tokens: sub.max_output_tokens.or(top.max_output_tokens),
+        compact_at: sub.compact_at.or(top.compact_at),
         preset: sub.preset.or(top.preset),
         instructions: sub.instructions.or(top.instructions),
         deprecated_mode: sub.deprecated_mode.or(top.deprecated_mode),
@@ -661,14 +662,17 @@ Environment:
 const SETTINGS_KEYS: &str = "\
 Keys: default_model, appearance, agent_mode, tool_approval,
 reasoning, temperature, max_output_tokens, max_agent_iterations (1-200),
+compaction_trigger_tokens (8k-2m or off),
 custom_instructions, active_preset_id,
 show_thinking, send_on_enter, ollama_base_url, ollama_model, local_base_url,
 local_model, bundled_model_variant, bundled_context_size, mcp_servers (JSON),
 font_family, mono_font_family, font_size, color_preset.
 
-Aliases: max_output, reasoning_effort, instructions, preset, thinking.
+Aliases: max_output, reasoning_effort, instructions, preset, thinking, compact_at.
 Temperature accepts 0-2; max_output_tokens accepts 0 (model default) through
-1,000,000. Values live in the same settings store as the desktop app.
+1,000,000. compaction_trigger_tokens accepts 8,000 to 2,000,000 (200k is
+shorthand for 200,000) or `off`; Relay always compacts before the model's own
+limit, whatever this is set to. Values live in the same settings store as the desktop app.
 
 `relay-cli settings <key> [value]` is shorthand for `get` and `set`.";
 
@@ -780,6 +784,10 @@ struct ChatArgs {
         value_parser = parse_max_output_tokens
     )]
     max_output: Option<u32>,
+    /// Compact the conversation when the prompt passes this many tokens
+    /// (200k, 150000, or off); the model's hard limit always applies
+    #[arg(long, value_name = "TOKENS|off", value_parser = parse_compact_at)]
+    compact_at: Option<CompactAt>,
     /// Personality preset id
     #[arg(long, alias = "personality", value_name = "ID")]
     preset: Option<String>,
@@ -863,6 +871,7 @@ impl ChatArgs {
             reasoning: self.reasoning,
             temperature: self.temperature,
             max_output_tokens: self.max_output,
+            compact_at: self.compact_at.map(|value| value.0),
             preset: self.preset,
             instructions: self.instructions_file.or(self.instructions),
             deprecated_mode: None,
@@ -1872,6 +1881,14 @@ fn parse_temperature(value: &str) -> Result<f64, String> {
     Ok(parsed)
 }
 
+/// A `--compact-at` value: a token count, or `None` for off.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct CompactAt(Option<u32>);
+
+fn parse_compact_at(value: &str) -> Result<CompactAt, String> {
+    relay_core::parse_trigger(value).map(CompactAt)
+}
+
 fn parse_max_output_tokens(value: &str) -> Result<u32, String> {
     let parsed: u32 = value
         .trim()
@@ -2065,6 +2082,26 @@ mod tests {
             }
             other => panic!("unexpected {other:?}"),
         }
+    }
+
+    #[test]
+    fn compact_at_accepts_counts_and_off() {
+        for (value, expected) in [
+            ("200k", Some(Some(200_000))),
+            ("150000", Some(Some(150_000))),
+            ("off", Some(None)),
+        ] {
+            match parse_tty(&["chat", "--compact-at", value]) {
+                Command::Chat(options) => assert_eq!(options.compact_at, expected, "{value}"),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        match parse_tty(&["chat"]) {
+            Command::Chat(options) => assert_eq!(options.compact_at, None),
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(parse_compact_at("100").is_err());
+        assert!(parse_compact_at("soon").is_err());
     }
 
     #[test]

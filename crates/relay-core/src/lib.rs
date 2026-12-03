@@ -22,6 +22,7 @@
 
 #![forbid(unsafe_code)]
 
+mod compaction;
 mod content;
 mod conversation;
 mod error;
@@ -38,6 +39,16 @@ mod tool;
 mod usage;
 mod workspace;
 
+pub use compaction::{
+    Calibration, Compaction, CompactionHistory, DEFAULT_COMPACTION_TRIGGER_TOKENS,
+    IMAGE_TOKEN_ESTIMATE, MAX_CALIBRATION, MAX_COMPACTION_TRIGGER_TOKENS,
+    MIN_COMPACTION_TRIGGER_TOKENS, Measured, SAFETY_MARGIN_PERCENT, SUMMARY_PREFIX,
+    TAIL_TARGET_PERCENT, clamp_trigger, drop_oldest, effective_trigger, entry_tokens,
+    estimate_prompt_tokens, estimate_request_message_tokens, estimate_tools_tokens, hard_ceiling,
+    history_for_request, is_summary_message, pack_entries, parse_trigger, plan_forced_tail_start,
+    plan_tail_start, summary_body, summary_message, tail_target_tokens, transcript_entries,
+    trigger_label, truncate_middle,
+};
 pub use content::{ChatMessage, ContentBlock, ImageAttachment, Role};
 pub use conversation::ConversationSummary;
 pub use error::{CoreError, Result};

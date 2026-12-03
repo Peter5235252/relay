@@ -47,13 +47,17 @@ use crate::streaming::{self, StartedStream};
 use crate::theme;
 
 /// Read one conversation and its messages. Runs off the UI thread at startup.
-fn fetch_conversation(
-    store: &Store,
-    id: &str,
-) -> Result<(ConversationSummary, Vec<ChatMessage>), String> {
+type LoadedConversation = (
+    ConversationSummary,
+    Vec<ChatMessage>,
+    Vec<relay_core::Compaction>,
+);
+
+fn fetch_conversation(store: &Store, id: &str) -> Result<LoadedConversation, String> {
     let summary = store.conversation(id).map_err(|error| error.to_string())?;
     let messages = store.messages(id).map_err(|error| error.to_string())?;
-    Ok((summary, messages))
+    let compactions = store.compactions(id).map_err(|error| error.to_string())?;
+    Ok((summary, messages, compactions))
 }
 
 /// Which primary surface is showing.
@@ -159,6 +163,11 @@ pub struct RelayApp {
     pub(crate) conversation_title: String,
     /// Shared so rendering and the stream mirror never deep-copy a message.
     pub(crate) messages: Vec<Arc<ChatMessage>>,
+    /// The open conversation's compactions, oldest boundary first. Each draws
+    /// a "Context compacted" divider after the message it covers through.
+    pub(crate) compactions: Vec<relay_core::Compaction>,
+    /// A manual "Compact context" request is running.
+    pub(crate) compacting: bool,
     /// The latest conversation is still being read from disk (first frame is
     /// already up); the transcript shows a blank pane instead of the welcome.
     pub(crate) restoring: bool,
@@ -357,6 +366,8 @@ impl RelayApp {
             stream_render: Coalescer::new(STREAM_RENDER_INTERVAL),
             stream_render_task: None,
             first_frame_traced: false,
+            compactions: Vec::new(),
+            compacting: false,
             usage_cache: std::cell::Cell::new(None),
             notice: None,
             memory_notice: None,
@@ -478,8 +489,8 @@ impl RelayApp {
                 }
                 if this.restoring {
                     this.restoring = false;
-                    if let Some(Ok((summary, messages))) = conversation {
-                        this.apply_loaded_conversation(summary, messages, window, cx);
+                    if let Some(Ok((summary, messages, compactions))) = conversation {
+                        this.apply_loaded_conversation(summary, messages, compactions, window, cx);
                         this.rebuild_model_select(window, cx);
                         this.rebuild_reasoning_select(window, cx);
                     }
@@ -816,20 +827,21 @@ impl RelayApp {
     }
 
     fn load_conversation_data(&mut self, id: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let (summary, messages) = match fetch_conversation(&self.store, id) {
+        let (summary, messages, compactions) = match fetch_conversation(&self.store, id) {
             Ok(loaded) => loaded,
             Err(error) => {
                 tracing::warn!(%error, "could not open conversation");
                 return;
             }
         };
-        self.apply_loaded_conversation(summary, messages, window, cx);
+        self.apply_loaded_conversation(summary, messages, compactions, window, cx);
     }
 
     fn apply_loaded_conversation(
         &mut self,
         summary: ConversationSummary,
         messages: Vec<ChatMessage>,
+        compactions: Vec<relay_core::Compaction>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
@@ -843,6 +855,8 @@ impl RelayApp {
         );
         self.apply_workspace_folder(folder);
         self.messages = messages.into_iter().map(Arc::new).collect();
+        self.compactions = compactions;
+        self.compacting = false;
         // Markdown state for each message is built when it first renders.
         self.chat.clear_caches(cx);
         self.chat.reset_transcript(self.messages.len());
@@ -886,6 +900,96 @@ impl RelayApp {
         }
     }
 
+    /// Re-read the conversation's compactions from the store, which drops
+    /// the ones whose boundary message was deleted (edit or regenerate).
+    pub(crate) fn reload_compactions(&mut self, conversation_id: &str) {
+        self.compactions = self.store.compactions(conversation_id).unwrap_or_default();
+    }
+
+    /// Remember a compaction and redraw the row it ends on, which now shows a
+    /// "Context compacted" divider.
+    pub(crate) fn add_compaction(&mut self, compaction: relay_core::Compaction) {
+        let row = self
+            .messages
+            .iter()
+            .position(|message| message.id == compaction.covers_through_message_id);
+        self.compactions
+            .retain(|existing| existing.id != compaction.id);
+        self.compactions.push(compaction);
+        if let Some(row) = row {
+            self.chat.transcript.splice(row..row + 1, 1);
+        }
+    }
+
+    /// Summarize the open conversation's older messages now ("Compact
+    /// context"). The full transcript stays; only what the next request is
+    /// built from changes.
+    pub(crate) fn compact_context(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.compacting || self.is_streaming() || self.messages.is_empty() {
+            return;
+        }
+        let Some(conversation_id) = self.conversation_id.clone() else {
+            return;
+        };
+        if !self.workspace_folder_ready(cx) {
+            return;
+        }
+        let model = self.current_model();
+        let settings = self.settings.clone();
+        let messages: Vec<ChatMessage> = self.messages.iter().map(|m| (**m).clone()).collect();
+        let latest = self.compactions.last().cloned();
+        let store = self.store.clone();
+        let workspace = relay_core::Workspace::new(&self.workspace_folder).ok();
+        let runtime = self.runtime.clone();
+        self.compacting = true;
+        self.notice = Some("Compacting the conversation context…".to_owned());
+        cx.notify();
+        let id = conversation_id.clone();
+        cx.spawn_in(window, async move |this, cx| {
+            let job = runtime.spawn(async move {
+                relay_engine::compaction::compact_conversation(
+                    &settings,
+                    &model,
+                    &messages,
+                    latest.as_ref(),
+                    Some((store, id)),
+                    workspace.as_ref(),
+                    relay_core::FrontEnd::Desktop,
+                    &CancellationToken::new(),
+                )
+                .await
+            });
+            let result = job.await;
+            let _ = this.update_in(cx, |this, _window, cx| {
+                this.compacting = false;
+                if this.conversation_id.as_deref() != Some(conversation_id.as_str()) {
+                    return;
+                }
+                this.notice = match result {
+                    Ok(Ok(Some(done))) => {
+                        let note = format!(
+                            "Context compacted: about {} → {} tokens. The full conversation is still saved.",
+                            relay_core::format_tokens_exact(done.before_tokens),
+                            relay_core::format_tokens_exact(done.after_tokens),
+                        );
+                        if let Some(record) = done.to_record(&conversation_id) {
+                            this.add_compaction(record);
+                        }
+                        Some(note)
+                    }
+                    Ok(Ok(None)) => Some(
+                        "Nothing to compact yet: there is nothing older than the most recent messages."
+                            .to_owned(),
+                    ),
+                    Ok(Err(error)) => Some(format!("Could not compact the context: {error}")),
+                    Err(error) => Some(format!("Could not compact the context: {error}")),
+                };
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     /// Start a blank conversation. Nothing is written until the first prompt.
     pub(crate) fn new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.abandon_stream();
@@ -893,6 +997,7 @@ impl RelayApp {
         self.conversation_title = "New chat".to_owned();
         self.restoring = false;
         self.messages.clear();
+        self.compactions.clear();
         self.chat.clear_caches(cx);
         self.chat.reset_transcript(0);
         self.draft_model = self.settings.default_model.clone();
@@ -1187,6 +1292,7 @@ impl RelayApp {
                         this.conversation_id = None;
                         this.conversation_title = "New chat".to_owned();
                         this.messages.clear();
+                        this.compactions.clear();
                         this.chat.clear_caches(cx);
                         this.chat.reset_transcript(0);
                         this.draft_model = this.settings.default_model.clone();
@@ -1567,6 +1673,8 @@ impl RelayApp {
             }
             self.messages.truncate(idx + 1);
         }
+        // The store dropped compactions whose boundary was deleted.
+        self.reload_compactions(&conversation_id);
         self.refresh_conversations(cx);
         self.generate(conversation_id, window, cx);
     }
@@ -1581,16 +1689,19 @@ impl RelayApp {
         let workspace = relay_core::Workspace::new(&self.workspace_folder).ok();
         let memories = relay_engine::memory::prompt_memories(&self.store, workspace.as_ref());
         let history: Vec<ChatMessage> = self.messages.iter().map(|m| (**m).clone()).collect();
-        let request = relay_engine::agent::prepare_request_in(
+        self.reload_compactions(&conversation_id);
+        let prepared = relay_engine::agent::prepare_request_compacting(
             &self.settings,
             &model,
             &history,
+            self.compactions.last(),
             &self.chat.presets,
             &memories,
             workspace.as_ref(),
             relay_core::FrontEnd::Desktop,
             true,
         );
+        let request = prepared.request;
         relay_engine::memory::touch_injected(&self.store, &memories);
         tracing::debug!(
             mode = ?self.settings.agent_mode,
@@ -1614,7 +1725,12 @@ impl RelayApp {
             request,
             streaming::AgentOptions::from_settings(&self.settings)
                 .with_workspace(workspace)
-                .with_memory(Some(self.store.clone())),
+                .with_memory(Some(self.store.clone()))
+                .with_compaction(
+                    prepared
+                        .compaction
+                        .with_store(Some(self.store.clone()), Some(conversation_id.clone())),
+                ),
         ) {
             Ok(started) => started,
             Err(error) => {
@@ -1749,6 +1865,33 @@ impl RelayApp {
                     text: relay_engine::memory::change_notice(action, summary, undo),
                     undo: (!noop).then(|| undo.clone()),
                 });
+                cx.notify();
+                render = false;
+            }
+            TurnUpdate::Compacted {
+                id,
+                before_tokens,
+                after_tokens,
+                summarized_messages,
+                automatic,
+                summary,
+                covers_through_message_id,
+            } => {
+                let conversation_id = stream.conversation_id.clone();
+                if let Some(covers) = covers_through_message_id {
+                    self.add_compaction(relay_core::Compaction {
+                        id: id.to_owned(),
+                        conversation_id,
+                        summary: summary.to_owned(),
+                        covers_through_message_id: covers.to_owned(),
+                        model: self.current_model_slug(),
+                        tokens_before: before_tokens,
+                        tokens_after: after_tokens,
+                        summarized_messages,
+                        automatic,
+                        created_at: chrono::Utc::now(),
+                    });
+                }
                 cx.notify();
                 render = false;
             }
@@ -1951,6 +2094,7 @@ impl RelayApp {
                                     app.conversation_id = None;
                                     app.conversation_title = "New chat".to_owned();
                                     app.messages.clear();
+                                    app.compactions.clear();
                                     app.chat.clear_caches(cx);
                                     app.chat.reset_transcript(0);
                                     app.draft_model = app.settings.default_model.clone();

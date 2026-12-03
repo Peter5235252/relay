@@ -1,7 +1,7 @@
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
 use relay_core::{
-    AppSettings, ChatMessage, ContentBlock, MemoryKind, MemoryScope, MemorySource,
+    AppSettings, ChatMessage, Compaction, ContentBlock, MemoryKind, MemoryScope, MemorySource,
     PersonalityPreset, ReasoningEffort, Usage,
 };
 use relay_store::{DatabaseKey, MemoryFilter, MemoryPatch, NewMemory, Store};
@@ -851,4 +851,115 @@ fn restore_memory_rejects_invalid_content() {
     memory.created_at = "2026-01-01T00:00:00.000Z".to_owned();
     memory.updated_at = memory.created_at.clone();
     assert!(store.restore_memory(&memory).is_err());
+}
+
+fn conversation_with_messages(store: &Store, count: usize) -> (String, Vec<ChatMessage>) {
+    let id = store
+        .create_conversation("claude-sonnet-5-5")
+        .expect("create");
+    let mut messages = Vec::new();
+    for index in 0..count {
+        let message = if index % 2 == 0 {
+            ChatMessage::user(format!("question {index}"))
+        } else {
+            ChatMessage::assistant(
+                "claude-sonnet-5-5",
+                vec![ContentBlock::text(format!("answer {index}"))],
+                None,
+            )
+        };
+        store.append_message(&id, &message).expect("append");
+        messages.push(message);
+    }
+    (id, messages)
+}
+
+#[test]
+fn compactions_round_trip_and_keep_every_message() {
+    let store = store();
+    let (id, messages) = conversation_with_messages(&store, 6);
+    assert!(store.latest_compaction(&id).expect("none yet").is_none());
+
+    let first = Compaction::new(
+        &id,
+        "first summary",
+        &messages[1].id,
+        "m",
+        900,
+        100,
+        2,
+        true,
+    );
+    store.add_compaction(&first).expect("add");
+    let second = Compaction::new(
+        &id,
+        "second summary",
+        &messages[3].id,
+        "m",
+        1_500,
+        150,
+        4,
+        false,
+    );
+    store.add_compaction(&second).expect("add");
+
+    let all = store.compactions(&id).expect("list");
+    assert_eq!(all, vec![first.clone(), second.clone()]);
+    assert_eq!(store.latest_compaction(&id).expect("latest"), Some(second));
+
+    // Nothing is deleted: the transcript is intact.
+    assert_eq!(store.messages(&id).expect("messages").len(), 6);
+    assert!(
+        store
+            .export_markdown(&id)
+            .expect("export")
+            .contains("question 0")
+    );
+}
+
+#[test]
+fn compaction_must_point_at_a_stored_message() {
+    let store = store();
+    let (id, _) = conversation_with_messages(&store, 2);
+    let bad = Compaction::new(&id, "s", "no-such-message", "m", 1, 1, 1, true);
+    assert!(store.add_compaction(&bad).is_err());
+    let (other, other_messages) = conversation_with_messages(&store, 2);
+    let crossed = Compaction::new(&id, "s", &other_messages[0].id, "m", 1, 1, 1, true);
+    assert!(store.add_compaction(&crossed).is_err());
+    assert!(store.compactions(&other).expect("list").is_empty());
+}
+
+#[test]
+fn deleting_messages_after_a_boundary_drops_only_later_compactions() {
+    let store = store();
+    let (id, messages) = conversation_with_messages(&store, 6);
+    let early = Compaction::new(&id, "early", &messages[1].id, "m", 1, 1, 2, true);
+    let late = Compaction::new(&id, "late", &messages[4].id, "m", 1, 1, 5, true);
+    store.add_compaction(&early).expect("add");
+    store.add_compaction(&late).expect("add");
+    store
+        .delete_messages_after(&id, &messages[2].id)
+        .expect("delete");
+    let left = store.compactions(&id).expect("list");
+    assert_eq!(left, vec![early]);
+}
+
+#[test]
+fn deleting_a_conversation_removes_its_compactions() {
+    let store = store();
+    let (id, messages) = conversation_with_messages(&store, 2);
+    store
+        .add_compaction(&Compaction::new(
+            &id,
+            "s",
+            &messages[0].id,
+            "m",
+            1,
+            1,
+            1,
+            true,
+        ))
+        .expect("add");
+    store.delete_conversation(&id).expect("delete");
+    assert!(store.compactions(&id).expect("list").is_empty());
 }

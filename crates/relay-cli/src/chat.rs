@@ -218,6 +218,8 @@ pub struct ChatOptions {
     pub temperature: Option<f64>,
     /// Output cap override. Zero uses the model default.
     pub max_output_tokens: Option<u32>,
+    /// Compaction trigger override (`--compact-at`): `Some(None)` is off.
+    pub compact_at: Option<Option<u32>>,
     /// Personality preset override.
     pub preset: Option<String>,
     /// Custom instructions override.
@@ -277,6 +279,10 @@ struct ChatSession {
     pending_attachments: PendingAttachments,
     /// `--no-save`: nothing about this conversation reaches the store.
     ephemeral: bool,
+    /// The latest compaction made in this process. Saved conversations read
+    /// it back from the store; an ephemeral session keeps it here so it still
+    /// compacts in memory.
+    compaction: Option<relay_core::Compaction>,
 }
 
 enum Flow {
@@ -548,6 +554,9 @@ fn option_changes(ctx: &CliContext, options: &ChatOptions) -> Result<Vec<Change>
     if let Some(max_output) = options.max_output_tokens {
         changes.push(Change::MaxOutput(max_output));
     }
+    if let Some(trigger) = options.compact_at {
+        changes.push(Change::CompactAt(trigger));
+    }
     if let Some(preset) = &options.preset {
         if !commands::preset_exists(ctx, preset)? {
             return Err(CliError::unknown_preset(preset));
@@ -639,6 +648,7 @@ fn open_session(
         show_thinking: ctx.settings().show_thinking,
         pending_attachments,
         ephemeral: one_shot && options.no_save,
+        compaction: None,
     })
 }
 
@@ -706,6 +716,7 @@ fn session_from_summary(
         show_thinking: ctx.settings().show_thinking,
         pending_attachments: PendingAttachments::new(),
         ephemeral: false,
+        compaction: None,
     })
 }
 
@@ -937,6 +948,27 @@ fn injected_memories(
     memory::prompt_memories(&ctx.store, workspace)
 }
 
+/// One dim line announcing a compaction.
+fn compaction_line(before: u64, after: u64, summarized: u32, automatic: bool) -> String {
+    format!(
+        "context compacted{}: ~{} → ~{} tokens, {summarized} earlier message{} summarized \
+         (the full conversation is still saved)",
+        if automatic { " automatically" } else { "" },
+        format_tokens_exact(before),
+        format_tokens_exact(after),
+        if summarized == 1 { "" } else { "s" },
+    )
+}
+
+/// The compaction a request for this session starts from: the stored one for
+/// a saved conversation, the in-memory one for an ephemeral session.
+fn current_compaction(ctx: &CliContext, session: &ChatSession) -> Option<relay_core::Compaction> {
+    match (&session.conversation_id, session.ephemeral) {
+        (Some(id), false) => ctx.store.latest_compaction(id).ok().flatten(),
+        _ => session.compaction.clone(),
+    }
+}
+
 async fn stream_assistant(
     ctx: &mut CliContext,
     session: &mut ChatSession,
@@ -951,10 +983,12 @@ async fn stream_assistant(
     // `/workspace`), not re-read from the process directory each turn.
     let workspace = ctx.workspace.clone();
     let memories = injected_memories(ctx, session, workspace.as_ref());
-    let request = agent::prepare_request_in(
+    let latest = current_compaction(ctx, session);
+    let prepared = agent::prepare_request_compacting(
         ctx.settings(),
         model,
         &session.messages,
+        latest.as_ref(),
         &presets,
         &memories,
         workspace.as_ref(),
@@ -962,14 +996,21 @@ async fn stream_assistant(
         !session.ephemeral,
     );
     memory::touch_injected(&ctx.store, &memories);
-    // `--no-save` neither reads nor writes memory, so it gets no memory tools.
+    // `--no-save` neither reads nor writes memory, so it gets no memory tools,
+    // and its compactions stay in memory.
     let memory_store = (!session.ephemeral).then(|| ctx.store.clone());
+    let memory_store_for_compaction = memory_store.clone();
     let started = streaming::start(
         &ctx.runtime,
-        request,
+        prepared.request,
         streaming::AgentOptions::from_settings(ctx.settings())
             .with_workspace(workspace.clone())
-            .with_memory(memory_store),
+            .with_memory(memory_store)
+            .with_compaction(
+                prepared
+                    .compaction
+                    .with_store(memory_store_for_compaction, session.conversation_id.clone()),
+            ),
     )
     .map_err(|error| format!("could not start the request: {error}"))?;
 
@@ -1070,6 +1111,44 @@ async fn stream_assistant(
                             let notice = memory::change_notice(action, summary, undo);
                             let hint = if noop { "" } else { " (undo: /memory undo)" };
                             eprintln!("  {}", output::err::dim(&format!("{notice}{hint}")));
+                            spinner.show("Thinking…");
+                        }
+                    }
+                    TurnUpdate::Compacted {
+                        id,
+                        before_tokens,
+                        after_tokens,
+                        summarized_messages,
+                        automatic,
+                        summary,
+                        covers_through_message_id,
+                    } => {
+                        if let Some(covers) = covers_through_message_id {
+                            session.compaction = Some(relay_core::Compaction {
+                                id: id.to_owned(),
+                                conversation_id: session.conversation_id.clone().unwrap_or_default(),
+                                summary: summary.to_owned(),
+                                covers_through_message_id: covers.to_owned(),
+                                model: model.slug.clone(),
+                                tokens_before: before_tokens,
+                                tokens_after: after_tokens,
+                                summarized_messages,
+                                automatic,
+                                created_at: chrono::Utc::now(),
+                            });
+                        }
+                        if !silent {
+                            spinner.pause();
+                            live.break_line();
+                            eprintln!(
+                                "  {}",
+                                output::err::dim(&compaction_line(
+                                    before_tokens,
+                                    after_tokens,
+                                    summarized_messages,
+                                    automatic
+                                ))
+                            );
                             spinner.show("Thinking…");
                         }
                     }
@@ -1409,6 +1488,7 @@ async fn run_slash(
                 show_thinking: session.show_thinking,
                 pending_attachments: PendingAttachments::new(),
                 ephemeral: false,
+                compaction: None,
             };
             println!("New conversation · {}", session.model_slug);
         }
@@ -1659,6 +1739,80 @@ async fn run_slash(
                 scope_note(save, SESSION_ONLY);
             }
         }
+        "compact" => {
+            if session.messages.is_empty() {
+                return Err("There is nothing to compact yet.".to_owned());
+            }
+            let model = agent::resolve_model(&session.model_slug);
+            ensure_model_ready(ctx, &model, session.yes).await?;
+            let previous = current_compaction(ctx, session);
+            let store = match (&session.conversation_id, session.ephemeral) {
+                (Some(id), false) => Some((ctx.store.clone(), id.clone())),
+                _ => None,
+            };
+            eprintln!(
+                "{}",
+                output::err::dim("Compacting the conversation context…")
+            );
+            let cancel = tokio_util::sync::CancellationToken::new();
+            let compact = relay_engine::compaction::compact_conversation(
+                ctx.settings(),
+                &model,
+                &session.messages,
+                previous.as_ref(),
+                store,
+                ctx.workspace.as_ref(),
+                relay_core::FrontEnd::Cli,
+                &cancel,
+            );
+            let result = tokio::select! {
+                result = compact => result,
+                _ = tokio::signal::ctrl_c() => {
+                    cancel.cancel();
+                    return Err(output::cancelled());
+                }
+            };
+            match result? {
+                Some(result) => {
+                    session.compaction =
+                        result.to_record(session.conversation_id.as_deref().unwrap_or(""));
+                    println!(
+                        "{}",
+                        output::dim(&compaction_line(
+                            result.before_tokens,
+                            result.after_tokens,
+                            result.summarized_messages,
+                            false,
+                        ))
+                    );
+                }
+                None => println!(
+                    "Nothing to compact: there is nothing older than the most recent messages."
+                ),
+            }
+        }
+        "compact-at" | "compact_at" => {
+            if rest.is_empty() {
+                let (ceiling, trigger) = agent::compaction_limits(
+                    ctx.settings(),
+                    &agent::resolve_model(&session.model_slug),
+                );
+                println!(
+                    "{} · compacts at {} tokens (hard limit {})",
+                    relay_core::trigger_label(ctx.settings().compaction_trigger_tokens),
+                    format_tokens_exact(u64::from(trigger)),
+                    format_tokens_exact(u64::from(ceiling))
+                );
+            } else {
+                let trigger = relay_core::parse_trigger(rest)?;
+                ctx.apply_changes(vec![Change::CompactAt(trigger)], save)?;
+                println!(
+                    "Compaction: {}",
+                    relay_core::trigger_label(ctx.settings().compaction_trigger_tokens)
+                );
+                scope_note(save, SESSION_ONLY);
+            }
+        }
         "instructions" => {
             if rest.is_empty() {
                 if ctx.settings().custom_instructions.trim().is_empty() {
@@ -1795,6 +1949,7 @@ async fn run_slash(
                 show_thinking: session.show_thinking,
                 pending_attachments: PendingAttachments::new(),
                 ephemeral: false,
+                compaction: None,
             };
         }
         "delete" => {
@@ -1817,6 +1972,7 @@ async fn run_slash(
                 show_thinking: session.show_thinking,
                 pending_attachments: PendingAttachments::new(),
                 ephemeral: false,
+                compaction: None,
             };
         }
         "export" => {

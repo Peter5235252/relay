@@ -99,6 +99,13 @@ pub const COMMANDS: &[SlashCommand] = &[
     ),
     cmd("retry", &[], "", "Regenerate the last turn", ArgKind::None),
     cmd(
+        "compact",
+        &[],
+        "",
+        "Summarize older messages now to free context (the full transcript is kept)",
+        ArgKind::None,
+    ),
+    cmd(
         "model",
         &[],
         "[slug] [--save]",
@@ -140,6 +147,13 @@ pub const COMMANDS: &[SlashCommand] = &[
         "[tokens|default] [--save]",
         "Show or set the output cap (this session; --save sets the default)",
         ArgKind::Words(&["default"]),
+    ),
+    cmd(
+        "compact-at",
+        &["compact_at"],
+        "[tokens|off] [--save]",
+        "Show or set when the context is compacted automatically (this session; --save sets the default)",
+        ArgKind::Words(&["off", "default"]),
     ),
     cmd(
         "instructions",
@@ -330,6 +344,7 @@ const SAVEABLE: &[&str] = &[
     "reasoning",
     "temperature",
     "max-output",
+    "compact-at",
     "instructions",
     "approval",
     "thinking",

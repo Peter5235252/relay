@@ -436,3 +436,31 @@ fn persist_writes_only_worthwhile_turns() {
     assert_eq!(stored.len(), 1);
     assert_eq!(stored[0].text(), "hello");
 }
+
+#[test]
+fn compaction_is_reported_but_never_stored_in_the_message() {
+    let mut acc = acc();
+    let event = StreamEvent::Compacted {
+        id: "k1".into(),
+        before_tokens: 900,
+        after_tokens: 100,
+        summarized_messages: 7,
+        automatic: true,
+        summary: "the summary".into(),
+        covers_through_message_id: Some("m3".into()),
+    };
+    assert_eq!(
+        acc.apply(&event),
+        TurnUpdate::Compacted {
+            id: "k1",
+            before_tokens: 900,
+            after_tokens: 100,
+            summarized_messages: 7,
+            automatic: true,
+            summary: "the summary",
+            covers_through_message_id: Some("m3"),
+        }
+    );
+    assert!(acc.message().blocks.is_empty());
+    assert_eq!(acc.text(), "");
+}

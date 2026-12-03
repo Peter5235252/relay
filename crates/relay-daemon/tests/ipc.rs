@@ -1044,3 +1044,126 @@ async fn agent_memory_changes_are_announced_and_undoable() {
     stop(&mut client, handle).await;
     let _ = std::fs::remove_dir_all(dir);
 }
+
+fn text_response(text: &str) -> String {
+    sse_response(&[&format!(
+        "{{\"choices\":[{{\"delta\":{{\"content\":\"{text}\"}}}}],\
+         \"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}}}"
+    )])
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn chat_compact_summarizes_older_messages_and_keeps_the_transcript() {
+    let endpoint = fake_openai_script(
+        Duration::ZERO,
+        vec![
+            text_response("first answer"),
+            text_response("second answer"),
+            text_response("## User goals\\nDaemon summary"),
+        ],
+    )
+    .await;
+    let dir = runtime_dir("compact");
+    let handle = start_daemon(&dir, local_settings(&endpoint)).await;
+    let mut client = connect(&dir).await;
+
+    let first = client
+        .call(
+            "chat.send",
+            json!({"message": "first question", "model": "local/test-model"}),
+        )
+        .await
+        .expect("first turn");
+    let conversation_id = first["conversation_id"].as_str().expect("id").to_owned();
+
+    // One turn only: nothing is older than the most recent messages.
+    let nothing = client
+        .call("chat.compact", json!({"conversation_id": conversation_id}))
+        .await
+        .expect("compact one turn");
+    assert_eq!(nothing["compacted"], json!(false));
+
+    client
+        .call(
+            "chat.send",
+            json!({"conversation_id": conversation_id, "message": "second question"}),
+        )
+        .await
+        .expect("second turn");
+
+    let mut events = Vec::new();
+    let result = client
+        .call_with_events(
+            "chat.compact",
+            json!({"conversation_id": conversation_id}),
+            |event| events.push(event.method.clone()),
+        )
+        .await
+        .expect("compact");
+    assert_eq!(result["compacted"], json!(true), "{result}");
+    assert_eq!(result["compaction"]["summarized_messages"], json!(2));
+    assert!(
+        result["compaction"]["summary"]
+            .as_str()
+            .is_some_and(|s| s.contains("Daemon summary")),
+        "{result}"
+    );
+    assert!(events.iter().any(|e| e == "turn.compacted"), "{events:?}");
+
+    let stored = client
+        .call(
+            "conversations.get",
+            json!({"conversation_id": conversation_id}),
+        )
+        .await
+        .expect("stored");
+    // Nothing deleted; the compaction is listed with its boundary.
+    assert_eq!(stored["messages"].as_array().map(Vec::len), Some(4));
+    let compactions = stored["compactions"].as_array().expect("compactions");
+    assert_eq!(compactions.len(), 1);
+    assert_eq!(
+        compactions[0]["covers_through_message_id"],
+        stored["messages"][1]["id"]
+    );
+
+    let missing = client
+        .call("chat.compact", json!({"conversation_id": "nope"}))
+        .await;
+    assert!(missing.is_err());
+
+    stop(&mut client, handle).await;
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn compaction_trigger_setting_round_trips_through_settings_update() {
+    let dir = runtime_dir("trigger");
+    let handle = start_daemon(&dir, AppSettings::default()).await;
+    let mut client = connect(&dir).await;
+    let initial = client.call("settings.get", json!({})).await.expect("get");
+    assert_eq!(
+        initial["settings"]["compaction_trigger_tokens"],
+        json!(200_000)
+    );
+    let off = client
+        .call(
+            "settings.update",
+            json!({"patch": {"compaction_trigger_tokens": null}}),
+        )
+        .await
+        .expect("off");
+    assert_eq!(off["settings"]["compaction_trigger_tokens"], Value::Null);
+    let clamped = client
+        .call(
+            "settings.update",
+            json!({"patch": {"compaction_trigger_tokens": 10}}),
+        )
+        .await
+        .expect("clamped");
+    assert_eq!(
+        clamped["settings"]["compaction_trigger_tokens"],
+        json!(8_000)
+    );
+    stop(&mut client, handle).await;
+    let _ = std::fs::remove_dir_all(dir);
+}

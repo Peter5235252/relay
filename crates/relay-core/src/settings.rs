@@ -253,6 +253,13 @@ pub struct AppSettings {
     /// loop stops. Clamped to [`MIN_AGENT_ITERATIONS`]..=[`MAX_AGENT_ITERATIONS`].
     #[serde(default = "default_max_agent_iterations")]
     pub max_agent_iterations: u32,
+    /// Estimated prompt size, in tokens, at which Relay compacts the
+    /// conversation early. `None` turns early compaction off; Relay still
+    /// compacts before the model's hard input limit. Clamped to
+    /// [`MIN_COMPACTION_TRIGGER_TOKENS`]..=[`MAX_COMPACTION_TRIGGER_TOKENS`]
+    /// by `normalize`, and to each model's own ceiling when used.
+    #[serde(default = "default_compaction_trigger_tokens")]
+    pub compaction_trigger_tokens: Option<u32>,
     /// Ollama endpoint.
     pub ollama_base_url: String,
     /// Preferred Ollama model.
@@ -305,6 +312,7 @@ impl Default for AppSettings {
             max_output_tokens: 0,
             reasoning: ReasoningEffort::Medium,
             max_agent_iterations: DEFAULT_MAX_AGENT_ITERATIONS,
+            compaction_trigger_tokens: default_compaction_trigger_tokens(),
             ollama_base_url: "http://localhost:11434".to_owned(),
             ollama_model: String::new(),
             local_base_url: "http://localhost:8000/v1".to_owned(),
@@ -336,6 +344,8 @@ impl AppSettings {
         self.max_agent_iterations = self
             .max_agent_iterations
             .clamp(MIN_AGENT_ITERATIONS, MAX_AGENT_ITERATIONS);
+        self.compaction_trigger_tokens =
+            crate::compaction::clamp_trigger(self.compaction_trigger_tokens);
         if self.font_family.trim().is_empty() {
             self.font_family = "Fira Sans".to_owned();
         }
@@ -373,6 +383,10 @@ pub const MAX_AGENT_ITERATIONS: u32 = 200;
 
 fn default_max_agent_iterations() -> u32 {
     DEFAULT_MAX_AGENT_ITERATIONS
+}
+
+fn default_compaction_trigger_tokens() -> Option<u32> {
+    Some(crate::compaction::DEFAULT_COMPACTION_TRIGGER_TOKENS)
 }
 
 fn default_bundled_context_size() -> u32 {
@@ -504,6 +518,51 @@ mod tests {
         s.max_agent_iterations = 10_000;
         s.normalize();
         assert_eq!(s.max_agent_iterations, MAX_AGENT_ITERATIONS);
+    }
+
+    #[test]
+    fn compaction_trigger_defaults_for_old_settings_files() {
+        let old: AppSettings = serde_json::from_str("{}").unwrap();
+        assert_eq!(old.compaction_trigger_tokens, Some(200_000));
+        assert_eq!(
+            AppSettings::default().compaction_trigger_tokens,
+            Some(200_000)
+        );
+    }
+
+    #[test]
+    fn compaction_trigger_can_be_off_and_round_trips() {
+        let off: AppSettings =
+            serde_json::from_str(r#"{"compaction_trigger_tokens":null}"#).unwrap();
+        assert_eq!(off.compaction_trigger_tokens, None);
+        let saved = serde_json::to_string(&off).unwrap();
+        assert!(saved.contains("\"compaction_trigger_tokens\":null"));
+        assert_eq!(load(&saved).compaction_trigger_tokens, None);
+        let custom: AppSettings =
+            serde_json::from_str(r#"{"compaction_trigger_tokens":123456}"#).unwrap();
+        assert_eq!(custom.compaction_trigger_tokens, Some(123_456));
+    }
+
+    #[test]
+    fn compaction_trigger_is_clamped_to_the_accepted_range() {
+        let mut s = AppSettings {
+            compaction_trigger_tokens: Some(10),
+            ..AppSettings::default()
+        };
+        s.normalize();
+        assert_eq!(
+            s.compaction_trigger_tokens,
+            Some(crate::MIN_COMPACTION_TRIGGER_TOKENS)
+        );
+        s.compaction_trigger_tokens = Some(u32::MAX);
+        s.normalize();
+        assert_eq!(
+            s.compaction_trigger_tokens,
+            Some(crate::MAX_COMPACTION_TRIGGER_TOKENS)
+        );
+        s.compaction_trigger_tokens = None;
+        s.normalize();
+        assert_eq!(s.compaction_trigger_tokens, None);
     }
 
     #[test]

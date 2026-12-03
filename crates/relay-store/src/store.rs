@@ -9,8 +9,8 @@ use std::{
 use chrono::{DateTime, SecondsFormat, Utc};
 use directories::BaseDirs;
 use relay_core::{
-    AppSettings, ChatMessage, ContentBlock, ConversationSummary, MAX_MEMORY_CHARS, Memory,
-    MemoryKind, MemoryScope, MemorySource, PersonalityPreset, Role, Usage, builtin_presets,
+    AppSettings, ChatMessage, Compaction, ContentBlock, ConversationSummary, MAX_MEMORY_CHARS,
+    Memory, MemoryKind, MemoryScope, MemorySource, PersonalityPreset, Role, Usage, builtin_presets,
     conversation_markdown, title_from_prompt,
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -20,7 +20,7 @@ use crate::{DatabaseKey, Result, StoreError};
 
 const SQLITE_HEADER: &[u8] = b"SQLite format 3\0";
 
-const SCHEMA_VERSION: i32 = 5;
+const SCHEMA_VERSION: i32 = 6;
 
 /// The result of appending a message.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -528,14 +528,119 @@ impl Store {
     }
 
     /// Delete all messages after the given message (by position).
+    ///
+    /// A compaction whose boundary message is deleted goes with it (its
+    /// summary would describe messages that no longer exist); earlier ones stay.
     pub fn delete_messages_after(&self, conversation_id: &str, message_id: &str) -> Result<()> {
         let conn = self.conn()?;
+        conn.execute(
+            "DELETE FROM compactions WHERE conversation_id = ?1 AND covers_through_message_id IN \
+             (SELECT id FROM messages WHERE conversation_id = ?1 AND position > \
+              (SELECT position FROM messages WHERE conversation_id = ?1 AND id = ?2))",
+            params![conversation_id, message_id],
+        )?;
         conn.execute(
             "DELETE FROM messages WHERE conversation_id = ?1 AND position > \
              (SELECT position FROM messages WHERE conversation_id = ?1 AND id = ?2)",
             params![conversation_id, message_id],
         )?;
         Ok(())
+    }
+
+    // MARK: Compactions
+
+    /// Record a compaction. The message it covers through must be stored in
+    /// the conversation. Nothing is deleted: the covered messages stay.
+    pub fn add_compaction(&self, compaction: &Compaction) -> Result<()> {
+        let conn = self.conn()?;
+        let covered: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = ?1 AND id = ?2)",
+            params![
+                compaction.conversation_id,
+                compaction.covers_through_message_id
+            ],
+            |row| row.get(0),
+        )?;
+        if !covered {
+            return Err(StoreError::NotFound(
+                compaction.covers_through_message_id.clone(),
+            ));
+        }
+        conn.execute(
+            "INSERT INTO compactions
+             (id, conversation_id, summary, covers_through_message_id, model_slug,
+              tokens_before, tokens_after, summarized_messages, automatic, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                compaction.id,
+                compaction.conversation_id,
+                compaction.summary,
+                compaction.covers_through_message_id,
+                compaction.model,
+                i64::try_from(compaction.tokens_before).unwrap_or(i64::MAX),
+                i64::try_from(compaction.tokens_after).unwrap_or(i64::MAX),
+                i64::from(compaction.summarized_messages),
+                compaction.automatic,
+                compaction
+                    .created_at
+                    .to_rfc3339_opts(SecondsFormat::Millis, true),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// A conversation's compactions, oldest boundary first. Only compactions
+    /// whose boundary message still exists are returned.
+    pub fn compactions(&self, conversation_id: &str) -> Result<Vec<Compaction>> {
+        let conn = self.conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT c.id, c.conversation_id, c.summary, c.covers_through_message_id,
+                    c.model_slug, c.tokens_before, c.tokens_after, c.summarized_messages,
+                    c.automatic, c.created_at
+             FROM compactions c
+             JOIN messages m
+               ON m.conversation_id = c.conversation_id AND m.id = c.covers_through_message_id
+             WHERE c.conversation_id = ?1
+             ORDER BY m.position ASC, c.created_at ASC, c.rowid ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, bool>(8)?,
+                row.get::<_, String>(9)?,
+            ))
+        })?;
+        let mut compactions = Vec::new();
+        for row in rows {
+            let (id, conversation_id, summary, covers, model, before, after, count, auto, at) =
+                row?;
+            compactions.push(Compaction {
+                id,
+                conversation_id,
+                summary,
+                covers_through_message_id: covers,
+                model,
+                tokens_before: u64::try_from(before).unwrap_or(0),
+                tokens_after: u64::try_from(after).unwrap_or(0),
+                summarized_messages: u32::try_from(count).unwrap_or(0),
+                automatic: auto,
+                created_at: parse_timestamp(&at)?,
+            });
+        }
+        Ok(compactions)
+    }
+
+    /// The compaction a new request should start from: the one covering the
+    /// most messages.
+    pub fn latest_compaction(&self, conversation_id: &str) -> Result<Option<Compaction>> {
+        Ok(self.compactions(conversation_id)?.pop())
     }
 
     /// Add a cross-session memory.
@@ -1277,6 +1382,9 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     if version < 5 {
         migrate_memories_v5(&tx)?;
     }
+    if version < 6 {
+        tx.execute_batch(SCHEMA_V6)?;
+    }
     tx.pragma_update(None, "user_version", SCHEMA_VERSION)?;
     tx.commit()?;
     Ok(())
@@ -1408,6 +1516,26 @@ CREATE TABLE IF NOT EXISTS memories (
     content TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+"#;
+
+/// Context compactions: summaries of a conversation's older messages. The
+/// messages stay in `messages`; a compaction only says which prefix a summary
+/// stands in for when a request is built.
+const SCHEMA_V6: &str = r#"
+CREATE TABLE IF NOT EXISTS compactions (
+    id TEXT PRIMARY KEY NOT NULL,
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    summary TEXT NOT NULL,
+    covers_through_message_id TEXT NOT NULL,
+    model_slug TEXT NOT NULL,
+    tokens_before INTEGER NOT NULL DEFAULT 0,
+    tokens_after INTEGER NOT NULL DEFAULT 0,
+    summarized_messages INTEGER NOT NULL DEFAULT 0,
+    automatic INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS compactions_conversation
+    ON compactions(conversation_id, created_at);
 "#;
 
 /// Settings key holding the fingerprint of the built-in presets last written.
@@ -1761,6 +1889,44 @@ mod workspace_migration_tests {
         .expect("pre-add");
         let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("upgrade");
         assert_eq!(store.conversation("old").expect("old").workspace, None);
+    }
+
+    fn has_compactions_table(store: &Store) -> bool {
+        let conn = store.conn().expect("conn");
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'compactions')",
+            [],
+            |row| row.get(0),
+        )
+        .expect("lookup")
+    }
+
+    #[test]
+    fn version_five_database_gains_the_compactions_table_and_keeps_its_data() {
+        let conn = old_connection(5);
+        conn.execute(
+            "ALTER TABLE conversations ADD COLUMN workspace_path TEXT",
+            [],
+        )
+        .expect("v4 column");
+        let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("upgrade");
+        assert!(has_compactions_table(&store));
+        let version: i32 = store
+            .conn()
+            .expect("conn")
+            .pragma_query_value(None, "user_version", |row| row.get(0))
+            .expect("version");
+        assert_eq!(version, 6);
+        assert_eq!(store.conversation("old").expect("old").title, "Old chat");
+        assert!(store.latest_compaction("old").expect("none").is_none());
+    }
+
+    #[test]
+    fn compactions_migration_is_idempotent() {
+        let conn = old_connection(5);
+        conn.execute_batch(SCHEMA_V6).expect("pre-create");
+        let store = Store::from_connection(conn, PathBuf::from(":memory:")).expect("upgrade");
+        assert!(has_compactions_table(&store));
     }
 
     #[test]

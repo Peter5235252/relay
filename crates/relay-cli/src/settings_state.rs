@@ -28,6 +28,9 @@ pub enum Change {
     Temperature(f64),
     /// Output cap; zero uses the model default.
     MaxOutput(u32),
+    /// Context compaction trigger in tokens; `None` is off (the model's
+    /// hard limit still applies).
+    CompactAt(Option<u32>),
     Preset(String),
     Instructions(String),
     Agent(AgentMode),
@@ -43,6 +46,7 @@ impl Change {
             Self::Reasoning(effort) => settings.reasoning = *effort,
             Self::Temperature(value) => settings.temperature = *value,
             Self::MaxOutput(tokens) => settings.max_output_tokens = *tokens,
+            Self::CompactAt(trigger) => settings.compaction_trigger_tokens = *trigger,
             Self::Preset(id) => settings.active_preset_id.clone_from(id),
             Self::Instructions(text) => settings.custom_instructions.clone_from(text),
             Self::Agent(mode) => settings.agent_mode = *mode,

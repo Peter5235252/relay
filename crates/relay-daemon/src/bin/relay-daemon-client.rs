@@ -191,6 +191,17 @@ async fn run() -> Result<(), String> {
             }
             other => return Err(format!("unknown memory command: {other}")),
         },
+        "compact" => {
+            let id = rest
+                .first()
+                .cloned()
+                .or_else(|| conversation.clone())
+                .ok_or_else(|| "usage: compact <conversation_id>".to_owned())?;
+            let value = client
+                .call("chat.compact", json!({"conversation_id": id}))
+                .await?;
+            print_value(&value, json_output);
+        }
         "approve" => {
             let approved = !rest.iter().any(|arg| arg == "--deny");
             let id = rest
@@ -285,6 +296,17 @@ async fn run() -> Result<(), String> {
                                         .unwrap_or(""),
                                     400,
                                 ),
+                            );
+                        }
+                        "turn.compacted" => {
+                            let number = |key: &str| {
+                                event.params.get(key).and_then(Value::as_u64).unwrap_or(0)
+                            };
+                            eprintln!(
+                                "\n[context compacted] ~{} -> ~{} tokens ({} messages summarized)",
+                                number("before_tokens"),
+                                number("after_tokens"),
+                                number("summarized_messages"),
                             );
                         }
                         "turn.notice" => {
@@ -410,6 +432,7 @@ Commands:
   conversations [list|search <query>|show <id>]
   memory [list|add [--pin] [--kind K] <text>|delete <id>]
   send [PROMPT]          Send a prompt and stream the answer (stdin if omitted)
+  compact [ID]           Compact a conversation's context now (see --conversation)
   approve <ID> [--deny]  Answer a pending tool approval
   shutdown               Stop the daemon"
     );

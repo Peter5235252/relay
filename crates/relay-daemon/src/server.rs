@@ -420,6 +420,7 @@ impl Daemon {
             "chat.send" => self.chat_send(request.params.clone()).await,
             "chat.wait" => self.chat_wait(request.params.clone()).await,
             "chat.cancel" => self.chat_cancel(request.params.clone()),
+            "chat.compact" => self.chat_compact(request.params.clone()).await,
             "approval.respond" => self.approval_respond(request.params.clone()),
             other => Err(RpcError::method_not_found(other)),
         }
@@ -536,7 +537,15 @@ impl Daemon {
             .store
             .messages(&params.conversation_id)
             .map_err(map_store)?;
-        Ok(json!({"conversation": conversation, "messages": messages}))
+        let compactions = self
+            .store
+            .compactions(&params.conversation_id)
+            .map_err(map_store)?;
+        Ok(json!({
+            "conversation": conversation,
+            "messages": messages,
+            "compactions": compactions,
+        }))
     }
 
     fn conversations_create(&self, params: Option<Value>) -> Result<Value, RpcError> {
@@ -902,6 +911,118 @@ impl Daemon {
         self.wait_for_turn(&turn, params.timeout_ms).await
     }
 
+    /// Compact a conversation's context now, whatever the trigger says.
+    ///
+    /// The conversation is marked busy while the summary is written, so a
+    /// turn cannot start (or already be running) at the same time.
+    async fn chat_compact(self: &Arc<Self>, params: Option<Value>) -> Result<Value, RpcError> {
+        #[derive(Deserialize)]
+        struct Params {
+            conversation_id: String,
+        }
+        let params: Params = parse_params(params)?;
+        let conversation = self
+            .store
+            .conversation(&params.conversation_id)
+            .map_err(map_store)?;
+        let mut settings = self.load_settings();
+        let model = agent::resolve_model(&conversation.model_slug);
+        self.ensure_model_ready(&mut settings, &model, false)
+            .await?;
+        let workspace = conversation
+            .workspace
+            .as_deref()
+            .and_then(|path| open_workspace(path).ok());
+
+        let busy_id = format!("compact-{}", uuid::Uuid::new_v4());
+        {
+            let mut active = self
+                .conversation_turns
+                .lock()
+                .map_err(|_| RpcError::internal("daemon state poisoned"))?;
+            if let Some(existing) = active.get(&conversation.id) {
+                return Err(RpcError::conflict(format!(
+                    "conversation already has active turn {existing}"
+                )));
+            }
+            active.insert(conversation.id.clone(), busy_id);
+        }
+        let outcome = self
+            .compact_conversation(&settings, &model, &conversation, workspace)
+            .await;
+        if let Ok(mut active) = self.conversation_turns.lock() {
+            active.remove(&conversation.id);
+        }
+        let result = outcome?;
+        match result {
+            Some(result) => {
+                self.broadcast(
+                    "turn.compacted",
+                    json!({
+                        "turn_id": Value::Null,
+                        "conversation_id": conversation.id,
+                        "id": result.id,
+                        "before_tokens": result.before_tokens,
+                        "after_tokens": result.after_tokens,
+                        "summarized_messages": result.summarized_messages,
+                        "automatic": false,
+                        "summary": result.summary,
+                        "covers_through_message_id": result.covers_through_message_id,
+                    }),
+                );
+                self.broadcast(
+                    "conversations.changed",
+                    json!({"conversation_id": conversation.id, "action": "compacted"}),
+                );
+                Ok(json!({
+                    "conversation_id": conversation.id,
+                    "compacted": true,
+                    "compaction": {
+                        "id": result.id,
+                        "before_tokens": result.before_tokens,
+                        "after_tokens": result.after_tokens,
+                        "summarized_messages": result.summarized_messages,
+                        "summary": result.summary,
+                        "covers_through_message_id": result.covers_through_message_id,
+                        "model": result.model,
+                    },
+                }))
+            }
+            None => Ok(json!({
+                "conversation_id": conversation.id,
+                "compacted": false,
+                "compaction": Value::Null,
+                "message": "nothing older than the most recent messages to compact",
+            })),
+        }
+    }
+
+    async fn compact_conversation(
+        &self,
+        settings: &AppSettings,
+        model: &ModelSelection,
+        conversation: &ConversationSummary,
+        workspace: Option<relay_core::Workspace>,
+    ) -> Result<Option<relay_engine::compaction::CompactionResult>, RpcError> {
+        let messages = self.store.messages(&conversation.id).map_err(map_store)?;
+        let latest = self
+            .store
+            .latest_compaction(&conversation.id)
+            .map_err(map_store)?;
+        relay_engine::compaction::compact_conversation(
+            settings,
+            model,
+            &messages,
+            latest.as_ref(),
+            Some((self.store.clone(), conversation.id.clone())),
+            workspace.as_ref(),
+            relay_core::FrontEnd::Daemon,
+            &CancellationToken::new(),
+        )
+        .await
+        .map_err(RpcError::internal)
+    }
+
     fn chat_cancel(&self, params: Option<Value>) -> Result<Value, RpcError> {
         #[derive(Deserialize)]
         struct Params {
@@ -1104,10 +1225,15 @@ impl Daemon {
         let messages = self.store.messages(&conversation.id).map_err(map_store)?;
         let presets = self.store.presets().map_err(map_store)?;
         let memories = memory::prompt_memories(&self.store, workspace.as_ref());
-        let request = agent::prepare_request_in(
+        let latest = self
+            .store
+            .latest_compaction(&conversation.id)
+            .map_err(map_store)?;
+        let prepared = agent::prepare_request_compacting(
             settings,
             model,
             &messages,
+            latest.as_ref(),
             &presets,
             &memories,
             workspace.as_ref(),
@@ -1117,10 +1243,15 @@ impl Daemon {
         memory::touch_injected(&self.store, &memories);
         let started = streaming::start(
             &self.runtime,
-            request,
+            prepared.request,
             streaming::AgentOptions::from_settings(settings)
                 .with_workspace(workspace)
-                .with_memory(Some(self.store.clone())),
+                .with_memory(Some(self.store.clone()))
+                .with_compaction(
+                    prepared
+                        .compaction
+                        .with_store(Some(self.store.clone()), Some(conversation.id.clone())),
+                ),
         )
         .map_err(|error| RpcError::internal(format!("could not start the request: {error}")))?;
 
@@ -1229,6 +1360,27 @@ impl Daemon {
                                 "id": id,
                                 "summary": summary,
                                 "undo": undo.as_str(),
+                            }));
+                        }
+                        TurnUpdate::Compacted {
+                            id,
+                            before_tokens,
+                            after_tokens,
+                            summarized_messages,
+                            automatic,
+                            summary,
+                            covers_through_message_id,
+                        } => {
+                            self.broadcast("turn.compacted", json!({
+                                "turn_id": turn.id,
+                                "conversation_id": turn.conversation_id,
+                                "id": id,
+                                "before_tokens": before_tokens,
+                                "after_tokens": after_tokens,
+                                "summarized_messages": summarized_messages,
+                                "automatic": automatic,
+                                "summary": summary,
+                                "covers_through_message_id": covers_through_message_id,
                             }));
                         }
                         TurnUpdate::Done { .. } => {}

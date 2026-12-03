@@ -92,6 +92,7 @@ pub struct SettingsView {
     reasoning: StringSelect,
     temperature: Entity<InputState>,
     max_output: Entity<InputState>,
+    compaction_trigger: Entity<InputState>,
     instructions: Entity<TextareaState>,
     font_family: StringSelect,
     mono_font_family: StringSelect,
@@ -149,6 +150,15 @@ impl SettingsView {
                 settings.max_output_tokens.to_string()
             }
         });
+        let compaction_trigger = text_input(
+            window,
+            cx,
+            "200000",
+            &settings
+                .compaction_trigger_tokens
+                .unwrap_or(relay_core::DEFAULT_COMPACTION_TRIGGER_TOKENS)
+                .to_string(),
+        );
         let instructions = textarea(
             window,
             cx,
@@ -237,6 +247,7 @@ impl SettingsView {
             reasoning,
             temperature,
             max_output,
+            compaction_trigger,
             instructions,
             font_family,
             mono_font_family,
@@ -298,6 +309,14 @@ impl SettingsView {
             .trim()
             .parse::<u32>()
             .unwrap_or(0);
+        // Early compaction stays off when its switch is off; otherwise the
+        // typed trigger applies (an unreadable value keeps the previous one).
+        if self.settings.compaction_trigger_tokens.is_some()
+            && let Ok(trigger) =
+                relay_core::parse_trigger(self.compaction_trigger.read(cx).value().as_ref())
+        {
+            self.settings.compaction_trigger_tokens = trigger;
+        }
         self.settings.custom_instructions = self.instructions.read(cx).value().to_string();
         if let Some(v) = self.font_family.read(cx).selected_value().cloned() {
             self.settings.font_family = v.to_string();
@@ -681,6 +700,8 @@ impl SettingsView {
         let reasoning = self.reasoning.clone();
         let temperature = self.temperature.clone();
         let max_output = self.max_output.clone();
+        let compaction_trigger = self.compaction_trigger.clone();
+        let compaction_on = self.settings.compaction_trigger_tokens.is_some();
         let instructions = self.instructions.clone();
         let font_family = self.font_family.clone();
         let mono_font_family = self.mono_font_family.clone();
@@ -828,6 +849,37 @@ impl SettingsView {
                         "Maximum output tokens",
                         "Leave empty or 0 to use the model's default output limit.",
                         Input::new(&max_output).w(px(180.)),
+                    )),
+            )
+            .child(section(
+                "Context compaction",
+                "Long conversations are summarized so they never run into the model's limit.",
+                &theme,
+            ))
+            .child(
+                card(&theme)
+                    .child(toggle_row(
+                        "Compact early",
+                        "Summarize older messages once the conversation passes the trigger below. The full conversation always stays saved.",
+                        Switch::new("compaction-early")
+                            .checked(compaction_on)
+                            .on_click(cx.listener(|this, checked, _, cx| {
+                                this.settings.compaction_trigger_tokens = if *checked {
+                                    let typed = this.compaction_trigger.read(cx).value().to_string();
+                                    match relay_core::parse_trigger(&typed) {
+                                        Ok(Some(tokens)) => Some(tokens),
+                                        _ => Some(relay_core::DEFAULT_COMPACTION_TRIGGER_TOKENS),
+                                    }
+                                } else {
+                                    None
+                                };
+                                cx.notify();
+                            })),
+                    ))
+                    .child(field(
+                        "Trigger (tokens)",
+                        "Default 200,000 (8,000 to 2,000,000; 200k works too). Relay always compacts before the model's own limit, whichever comes first, even with early compaction off.",
+                        Input::new(&compaction_trigger).w(px(180.)),
                     )),
             )
             .child(section(

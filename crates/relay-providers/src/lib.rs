@@ -80,6 +80,26 @@ pub enum StreamEvent {
         /// a no-op token (see [`relay_core::MemoryUndo::Noop`]).
         undo: UndoToken,
     },
+    /// The agent loop compacted the conversation's older messages into a
+    /// summary (emitted by the loop or by a manual compaction, never by
+    /// providers). Front ends show a divider and remember the summary.
+    Compacted {
+        /// Id of the compaction (the stored row's id when it was persisted).
+        id: String,
+        /// Estimated prompt tokens before compacting.
+        before_tokens: u64,
+        /// Estimated prompt tokens after compacting.
+        after_tokens: u64,
+        /// How many request messages the summary replaced.
+        summarized_messages: u32,
+        /// Whether the trigger fired on its own (`false` for `/compact`).
+        automatic: bool,
+        /// The summary text.
+        summary: String,
+        /// The last stored message the summary covers, when the covered
+        /// messages include stored ones.
+        covers_through_message_id: Option<String>,
+    },
     /// The response finished normally.
     Done {
         /// Provider-specific finish reason, when reported.

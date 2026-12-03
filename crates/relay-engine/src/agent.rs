@@ -77,6 +77,21 @@ pub fn context_window(settings: &AppSettings, model: &ModelSelection) -> u32 {
     }
 }
 
+/// The hard ceiling (the most Relay ever sends) and the effective compaction
+/// trigger for `model` under `settings`, in tokens.
+pub fn compaction_limits(settings: &AppSettings, model: &ModelSelection) -> (u32, u32) {
+    let mut sized = model.clone();
+    sized.context_window = context_window(settings, model);
+    let reserved = ChatRequest::new(sized.clone(), Vec::new())
+        .with_max_output_tokens(settings.max_output_tokens)
+        .output_limit();
+    let ceiling = sized.input_ceiling(sized.context_window, reserved);
+    (
+        ceiling,
+        relay_core::effective_trigger(settings.compaction_trigger_tokens, ceiling),
+    )
+}
+
 /// Facts about the machine and the moment that the system prompt reports.
 ///
 /// Gathered once per turn by [`HostInfo::detect`]; tests build one by hand so
@@ -246,16 +261,11 @@ pub fn delegate_system_prompt(
     ))
 }
 
-/// Build the complete provider request for one turn.
-///
-/// `messages` is canonical history (including the just-saved user message).
-/// `presets` is the store's preset list and `memories` are the cross-session
-/// memories. The request is fitted to the selected model's context window.
+/// Everything of a turn's request except the conversation messages.
 #[allow(clippy::too_many_arguments)]
-pub fn prepare_request_in(
+fn request_shell(
     settings: &AppSettings,
     model: &ModelSelection,
-    messages: &[ChatMessage],
     presets: &[PersonalityPreset],
     memories: &[relay_core::Memory],
     workspace: Option<&relay_core::Workspace>,
@@ -283,14 +293,7 @@ pub fn prepare_request_in(
         front_end,
         memory_tools,
     );
-    let system_opt = Some(system);
-    request = request.with_system_prompt(system_opt.clone());
-    request.messages = fit_history(
-        request_history(messages),
-        context_window,
-        request.output_limit(),
-        system_opt.as_deref(),
-    );
+    request = request.with_system_prompt(Some(system));
 
     if let Some(endpoint) = provider_endpoint(settings, model) {
         request = request.with_endpoint(endpoint);
@@ -299,6 +302,89 @@ pub fn prepare_request_in(
         request = request.with_api_key(key);
     }
     request
+}
+
+/// Build the complete provider request for one turn.
+///
+/// `messages` is canonical history (including the just-saved user message).
+/// `presets` is the store's preset list and `memories` are the cross-session
+/// memories. The request is fitted to the selected model's context window by
+/// dropping the oldest turns; front ends that compact use
+/// [`prepare_request_compacting`] instead.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_request_in(
+    settings: &AppSettings,
+    model: &ModelSelection,
+    messages: &[ChatMessage],
+    presets: &[PersonalityPreset],
+    memories: &[relay_core::Memory],
+    workspace: Option<&relay_core::Workspace>,
+    front_end: FrontEnd,
+    memory_tools: bool,
+) -> ChatRequest {
+    let mut request = request_shell(
+        settings,
+        model,
+        presets,
+        memories,
+        workspace,
+        front_end,
+        memory_tools,
+    );
+    request.messages = fit_history(
+        request_history(messages),
+        request.model.context_window,
+        request.output_limit(),
+        request.system_prompt(),
+    );
+    request
+}
+
+/// A request plus the compaction bookkeeping that belongs to its messages.
+#[derive(Debug, Clone)]
+pub struct PreparedRequest {
+    /// The provider request. Its messages are the latest compaction's
+    /// summary (if any) followed by the stored messages after it, unfitted:
+    /// the agent loop compacts before it sends them.
+    pub request: ChatRequest,
+    /// Hand to `AgentOptions::with_compaction` (after attaching the store
+    /// with `with_store`) or to `compaction::compact_now`.
+    pub compaction: crate::compaction::CompactionOptions,
+}
+
+/// Like [`prepare_request_in`], but built for automatic compaction: history
+/// starts from `compaction` (the conversation's latest, when it has one) and
+/// is not trimmed here; the agent loop summarizes what does not fit instead
+/// of silently dropping it.
+#[allow(clippy::too_many_arguments)]
+pub fn prepare_request_compacting(
+    settings: &AppSettings,
+    model: &ModelSelection,
+    messages: &[ChatMessage],
+    compaction: Option<&relay_core::Compaction>,
+    presets: &[PersonalityPreset],
+    memories: &[relay_core::Memory],
+    workspace: Option<&relay_core::Workspace>,
+    front_end: FrontEnd,
+    memory_tools: bool,
+) -> PreparedRequest {
+    let mut request = request_shell(
+        settings,
+        model,
+        presets,
+        memories,
+        workspace,
+        front_end,
+        memory_tools,
+    );
+    let history = relay_core::history_for_request(messages, compaction, &model.slug);
+    let options =
+        crate::compaction::CompactionOptions::from_settings(settings).with_history(&history);
+    request.messages = history.messages;
+    PreparedRequest {
+        request,
+        compaction: options,
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +433,33 @@ mod tests {
         assert_eq!(context_window(&settings, &bundled), 4_096);
         let cloud = model();
         assert_eq!(context_window(&settings, &cloud), cloud.context_window);
+    }
+
+    #[test]
+    fn compaction_limits_follow_the_model_and_the_setting() {
+        let settings = AppSettings::default();
+        let (ceiling, trigger) = compaction_limits(&settings, &model());
+        assert_eq!(ceiling, 828_400);
+        assert_eq!(trigger, 200_000);
+
+        let off = AppSettings {
+            compaction_trigger_tokens: None,
+            ..AppSettings::default()
+        };
+        assert_eq!(compaction_limits(&off, &model()), (828_400, 828_400));
+
+        // A trigger above the ceiling is clamped to it.
+        let local = resolve_model("local/some-model");
+        let (ceiling, trigger) = compaction_limits(&settings, &local);
+        assert_eq!(ceiling, 23_348);
+        assert_eq!(trigger, ceiling);
+
+        // A smaller output cap leaves more room for the prompt.
+        let capped = AppSettings {
+            max_output_tokens: 8_000,
+            ..AppSettings::default()
+        };
+        assert!(compaction_limits(&capped, &model()).0 > 900_000);
     }
 
     #[test]

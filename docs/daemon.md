@@ -89,7 +89,7 @@ server version.
 | `daemon.status` | none | endpoint, uptime, client/turn counts, database path, bundled-model status |
 | `daemon.shutdown` | none | `stopping: true`; the process exits shortly after |
 | `conversations.list` | optional `archived`, `limit` | `conversations` |
-| `conversations.get` | `conversation_id` | `conversation`, `messages` |
+| `conversations.get` | `conversation_id` | `conversation`, `messages`, `compactions` |
 | `conversations.create` | optional `model` | `conversation` |
 | `conversations.rename` | `conversation_id`, `title` | `conversation` |
 | `conversations.delete` | `conversation_id` | `deleted: true` |
@@ -112,6 +112,7 @@ server version.
 | `chat.send` | turn params | `TurnResult` after the turn finishes |
 | `chat.wait` | `turn_id`, optional `timeout_ms` | `TurnResult` |
 | `chat.cancel` | `turn_id` | `cancelling: true` |
+| `chat.compact` | `conversation_id` | `compacted`, `compaction` (see Context compaction below) |
 | `approval.respond` | `approval_id`, optional `approved` (default `true`) | decision |
 
 Turn params for `chat.start` and `chat.send`:
@@ -187,6 +188,53 @@ patching so a structured value such as `mcp_servers` stays complete.
 Nemotron llama-server. Without it, a missing bundled model returns error
 `-32004` and the caller decides whether to trigger the download.
 
+### Context compaction
+
+Long conversations are compacted automatically so a turn never exceeds the
+model's limit. Before every model call (including between the iterations of the
+agent loop) the daemon estimates the prompt: the provider-reported input tokens
+of the previous call plus about four characters per token for what was added
+since (1,024 tokens per image), or a pure estimate when no figure is known. When
+the estimate passes the trigger, the older messages are summarized by the
+conversation's own model and replaced, in the request only, by one labeled
+context message at the start; the most recent messages (the last user message,
+the turn in progress, and roughly the last 22% of the trigger budget) stay
+verbatim, and a tool call is never separated from its result.
+
+Nothing is deleted. The summary is stored with the conversation (a `compactions`
+table, schema version 6) and the full transcript stays in `messages`, so
+`conversations.get` and `conversations.export` still return every message. The
+next turn is built from the latest compaction plus the messages after the
+message it covers through.
+
+The trigger is the `compaction_trigger_tokens` setting: a token count (default
+`200000`, accepted range 8,000 to 2,000,000) or `null` for off. The effective
+trigger is the smaller of that value and the model's **hard ceiling**, the most
+the daemon ever sends: the model's input limit or its window minus the output it
+reserves, whichever is lower, less a 5% safety margin. Compaction therefore
+always happens before the model's limit, even with the setting off. Example
+ceilings: about 828,000 tokens for Claude, 876,000 for GPT-6.x (input is capped
+at 922,000 inside the 1,050,000 window), 934,000 for Gemini 4 (input and output
+share the window), and about 23,000 for a local 32,768-token model. Set it with
+`settings.update`, for example `{"patch": {"compaction_trigger_tokens": null}}`.
+
+If summarizing fails, the daemon drops the oldest messages from that request
+down to the trigger and sends a `turn.notice`; the turn continues and the stored
+transcript is unaffected. A turn fails (with an error on `turn.completed`) only
+when even the most recent messages cannot fit under the ceiling.
+
+`chat.compact` compacts one conversation now, even below the trigger, as long as
+something is older than the most recent messages. It waits for the summary and
+answers with `{"conversation_id", "compacted": true, "compaction": {"id",
+"before_tokens", "after_tokens", "summarized_messages", "summary",
+"covers_through_message_id", "model"}}`, or `"compacted": false` with a
+`message` when there is nothing to compact. A successful call also broadcasts
+`turn.compacted` (with `turn_id: null` and `automatic: false`) and
+`conversations.changed` with action `compacted`. It returns `-32003` while the
+conversation has an active turn. Each `compactions` entry in `conversations.get`
+has `id`, `summary`, `covers_through_message_id`, `model`, `tokens_before`,
+`tokens_after`, `summarized_messages`, `automatic`, and `created_at`.
+
 ### Memory
 
 A memory is a short note carried between sessions. `memory.list` and
@@ -253,11 +301,12 @@ not only their own turns. Clients should filter by `conversation_id` or
 | `turn.tool_call` | `turn_id`, `conversation_id`, `call` |
 | `turn.tool_result` | `turn_id`, `conversation_id`, `id`, `name`, `output`, `is_error` (`true` when the tool failed, was denied, or was cancelled) |
 | `turn.notice` | `turn_id`, `conversation_id`, `message` (e.g. agent iteration limit reached; not persisted) |
+| `turn.compacted` | `turn_id` (`null` for a `chat.compact` call), `conversation_id`, `id`, `before_tokens`, `after_tokens`, `summarized_messages`, `automatic`, `summary`, `covers_through_message_id` (the summary is already stored; see Context compaction) |
 | `turn.memory_changed` | `turn_id`, `conversation_id`, `action` (`saved`, `updated`, `forgotten`), `id`, `summary` (the memory text on one line, at most 120 characters), `undo` (token for `memory.undo`; not persisted) |
 | `turn.completed` | the full `TurnResult` |
 | `approval.requested` | `turn_id`, `conversation_id`, `approval_id`, `call`, `preview`, and `agent` (only when a `delegate` sub-agent asks, e.g. `Sub-agent · <model name>`; absent for the main agent) |
 | `approval.expired` | `approval_id` |
-| `conversations.changed` | `conversation_id`, `action` (`created`, `renamed`, `deleted`, `archived`, `pinned`, `message`) |
+| `conversations.changed` | `conversation_id`, `action` (`created`, `renamed`, `deleted`, `archived`, `pinned`, `message`, `compacted`) |
 | `settings.changed` | `settings` |
 
 `TurnResult` contains `turn_id`, `conversation_id`, `model`, visible `text`,

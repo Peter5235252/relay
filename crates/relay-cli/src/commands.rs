@@ -555,6 +555,7 @@ pub fn list_models(settings: &AppSettings, json: bool) -> Result<(), String> {
                     "provider_label": spec.provider.label(),
                     "tagline": spec.tagline,
                     "context_window": spec.context_window,
+                    "max_input": spec.max_input,
                     "max_output": spec.max_output,
                     "reasoning": spec.reasoning,
                 })
@@ -790,6 +791,9 @@ fn canonical_setting_key(key: &str) -> &str {
     let key = key.trim();
     match key {
         "max_output" | "max-output" | "max_tokens" | "max-tokens" => "max_output_tokens",
+        "compact_at" | "compact-at" | "compaction" | "compaction_trigger" => {
+            "compaction_trigger_tokens"
+        }
         "reasoning_effort" | "reasoning-effort" => "reasoning",
         "instructions" | "custom-instructions" => "custom_instructions",
         "preset" | "personality" => "active_preset_id",
@@ -841,6 +845,9 @@ fn apply_setting(settings: &mut AppSettings, key: &str, value: &str) -> Result<(
         "temperature" => settings.temperature = parse_temperature(value)?,
         "max_output_tokens" => {
             settings.max_output_tokens = parse_max_output_tokens(value)?;
+        }
+        "compaction_trigger_tokens" => {
+            settings.compaction_trigger_tokens = relay_core::parse_trigger(value)?;
         }
         "max_agent_iterations" => {
             let parsed: u32 = value
@@ -1955,6 +1962,7 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
                 "temperature": ctx.settings().temperature,
                 "max_output_tokens": ctx.settings().max_output_tokens,
                 "max_agent_iterations": ctx.settings().max_agent_iterations,
+                "compaction_trigger_tokens": ctx.settings().compaction_trigger_tokens,
                 "active_preset_id": ctx.settings().active_preset_id,
                 "custom_instructions": !ctx.settings().custom_instructions.trim().is_empty(),
                 "show_thinking": ctx.settings().show_thinking,
@@ -1998,6 +2006,13 @@ pub async fn status(ctx: &mut CliContext, json: bool) -> Result<(), String> {
         "Reasoning:    {} · {}",
         agent::effective_reasoning(ctx.settings(), &model).label(),
         reasoning_kind_label(model.reasoning)
+    );
+    let (ceiling, trigger) = agent::compaction_limits(ctx.settings(), &model);
+    println!(
+        "Compaction:   {} · compacts at {} tokens (hard limit {})",
+        relay_core::trigger_label(ctx.settings().compaction_trigger_tokens),
+        relay_core::format_tokens_exact(u64::from(trigger)),
+        relay_core::format_tokens_exact(u64::from(ceiling))
     );
     println!();
     println!("Cloud keys:");
@@ -2148,6 +2163,20 @@ pub(crate) mod tests {
         assert_eq!(saved.reasoning, AppSettings::default().reasoning);
         assert_eq!(ctx.settings().tool_approval, ToolApproval::All);
         assert_eq!(ctx.settings().max_agent_iterations, 9);
+    }
+
+    #[test]
+    fn compaction_trigger_setting_takes_counts_off_and_aliases() {
+        let (mut ctx, _runtime) = test_context();
+        assert_eq!(ctx.settings().compaction_trigger_tokens, Some(200_000));
+        set_setting(&mut ctx, "compaction_trigger_tokens", "120k").expect("count");
+        assert_eq!(stored(&ctx).compaction_trigger_tokens, Some(120_000));
+        set_setting(&mut ctx, "compact_at", "off").expect("alias and off");
+        assert_eq!(stored(&ctx).compaction_trigger_tokens, None);
+        set_setting(&mut ctx, "compaction_trigger_tokens", "default").expect("default");
+        assert_eq!(stored(&ctx).compaction_trigger_tokens, Some(200_000));
+        assert!(set_setting(&mut ctx, "compaction_trigger_tokens", "10").is_err());
+        assert_eq!(stored(&ctx).compaction_trigger_tokens, Some(200_000));
     }
 
     #[test]

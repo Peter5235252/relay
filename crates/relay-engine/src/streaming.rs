@@ -596,6 +596,7 @@ impl SubAgentReport {
             StreamEvent::Thinking(_)
             | StreamEvent::Usage(_)
             | StreamEvent::MemoryChanged { .. }
+            | StreamEvent::Compacted { .. }
             | StreamEvent::Done { .. } => {}
         }
     }
@@ -740,10 +741,14 @@ fn run_delegate<'a, P: TurnProvider>(
 
         let (events_tx, events_rx) = unbounded::<StreamEvent>();
         let (error_tx, error_rx) = unbounded::<String>();
+        // A sub-agent compacts in memory with the parent's trigger; the
+        // parent's stored-message bookkeeping does not apply to it.
+        let mut sub_options = parent.clone();
+        sub_options.compaction = parent.compaction.trigger_only();
         run_agent_loop(
             provider.clone(),
             req,
-            parent.clone(),
+            sub_options,
             events_tx,
             error_tx,
             approval_tx.clone(),
@@ -854,6 +859,10 @@ pub struct AgentOptions {
     /// against it (global memories plus those of `workspace`); `None` offers
     /// no memory tools.
     pub memory: Option<relay_store::Store>,
+    /// Context compaction: the user's trigger and where to record summaries.
+    /// Every agent (including sub-agents) compacts before a model call that
+    /// would exceed the trigger or the model's hard ceiling.
+    pub compaction: crate::compaction::CompactionOptions,
 }
 
 impl AgentOptions {
@@ -865,7 +874,14 @@ impl AgentOptions {
             max_iterations: settings.max_agent_iterations,
             workspace: None,
             memory: None,
+            compaction: crate::compaction::CompactionOptions::from_settings(settings),
         }
+    }
+
+    /// Set the compaction trigger and the request's history bookkeeping.
+    pub fn with_compaction(mut self, compaction: crate::compaction::CompactionOptions) -> Self {
+        self.compaction = compaction;
+        self
     }
 
     /// Let the agent save, update and forget memories in `store`.
@@ -995,8 +1011,30 @@ async fn run_agent_loop<P: TurnProvider>(
             }
         }
     }
+    let mut compaction_state =
+        crate::compaction::CompactionState::from_options(&options.compaction);
     for iteration in 1..=max_iters {
         if token.is_cancelled() {
+            return;
+        }
+        // Compact before the call if the prompt has grown past the trigger
+        // (or would pass the model's hard ceiling).
+        if let Err(failure) = crate::compaction::ensure_room(
+            &provider,
+            &mut request,
+            &mut compaction_state,
+            &options.compaction,
+            &events_tx,
+            &token,
+        )
+        .await
+        {
+            if let crate::compaction::Failure::Error(message) = failure
+                && !token.is_cancelled()
+            {
+                let _ = events_tx.close();
+                let _ = error_tx.send(message).await;
+            }
             return;
         }
         let (prov_tx, prov_rx) = unbounded::<StreamEvent>();
@@ -1011,8 +1049,13 @@ async fn run_agent_loop<P: TurnProvider>(
         let mut tool_calls: Vec<ToolCall> = Vec::new();
         let mut pending_tool_events: Vec<ToolCall> = Vec::new();
         let mut assistant_text = String::new();
+        let mut call_usage = relay_core::Usage::default();
         while let Ok(ev) = prov_rx.recv().await {
             match &ev {
+                StreamEvent::Usage(usage) => {
+                    call_usage.merge_max(*usage);
+                    let _ = events_tx.send(ev).await;
+                }
                 StreamEvent::ToolCall(c) => {
                     pending_tool_events.push(c.clone());
                 }
@@ -1095,6 +1138,14 @@ async fn run_agent_loop<P: TurnProvider>(
             tool_calls: tool_calls.clone(),
             tool_call_id: None,
         });
+        // What the provider just measured covers the prompt it was sent plus
+        // this reply, which is everything in the request so far.
+        if call_usage.input_tokens > 0 {
+            compaction_state.measured = Some(relay_core::Measured {
+                tokens: u64::from(call_usage.input_tokens) + u64::from(call_usage.output_tokens),
+                covers: request.messages.len(),
+            });
+        }
         // Execute tools (with approval in Build mode).
         let mut cancelled = false;
         for call in &tool_calls {
@@ -1347,6 +1398,8 @@ mod tests {
         /// Used once the script runs out; text "done" when unset.
         fallback: Option<Vec<StreamEvent>>,
         requests: Arc<Mutex<Vec<ChatRequest>>>,
+        /// Fail every summarization request (tool-free, summarizer prompt).
+        fail_summaries: bool,
     }
 
     impl Scripted {
@@ -1386,6 +1439,13 @@ mod tests {
                 if cancel.is_cancelled() {
                     return Err(relay_providers::ProviderError::Cancelled);
                 }
+                if self.fail_summaries
+                    && request.system_prompt() == Some(crate::compaction::SUMMARIZER_SYSTEM)
+                {
+                    return Err(relay_providers::ProviderError::Client(
+                        "summary failed".into(),
+                    ));
+                }
                 let turn = self.script.lock().unwrap().pop_front();
                 let turn = turn
                     .or_else(|| self.fallback.clone())
@@ -1424,6 +1484,7 @@ mod tests {
             max_iterations: max,
             workspace: None,
             memory: None,
+            compaction: crate::compaction::CompactionOptions::default(),
         }
     }
 
@@ -2785,5 +2846,645 @@ mod tests {
             out[0].1
         );
         assert!(memory_changes(&events).is_empty());
+    }
+
+    // ---- context compaction ----
+
+    use crate::compaction::{CompactionOptions, CompactionState, SUMMARIZER_SYSTEM};
+
+    fn text_message(role: Role, text: &str) -> RequestMessage {
+        RequestMessage {
+            role,
+            text: text.to_owned(),
+            images: Vec::new(),
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        }
+    }
+
+    /// `turns` user/assistant pairs of about `tokens` tokens each, then "go".
+    fn history_request(model: ModelSelection, turns: usize, tokens: usize) -> ChatRequest {
+        let body = "x".repeat(tokens * 4);
+        let mut messages = Vec::new();
+        for turn in 0..turns {
+            messages.push(text_message(Role::User, &format!("q{turn} {body}")));
+            messages.push(text_message(Role::Assistant, &format!("a{turn} {body}")));
+        }
+        messages.push(text_message(Role::User, "go"));
+        ChatRequest::new(model, messages)
+    }
+
+    fn claude() -> ModelSelection {
+        ModelSelection::from_spec(find_model(relay_core::DEFAULT_MODEL_SLUG).unwrap())
+    }
+
+    fn local_model() -> ModelSelection {
+        ModelSelection::openai_compatible("tiny")
+    }
+
+    fn with_trigger(trigger: Option<u32>) -> AgentOptions {
+        let mut options = opts(AgentMode::Plan, ToolApproval::None, 8);
+        options.compaction = CompactionOptions::default().with_trigger(trigger);
+        options
+    }
+
+    fn run_loop(provider: &Scripted, request: ChatRequest, options: AgentOptions) -> StartedStream {
+        spawn_agent(&Handle::current(), provider.clone(), request, options)
+    }
+
+    fn compacted(events: &[StreamEvent]) -> Vec<&StreamEvent> {
+        events
+            .iter()
+            .filter(|e| matches!(e, StreamEvent::Compacted { .. }))
+            .collect()
+    }
+
+    fn is_summary_request(request: &ChatRequest) -> bool {
+        request.tools.is_empty() && request.system_prompt() == Some(SUMMARIZER_SYSTEM)
+    }
+
+    /// Every tool result answers a call made earlier in the same request,
+    /// and every call is answered before anything but another result.
+    fn assert_pairs_intact(request: &ChatRequest) {
+        let messages = &request.messages;
+        for (index, message) in messages.iter().enumerate() {
+            if message.role == Role::Tool {
+                let id = message.tool_call_id.as_deref().unwrap();
+                let announced = messages[..index]
+                    .iter()
+                    .any(|m| m.tool_calls.iter().any(|c| c.id == id));
+                assert!(announced, "orphan tool result {id}");
+            }
+            for call in &message.tool_calls {
+                let answered = messages[index + 1..]
+                    .iter()
+                    .take_while(|m| m.role == Role::Tool)
+                    .any(|m| m.tool_call_id.as_deref() == Some(call.id.as_str()));
+                assert!(answered, "tool call {} has no result", call.id);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn compaction_fires_above_the_trigger_and_not_below() {
+        // About 12K tokens of history.
+        let mut request = history_request(claude(), 6, 1_000);
+        request.previous_interaction_id = Some("interaction-1".into());
+        let provider = Scripted::new(vec![
+            vec![StreamEvent::Text("## User goals\nSUMMARY-TEXT".into())],
+            vec![StreamEvent::Text("answer".into())],
+        ]);
+        let started = run_loop(&provider, request.clone(), with_trigger(Some(8_000)));
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let found = compacted(&events);
+        assert_eq!(found.len(), 1);
+        let StreamEvent::Compacted {
+            before_tokens,
+            after_tokens,
+            summarized_messages,
+            automatic,
+            summary,
+            ..
+        } = found[0]
+        else {
+            unreachable!()
+        };
+        assert!(*automatic);
+        assert!(before_tokens > after_tokens);
+        assert_eq!(*summarized_messages, 12);
+        assert!(summary.contains("SUMMARY-TEXT"));
+        assert!(events.contains(&StreamEvent::Text("answer".into())));
+
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 2);
+        assert!(is_summary_request(&reqs[0]));
+        let main = &reqs[1];
+        assert!(relay_core::is_summary_message(&main.messages[0]));
+        assert!(main.messages[0].text.contains("SUMMARY-TEXT"));
+        assert_eq!(main.messages.last().unwrap().text, "go");
+        assert_eq!(main.messages.len(), 2);
+        // Gemini must not continue its server-side copy of the old transcript.
+        assert_eq!(main.previous_interaction_id, None);
+
+        // The same history under a larger trigger is sent untouched.
+        let provider = Scripted::new(vec![vec![StreamEvent::Text("answer".into())]]);
+        let started = run_loop(&provider, request, with_trigger(Some(100_000)));
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty());
+        assert!(compacted(&events).is_empty());
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0].messages.len(), 13);
+    }
+
+    #[tokio::test]
+    async fn the_hard_ceiling_clamps_a_trigger_that_is_too_high() {
+        // The local 32K model has a ceiling near 23K tokens; ask for 1M.
+        let request = history_request(local_model(), 6, 5_000);
+        let provider = Scripted::new(vec![
+            vec![StreamEvent::Text("SUMMARY".into())],
+            vec![StreamEvent::Text("answer".into())],
+        ]);
+        let started = run_loop(&provider, request, with_trigger(Some(1_000_000)));
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(compacted(&events).len(), 1);
+        assert!(notices(&events).is_empty());
+        let reqs = provider.requests();
+        assert!(is_summary_request(&reqs[0]));
+        // Every summarization call fits the window.
+        for request in reqs.iter().filter(|r| is_summary_request(r)) {
+            let tokens: u64 = request
+                .messages
+                .iter()
+                .map(relay_core::estimate_request_message_tokens)
+                .sum();
+            assert!(tokens < 23_348, "{tokens}");
+        }
+    }
+
+    #[tokio::test]
+    async fn turning_the_trigger_off_still_compacts_at_the_ceiling() {
+        // Over the ceiling: compacts even with early compaction off.
+        let provider = Scripted::new(vec![
+            vec![StreamEvent::Text("SUMMARY".into())],
+            vec![StreamEvent::Text("answer".into())],
+        ]);
+        let started = run_loop(
+            &provider,
+            history_request(local_model(), 6, 5_000),
+            with_trigger(None),
+        );
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(compacted(&events).len(), 1);
+
+        // Well under the ceiling: nothing happens, however long the chat.
+        let provider = Scripted::new(vec![vec![StreamEvent::Text("answer".into())]]);
+        let started = run_loop(
+            &provider,
+            history_request(local_model(), 6, 1_500),
+            with_trigger(None),
+        );
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty());
+        assert!(compacted(&events).is_empty());
+        assert_eq!(provider.requests().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn rolling_compaction_summarizes_the_previous_summary_with_what_came_after() {
+        let mut request = history_request(claude(), 4, 1_000);
+        request
+            .messages
+            .insert(0, relay_core::summary_message("OLD-SUMMARY-FACT"));
+        let provider = Scripted::new(vec![
+            vec![StreamEvent::Text("NEW-SUMMARY".into())],
+            vec![StreamEvent::Text("answer".into())],
+        ]);
+        let started = run_loop(&provider, request, with_trigger(Some(8_000)));
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let StreamEvent::Compacted {
+            summarized_messages,
+            ..
+        } = compacted(&events)[0]
+        else {
+            unreachable!()
+        };
+        // The old summary is folded in, not counted as a message.
+        assert_eq!(*summarized_messages, 8);
+        let reqs = provider.requests();
+        let prompt = &reqs[0].messages[0].text;
+        assert!(prompt.contains("[previous summary]"));
+        assert!(prompt.contains("OLD-SUMMARY-FACT"));
+        assert!(prompt.contains("q0 "));
+        // The main request holds only the new summary, never both.
+        let main = &reqs[1];
+        assert!(main.messages[0].text.contains("NEW-SUMMARY"));
+        assert!(
+            !main
+                .messages
+                .iter()
+                .any(|m| m.text.contains("OLD-SUMMARY-FACT"))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_summary_drops_the_oldest_messages_with_a_notice() {
+        let mut provider = Scripted::new(vec![vec![StreamEvent::Text("answer".into())]]);
+        provider.fail_summaries = true;
+        let started = run_loop(
+            &provider,
+            history_request(claude(), 6, 1_000),
+            with_trigger(Some(8_000)),
+        );
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "the turn must not fail: {errors:?}");
+        assert!(compacted(&events).is_empty());
+        let notes = notices(&events);
+        assert_eq!(notes.len(), 1);
+        assert!(notes[0].contains("compaction failed"), "{}", notes[0]);
+        assert!(notes[0].contains("dropped"));
+        assert!(events.contains(&StreamEvent::Text("answer".into())));
+        let reqs = provider.requests();
+        let main = reqs.last().unwrap();
+        assert!(!is_summary_request(main));
+        assert_eq!(main.messages.last().unwrap().text, "go");
+        let tokens: u64 = main
+            .messages
+            .iter()
+            .map(relay_core::estimate_request_message_tokens)
+            .sum();
+        assert!(tokens <= 8_000, "{tokens}");
+        assert!(main.messages.len() < 13);
+    }
+
+    #[tokio::test]
+    async fn a_request_that_cannot_fit_is_a_clear_error_not_a_provider_call() {
+        // One 30K-token message against a 23K ceiling: nothing to summarize.
+        let body = "y".repeat(120_000);
+        let request = ChatRequest::new(local_model(), vec![text_message(Role::User, &body)]);
+        let provider = Scripted::default();
+        let started = run_loop(&provider, request, with_trigger(Some(8_000)));
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(events.is_empty());
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].contains("too large"), "{}", errors[0]);
+        assert!(provider.requests().is_empty());
+    }
+
+    #[tokio::test]
+    async fn compaction_happens_between_iterations_of_a_tool_run() {
+        // Older chat of about 6K tokens; the tool output then pushes the
+        // prompt over the 8K trigger before the second model call.
+        let (dir, path) = temp_file("midloop", &"z".repeat(24_000));
+        let request = history_request(claude(), 3, 1_000);
+        let provider = Scripted::new(vec![
+            tool_turn("c1", "read_file", serde_json::json!({"path": path})),
+            vec![StreamEvent::Text("SUMMARY".into())],
+            vec![StreamEvent::Text("finished".into())],
+        ]);
+        let mut options = opts(AgentMode::Build, ToolApproval::All, 8);
+        options.compaction = CompactionOptions::default().with_trigger(Some(8_000));
+        let started = run_loop(&provider, request, options);
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let result_at = events
+            .iter()
+            .position(|e| matches!(e, StreamEvent::ToolResult { .. }))
+            .unwrap();
+        let compact_at = events
+            .iter()
+            .position(|e| matches!(e, StreamEvent::Compacted { .. }))
+            .unwrap();
+        assert!(
+            compact_at > result_at,
+            "compaction runs after the tool result"
+        );
+        assert!(events.contains(&StreamEvent::Text("finished".into())));
+
+        let reqs = provider.requests();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0].messages.len(), 7);
+        assert!(is_summary_request(&reqs[1]));
+        let last = &reqs[2];
+        assert!(relay_core::is_summary_message(&last.messages[0]));
+        // The in-progress turn is kept verbatim, call and result together.
+        assert_eq!(last.messages[1].text, "go");
+        assert_eq!(
+            last.messages.last().unwrap().tool_call_id.as_deref(),
+            Some("c1")
+        );
+        assert_pairs_intact(last);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn a_turn_too_big_for_the_window_summarizes_into_itself_without_splitting_pairs() {
+        // Two 16K-token tool results exceed the 23K ceiling of the local
+        // model, so the first call and result must be summarized.
+        let (dir, path) = temp_file("forced", &"w".repeat(70_000));
+        let request = ChatRequest::new(local_model(), vec![text_message(Role::User, "go")]);
+        let provider = Scripted::new(vec![
+            tool_turn("c1", "read_file", serde_json::json!({"path": path.clone()})),
+            tool_turn("c2", "read_file", serde_json::json!({"path": path})),
+            vec![StreamEvent::Text("SUMMARY".into())],
+            vec![StreamEvent::Text("finished".into())],
+        ]);
+        let started = run_loop(&provider, request, {
+            let mut options = opts(AgentMode::Build, ToolApproval::All, 8);
+            options.compaction = CompactionOptions::default().with_trigger(None);
+            options
+        });
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(compacted(&events).len(), 1);
+        assert!(events.contains(&StreamEvent::Text("finished".into())));
+        let reqs = provider.requests();
+        for request in &reqs {
+            assert_pairs_intact(request);
+        }
+        let last = reqs.last().unwrap();
+        assert!(relay_core::is_summary_message(&last.messages[0]));
+        assert_eq!(
+            last.messages.last().unwrap().tool_call_id.as_deref(),
+            Some("c2")
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn compaction_is_stored_and_used_by_the_next_turn_while_messages_remain() {
+        use relay_core::{AppSettings, ChatMessage, ContentBlock, FrontEnd};
+        let store =
+            relay_store::Store::open_in_memory(&relay_store::DatabaseKey::new([7; 32])).unwrap();
+        let model = claude();
+        let id = store.create_conversation(&model.slug).unwrap();
+        let body = "x".repeat(12_000);
+        let mut stored = Vec::new();
+        for turn in 0..6 {
+            let message = if turn % 2 == 0 {
+                ChatMessage::user(format!("question {turn} {body}"))
+            } else {
+                ChatMessage::assistant(
+                    &model.slug,
+                    vec![ContentBlock::text(format!("answer {turn} {body}"))],
+                    None,
+                )
+            };
+            store.append_message(&id, &message).unwrap();
+            stored.push(message);
+        }
+        let latest_user = ChatMessage::user("latest question");
+        store.append_message(&id, &latest_user).unwrap();
+        stored.push(latest_user);
+
+        let settings = AppSettings {
+            compaction_trigger_tokens: Some(MIN_TRIGGER),
+            ..AppSettings::default()
+        };
+        let prepared = crate::agent::prepare_request_compacting(
+            &settings,
+            &model,
+            &stored,
+            None,
+            &[],
+            &[],
+            None,
+            FrontEnd::Cli,
+            false,
+        );
+        let provider = Scripted::new(vec![
+            vec![StreamEvent::Text("STORED-SUMMARY".into())],
+            vec![StreamEvent::Text("answer".into())],
+        ]);
+        let options = AgentOptions::from_settings(&settings).with_compaction(
+            prepared
+                .compaction
+                .clone()
+                .with_store(Some(store.clone()), Some(id.clone())),
+        );
+        let started = run_loop(&provider, prepared.request, options);
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let StreamEvent::Compacted {
+            id: compaction_id,
+            covers_through_message_id,
+            ..
+        } = compacted(&events)[0].clone()
+        else {
+            unreachable!()
+        };
+
+        // Stored, pointing at the last message before the latest question.
+        let record = store.latest_compaction(&id).unwrap().unwrap();
+        assert_eq!(record.id, *compaction_id);
+        assert_eq!(record.summary, "STORED-SUMMARY");
+        assert_eq!(record.covers_through_message_id, stored[5].id);
+        assert_eq!(
+            covers_through_message_id.as_deref(),
+            Some(stored[5].id.as_str())
+        );
+        assert_eq!(record.model, model.slug);
+        // Nothing was deleted.
+        assert_eq!(store.messages(&id).unwrap().len(), 7);
+
+        // The next turn starts from the summary plus what came after it.
+        let all = store.messages(&id).unwrap();
+        let next = crate::agent::prepare_request_compacting(
+            &settings,
+            &model,
+            &all,
+            Some(&record),
+            &[],
+            &[],
+            None,
+            FrontEnd::Cli,
+            false,
+        );
+        let texts: Vec<&str> = next
+            .request
+            .messages
+            .iter()
+            .map(|m| m.text.as_str())
+            .collect();
+        assert_eq!(texts.len(), 2);
+        assert!(texts[0].contains("STORED-SUMMARY"));
+        assert_eq!(texts[1], "latest question");
+        assert_eq!(next.compaction.ids, vec![None, Some(all[6].id.clone())]);
+    }
+
+    const MIN_TRIGGER: u32 = relay_core::MIN_COMPACTION_TRIGGER_TOKENS;
+
+    #[tokio::test]
+    async fn manual_compaction_works_below_the_trigger() {
+        // Far below the 200K trigger, but older than the last turn.
+        let request = history_request(claude(), 3, 200);
+        let provider = Scripted::new(vec![vec![StreamEvent::Text("MANUAL-SUMMARY".into())]]);
+        let mut request = request;
+        let mut state = CompactionState::default();
+        let options = CompactionOptions::default().with_trigger(Some(200_000));
+        let result = crate::compaction::compact_now(
+            &provider,
+            &mut request,
+            &mut state,
+            &options,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(!result.automatic);
+        assert_eq!(result.summary, "MANUAL-SUMMARY");
+        assert_eq!(result.summarized_messages, 6);
+        assert_eq!(request.messages.len(), 2);
+        assert_eq!(request.messages[1].text, "go");
+
+        // A conversation with a single turn has nothing older to compact.
+        let mut single = ChatRequest::new(claude(), vec![text_message(Role::User, "only")]);
+        let nothing = crate::compaction::compact_now(
+            &Scripted::default(),
+            &mut single,
+            &mut CompactionState::default(),
+            &options,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+        assert!(nothing.is_none());
+
+        // And a manual request never falls back to dropping on failure.
+        let failing = Scripted {
+            fail_summaries: true,
+            ..Scripted::default()
+        };
+        let mut again = history_request(claude(), 3, 200);
+        let error = crate::compaction::compact_now(
+            &failing,
+            &mut again,
+            &mut CompactionState::default(),
+            &options,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(error, crate::compaction::Failure::Error(_)));
+        assert_eq!(again.messages.len(), 7);
+    }
+
+    #[tokio::test]
+    async fn a_long_prefix_is_summarized_in_chunks_and_merged() {
+        // About 480K estimated tokens: more than one 150K chunk.
+        let mut request = history_request(claude(), 8, 30_000);
+        let provider = Scripted::always(vec![StreamEvent::Text("PART".into())]);
+        let mut state = CompactionState::default();
+        let options = CompactionOptions::default().with_trigger(Some(200_000));
+        let result = crate::compaction::compact_now(
+            &provider,
+            &mut request,
+            &mut state,
+            &options,
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(result.summary, "PART");
+        let reqs = provider.requests();
+        let chunk_calls = reqs
+            .iter()
+            .filter(|r| r.system_prompt() == Some(SUMMARIZER_SYSTEM))
+            .count();
+        let merge_calls = reqs
+            .iter()
+            .filter(|r| r.system_prompt() == Some(crate::compaction::MERGE_SYSTEM))
+            .count();
+        assert!(chunk_calls >= 2, "{chunk_calls}");
+        assert!(merge_calls >= 1, "{merge_calls}");
+        for call in &reqs {
+            let tokens: u64 = call
+                .messages
+                .iter()
+                .map(relay_core::estimate_request_message_tokens)
+                .sum();
+            assert!(tokens <= 160_000, "{tokens}");
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_reported_usage_drives_the_trigger_over_the_character_estimate() {
+        // The text is about 6K tokens, but the provider says the prompt was
+        // 50K, which is what counts.
+        let (dir, path) = temp_file("measured", "small");
+        let request = history_request(claude(), 3, 1_000);
+        let mut first = tool_turn("c1", "read_file", serde_json::json!({"path": path}));
+        first.insert(
+            0,
+            StreamEvent::Usage(relay_core::Usage::new(50_000, 10, 0, 0)),
+        );
+        let provider = Scripted::new(vec![
+            first,
+            vec![StreamEvent::Text("SUMMARY".into())],
+            vec![StreamEvent::Text("finished".into())],
+        ]);
+        let mut options = opts(AgentMode::Build, ToolApproval::All, 8);
+        options.compaction = CompactionOptions::default().with_trigger(Some(8_000));
+        let started = run_loop(&provider, request, options);
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let StreamEvent::Compacted { before_tokens, .. } = compacted(&events)[0] else {
+            unreachable!()
+        };
+        assert!(*before_tokens >= 50_010, "{before_tokens}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn dense_history_options(turns: usize) -> AgentOptions {
+        // The provider counted three times the trigger for what is a few
+        // hundred characters-over-four tokens of text.
+        let history = relay_core::CompactionHistory {
+            messages: Vec::new(),
+            ids: vec![None; turns * 2 + 1],
+            measured: Some(relay_core::Measured {
+                tokens: 24_000,
+                covers: turns * 2,
+            }),
+        };
+        let mut options = opts(AgentMode::Plan, ToolApproval::None, 8);
+        options.compaction = CompactionOptions::default()
+            .with_trigger(Some(8_000))
+            .with_history(&history);
+        options
+    }
+
+    #[tokio::test]
+    async fn dense_text_over_the_trigger_compacts_even_when_chars_over_four_fits_the_tail() {
+        // About 600 estimated tokens, under the 1,760-token tail target, but
+        // measured at 24,000: three times the trigger.
+        let request = history_request(claude(), 3, 100);
+        let provider = Scripted::new(vec![
+            vec![StreamEvent::Text("DENSE-SUMMARY".into())],
+            vec![StreamEvent::Text("answer".into())],
+        ]);
+        let started = run_loop(&provider, request, dense_history_options(3));
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let found = compacted(&events);
+        assert_eq!(found.len(), 1, "{events:?}");
+        let StreamEvent::Compacted {
+            before_tokens,
+            after_tokens,
+            ..
+        } = found[0]
+        else {
+            unreachable!()
+        };
+        assert!(*before_tokens >= 24_000, "{before_tokens}");
+        assert!(before_tokens > after_tokens);
+        let reqs = provider.requests();
+        assert!(is_summary_request(&reqs[0]));
+        assert!(relay_core::is_summary_message(&reqs[1].messages[0]));
+        assert_eq!(reqs[1].messages.last().unwrap().text, "go");
+    }
+
+    #[tokio::test]
+    async fn over_the_trigger_with_no_planned_split_falls_back_to_the_smallest_tail() {
+        // Even calibrated 4x, this history fits the tail target, so the
+        // planner finds no split; the reported size is still far over the
+        // trigger, so the last user message onward is kept instead.
+        let request = history_request(claude(), 3, 20);
+        let provider = Scripted::new(vec![
+            vec![StreamEvent::Text("FALLBACK-SUMMARY".into())],
+            vec![StreamEvent::Text("answer".into())],
+        ]);
+        let started = run_loop(&provider, request, dense_history_options(3));
+        let (events, errors) = drive(started, |_, _| {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(compacted(&events).len(), 1, "{events:?}");
+        let main = &provider.requests()[1];
+        assert_eq!(main.messages.len(), 2);
+        assert_eq!(main.messages[1].text, "go");
     }
 }

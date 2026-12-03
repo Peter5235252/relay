@@ -29,6 +29,7 @@ tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 urlencoding = "2"
+uuid.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(not(windows))'.dependencies]

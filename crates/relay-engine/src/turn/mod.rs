@@ -72,6 +72,25 @@ pub enum TurnUpdate<'a> {
         /// Reverses the change (see `memory::apply_undo`).
         undo: &'a relay_core::UndoToken,
     },
+    /// The older messages were compacted into a summary. It is not part of
+    /// the stored message: front ends show a divider and remember the
+    /// summary (the engine already stored it when it had a store).
+    Compacted {
+        /// Id of the compaction.
+        id: &'a str,
+        /// Estimated prompt tokens before.
+        before_tokens: u64,
+        /// Estimated prompt tokens after.
+        after_tokens: u64,
+        /// Messages the summary replaced in the request.
+        summarized_messages: u32,
+        /// Whether the trigger fired on its own (`false` for `/compact`).
+        automatic: bool,
+        /// The summary text.
+        summary: &'a str,
+        /// The last stored message the summary covers.
+        covers_through_message_id: Option<&'a str>,
+    },
     /// The stream finished normally. Nothing changed in the message.
     Done {
         /// Provider finish reason, when reported.
@@ -175,6 +194,23 @@ impl TurnAccumulator {
                 id,
                 summary,
                 undo,
+            },
+            StreamEvent::Compacted {
+                id,
+                before_tokens,
+                after_tokens,
+                summarized_messages,
+                automatic,
+                summary,
+                covers_through_message_id,
+            } => TurnUpdate::Compacted {
+                id,
+                before_tokens: *before_tokens,
+                after_tokens: *after_tokens,
+                summarized_messages: *summarized_messages,
+                automatic: *automatic,
+                summary,
+                covers_through_message_id: covers_through_message_id.as_deref(),
             },
             StreamEvent::Done { stop_reason } => TurnUpdate::Done {
                 stop_reason: stop_reason.as_deref(),
