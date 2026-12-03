@@ -237,6 +237,8 @@ pub struct ChatOptions {
     pub yes: bool,
     /// Never use the line editor (plain input), like `RELAY_NO_EDITOR=1`.
     pub no_editor: bool,
+    /// Keep the screen when the chat opens, like `RELAY_NO_CLEAR=1`.
+    pub no_clear: bool,
     /// Emit a JSON result instead of the rendered answer.
     pub json: bool,
     /// Reasoning display override.
@@ -290,6 +292,27 @@ enum Flow {
     Quit,
 }
 
+/// Environment variable that keeps the screen when the chat opens.
+const NO_CLEAR_ENV: &str = "RELAY_NO_CLEAR";
+
+/// Whether opening the interactive chat should clear the terminal first.
+/// Only a real terminal on both ends is cleared, so pipes and scripts are
+/// untouched; `--no-clear`, `RELAY_NO_CLEAR` and the `clear_on_start` setting
+/// opt out.
+fn should_clear_on_start(
+    stdout_tty: bool,
+    stdin_tty: bool,
+    no_clear_flag: bool,
+    no_clear_env: Option<&str>,
+    setting: bool,
+) -> bool {
+    stdout_tty
+        && stdin_tty
+        && !no_clear_flag
+        && !crate::input::env_opts_out(no_clear_env)
+        && setting
+}
+
 /// Run the interactive REPL.
 pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), CliError> {
     if options.no_save {
@@ -299,6 +322,16 @@ pub async fn run_chat(ctx: &mut CliContext, options: ChatOptions) -> Result<(), 
     let mut session = open_session(ctx, &options, false)?;
     session.show_thinking = show_thinking;
     session.yes = options.yes;
+    if should_clear_on_start(
+        std::io::stdout().is_terminal(),
+        std::io::stdin().is_terminal(),
+        options.no_clear,
+        std::env::var(NO_CLEAR_ENV).ok().as_deref(),
+        ctx.settings().clear_on_start,
+    ) {
+        // Windows VT processing is enabled at startup in `main`.
+        output::clear_screen();
+    }
     print_banner(&session, ctx.workspace.as_ref());
     if !session.messages.is_empty() {
         let start = session.messages.len().saturating_sub(10);
@@ -2232,6 +2265,7 @@ fn print_settings(ctx: &CliContext, session: &ChatSession) {
         commands::reasoning_kind_label(model.reasoning)
     );
     println!("Show thinking:    {}", ctx.settings().show_thinking);
+    println!("Clear on start:   {}", ctx.settings().clear_on_start);
     println!("Preset:           {}", ctx.settings().active_preset_id);
     println!("Temperature:      {:.2}", ctx.settings().temperature);
     println!(
@@ -2721,6 +2755,32 @@ mod json_error_tests {
         assert_eq!(value["text"], "");
         assert_eq!(value["cancelled"], false);
         assert!(value["usage"].is_null());
+    }
+}
+
+#[cfg(test)]
+mod clear_on_start_tests {
+    use super::should_clear_on_start as decide;
+
+    #[test]
+    fn clears_only_on_a_full_terminal_with_no_opt_out() {
+        assert!(decide(true, true, false, None, true));
+        assert!(decide(true, true, false, Some("0"), true));
+        assert!(decide(true, true, false, Some(""), true));
+    }
+
+    #[test]
+    fn piped_input_or_output_never_clears() {
+        assert!(!decide(false, true, false, None, true));
+        assert!(!decide(true, false, false, None, true));
+        assert!(!decide(false, false, false, None, true));
+    }
+
+    #[test]
+    fn flag_env_and_setting_each_opt_out() {
+        assert!(!decide(true, true, true, None, true));
+        assert!(!decide(true, true, false, Some("1"), true));
+        assert!(!decide(true, true, false, None, false));
     }
 }
 

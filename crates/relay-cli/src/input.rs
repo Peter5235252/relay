@@ -163,7 +163,7 @@ pub const NO_EDITOR_ENV: &str = "RELAY_NO_EDITOR";
 const UNAVAILABLE_NOTE: &str = "line editor unavailable in this terminal; using plain input (set RELAY_NO_EDITOR=1 to silence)";
 
 /// Is `RELAY_NO_EDITOR` set to a real value (anything non-empty except "0")?
-fn env_opts_out(value: Option<&str>) -> bool {
+pub fn env_opts_out(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         let value = value.trim();
         !value.is_empty() && value != "0"

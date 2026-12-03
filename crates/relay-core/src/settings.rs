@@ -235,6 +235,10 @@ pub struct AppSettings {
     pub show_thinking: bool,
     /// Submit the composer with Enter (Shift+Enter inserts a newline).
     pub send_on_enter: bool,
+    /// Interactive terminal chat clears the screen and scrollback when it
+    /// opens. Used by relay-cli only.
+    #[serde(default = "default_clear_on_start")]
+    pub clear_on_start: bool,
     /// Closing the desktop window hides Relay to the system tray instead of
     /// quitting. Ignored when no tray is available.
     pub background_on_close: bool,
@@ -290,6 +294,10 @@ pub struct AppSettings {
     pub last_workspace: Option<String>,
 }
 
+fn default_clear_on_start() -> bool {
+    true
+}
+
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
@@ -305,6 +313,7 @@ impl Default for AppSettings {
             active_preset_id: "balanced".to_owned(),
             show_thinking: true,
             send_on_enter: true,
+            clear_on_start: true,
             background_on_close: true,
             notify_in_background: true,
             start_at_login: false,

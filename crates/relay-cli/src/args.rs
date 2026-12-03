@@ -518,6 +518,7 @@ fn merge_options(top: ChatOptions, sub: ChatOptions) -> ChatOptions {
         workspace: sub.workspace.or(top.workspace),
         yes: sub.yes || top.yes,
         no_editor: sub.no_editor || top.no_editor,
+        no_clear: sub.no_clear || top.no_clear,
         json: sub.json || top.json,
         show_thinking: sub.show_thinking.or(top.show_thinking),
         save: sub.save || top.save,
@@ -653,6 +654,7 @@ Environment:
   RELAY_DATA_DIR       Override the data directory
   RELAY_MASTER_KEY     Master key for encrypted storage (64 hex chars)
   RELAY_NO_EDITOR      Any value except 0 disables the line editor (plain input)
+  RELAY_NO_CLEAR       Any value except 0 keeps the screen when the chat opens
   GEMINI_API_KEY       Fallback for the Gemini key
   ANTHROPIC_API_KEY    Fallback for the Anthropic key
   OPENAI_API_KEY       Fallback for the OpenAI key
@@ -664,7 +666,7 @@ Keys: default_model, appearance, agent_mode, tool_approval,
 reasoning, temperature, max_output_tokens, max_agent_iterations (1-200),
 compaction_trigger_tokens (8k-2m or off),
 custom_instructions, active_preset_id,
-show_thinking, send_on_enter, ollama_base_url, ollama_model, local_base_url,
+show_thinking, send_on_enter, clear_on_start, ollama_base_url, ollama_model, local_base_url,
 local_model, bundled_model_variant, bundled_context_size, mcp_servers (JSON),
 font_family, mono_font_family, font_size, color_preset.
 
@@ -693,7 +695,11 @@ to continue it on the next line.
 While Relay is responding, Ctrl+C stops the response and keeps partial text.
 At the prompt, Ctrl+C clears the line (or exits when it is empty); Ctrl+D exits.
 If the line editor misbehaves in your terminal, use --no-editor or set
-RELAY_NO_EDITOR=1 (any value except 0) for plain line input.",
+RELAY_NO_EDITOR=1 (any value except 0) for plain line input.
+
+Opening the chat clears the screen and scrollback when stdin and stdout are
+terminals. Use --no-clear, RELAY_NO_CLEAR=1 (any value except 0), or
+`relay-cli settings clear_on_start false` to keep the existing screen.",
         commands = crate::slash::help_lines()
     )
 }
@@ -829,6 +835,9 @@ struct ChatArgs {
     /// Plain line input instead of the line editor
     #[arg(long)]
     no_editor: bool,
+    /// Do not clear the terminal when the interactive chat opens
+    #[arg(long)]
+    no_clear: bool,
     /// Also store this run's options (model, reasoning, temperature, ...) as the defaults
     #[arg(long)]
     save: bool,
@@ -880,6 +889,7 @@ impl ChatArgs {
             workspace: self.workspace,
             yes: self.yes,
             no_editor: self.no_editor,
+            no_clear: self.no_clear,
             json: self.json,
             show_thinking,
             save: self.save,

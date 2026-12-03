@@ -868,6 +868,7 @@ fn apply_setting(settings: &mut AppSettings, key: &str, value: &str) -> Result<(
         "active_preset_id" => settings.active_preset_id = value.to_owned(),
         "show_thinking" => settings.show_thinking = parse_bool(value)?,
         "send_on_enter" => settings.send_on_enter = parse_bool(value)?,
+        "clear_on_start" => settings.clear_on_start = parse_bool(value)?,
         "ollama_base_url" => settings.ollama_base_url = value.to_owned(),
         "ollama_model" => settings.ollama_model = value.to_owned(),
         "local_base_url" => settings.local_base_url = value.to_owned(),

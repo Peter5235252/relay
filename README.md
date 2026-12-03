@@ -249,6 +249,12 @@ notices at startup and falls back to plain line input. To force plain input, run
 `relay-cli chat --no-editor` or set `RELAY_NO_EDITOR=1` (any non-empty value
 except `0`).
 
+Opening the interactive chat on a terminal clears the screen and scrollback
+first, so the session starts clean. Scripts and pipes are never affected (only
+when both stdin and stdout are terminals). To keep your existing screen, pass
+`--no-clear`, set `RELAY_NO_CLEAR=1` (any non-empty value except `0`), or save
+`relay-cli settings set clear_on_start false`.
+
 ## Daemon and IPC clients
 
 `relay --daemon` runs the same engine without a window and serves it over local
