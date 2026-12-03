@@ -5899,6 +5899,7 @@ dependencies = [
  "relay-store",
  "reqwest",
  "ring",
+ "rustix",
  "serde_json",
  "similar",
  "smol",

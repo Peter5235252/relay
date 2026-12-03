@@ -212,10 +212,13 @@ async fn run_shell_command(
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .kill_on_drop(true);
+    crate::proc_tree::configure(&mut command);
     let mut child = match command.spawn() {
         Ok(c) => c,
         Err(e) => return format!("error: {e}"),
     };
+    // Kills the whole process tree if this future is dropped mid-run.
+    let mut tree = crate::proc_tree::TreeGuard::new(&child);
     let out_cap = Arc::new(Mutex::new(Capture::new(COMMAND_STREAM_CAP)));
     let err_cap = Arc::new(Mutex::new(Capture::new(COMMAND_STREAM_CAP)));
     let mut readers = Vec::new();
@@ -236,8 +239,11 @@ async fn run_shell_command(
         _ = tokio::time::sleep(timeout) => End::Timeout,
         _ = cancel.cancelled() => End::Cancelled,
     };
-    if !matches!(end, End::Done(_)) {
-        let _ = child.kill().await;
+    if matches!(end, End::Done(_)) {
+        tree.disarm();
+    } else {
+        // Timeout or cancel: terminate the shell and all of its descendants.
+        tree.terminate(&mut child).await;
     }
     // Let readers drain; bounded in case a grandchild keeps the pipe open.
     let drain = async {
@@ -1386,6 +1392,137 @@ mod tests {
         assert!(r.contains("truncated"), "{}", &r[..200.min(r.len())]);
         assert!(r.len() < COMMAND_STREAM_CAP * 2 + 1024);
         assert!(truncate_output(&r, MAX_TOOL_OUTPUT_BYTES).len() < MAX_TOOL_OUTPUT_BYTES + 100);
+    }
+
+    #[cfg(unix)]
+    fn pid_alive(pid: i32) -> bool {
+        let Some(p) = rustix::process::Pid::from_raw(pid) else {
+            return false;
+        };
+        if rustix::process::test_kill_process(p).is_err() {
+            return false;
+        }
+        // A zombie awaiting a non-reaping init still answers kill(pid, 0).
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => {
+                stat.rsplit(')')
+                    .next()
+                    .and_then(|r| r.split_whitespace().next())
+                    != Some("Z")
+            }
+            Err(_) => true,
+        }
+    }
+
+    #[cfg(unix)]
+    async fn read_pid(path: &std::path::Path) -> i32 {
+        for _ in 0..100 {
+            if let Some(pid) = std::fs::read_to_string(path)
+                .ok()
+                .and_then(|s| s.trim().parse().ok())
+            {
+                return pid;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("pid file never written");
+    }
+
+    #[cfg(unix)]
+    async fn assert_dead(pid: i32) {
+        for _ in 0..40 {
+            if !pid_alive(pid) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("process {pid} still alive");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_timeout_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let cmd = format!("sh -c 'sleep 30 & echo $! > {}; wait'", pidfile.display());
+        let start = std::time::Instant::now();
+        let r = run_shell_command(
+            &cmd,
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(r.contains("timed out after 1s (killed)"), "{r}");
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_dead(read_pid(&pidfile).await).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_cancel_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let cmd = format!(
+            "echo started; sh -c 'sleep 30 & echo $! > {}; wait'",
+            pidfile.display()
+        );
+        let tok = CancellationToken::new();
+        let t2 = tok.clone();
+        let pf = pidfile.clone();
+        tokio::spawn(async move {
+            read_pid(&pf).await;
+            t2.cancel();
+        });
+        let start = std::time::Instant::now();
+        let r = run_shell_command(&cmd, Duration::from_secs(60), &tok, None).await;
+        assert!(r.contains("command cancelled"), "{r}");
+        assert!(r.contains("started"), "{r}");
+        assert!(start.elapsed() < Duration::from_secs(6));
+        assert_dead(read_pid(&pidfile).await).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_sigterm_ignorer_is_killed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        // Both the shell and its child ignore SIGTERM.
+        let cmd = format!(
+            "trap '' TERM; sh -c 'trap \"\" TERM; echo $$ > {}; while :; do sleep 1; done' & wait",
+            pidfile.display()
+        );
+        let start = std::time::Instant::now();
+        let r = run_shell_command(
+            &cmd,
+            Duration::from_secs(1),
+            &CancellationToken::new(),
+            None,
+        )
+        .await;
+        assert!(r.contains("timed out after 1s (killed)"), "{r}");
+        assert!(
+            start.elapsed() < Duration::from_secs(6),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_dead(read_pid(&pidfile).await).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_drop_kills_grandchildren() {
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("pid");
+        let cmd = format!("sh -c 'sleep 30 & echo $! > {}; wait'", pidfile.display());
+        let tok = CancellationToken::new();
+        let fut = run_shell_command(&cmd, Duration::from_secs(60), &tok, None);
+        let _ = tokio::time::timeout(Duration::from_millis(500), fut).await;
+        assert_dead(read_pid(&pidfile).await).await;
     }
 
     // ---- agent loop tests with a scripted provider ----

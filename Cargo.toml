@@ -78,6 +78,8 @@ flate2 = "1"
 tar = "0.4"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 portable-pty = "0.9"
+# Safe process-group signaling (the workspace forbids `unsafe`); already in the tree via other crates.
+rustix = { version = "1", default-features = false, features = ["process", "std"] }
 clap = { version = "4", features = ["derive", "env"] }
 clap_complete = "4"
 
