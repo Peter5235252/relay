@@ -1,6 +1,6 @@
 # Maintainer: Cseman Peter <csemanpeter@pop-os.home>
 pkgname=relay
-pkgver=0.1.12
+pkgver=0.1.13
 pkgrel=1
 pkgdesc="Memory-safe Rust desktop agentic chat client unifying Gemini, Claude, GPT, Ollama and local models"
 arch=('x86_64')

@@ -38,7 +38,7 @@ default, or `RELAY_DAEMON_DIR`).
 ```json
 {
   "protocol": 1,
-  "version": "0.1.12",
+  "version": "0.1.13",
   "pid": 12345,
   "started_at": "2026-11-28T12:00:00+00:00",
   "endpoint": { "transport": "unix", "path": "/run/user/1000/relay/daemon.sock" },
