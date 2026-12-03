@@ -13,6 +13,7 @@ use std::time::Duration;
 use tokio::process::{Child, Command};
 
 /// How long processes get to exit after SIGTERM before SIGKILL.
+#[cfg(unix)]
 pub(crate) const TERM_GRACE: Duration = Duration::from_secs(2);
 /// Upper bound on reaping the child after the final kill.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
