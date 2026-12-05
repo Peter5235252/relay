@@ -2,8 +2,9 @@
 
 use gpui_kit::assets::IconName;
 use gpui_kit::component::{
-    ActiveTheme as _, Disableable as _, Icon, Sizable as _, StyledExt as _, WindowExt as _,
-    button::{Button, ButtonVariants as _, Toggle},
+    ActiveTheme as _, Disableable as _, Icon, Selectable as _, Sizable as _, StyledExt as _,
+    WindowExt as _,
+    button::{Button, ButtonVariants as _},
     dialog::DialogFooter,
     h_flex,
     input::{Input, InputState, Textarea, TextareaState},
@@ -14,9 +15,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::prelude::{FluentBuilder as _, StatefulInteractiveElement as _};
 use gpui_kit::{
-    AnyElement, AppContext as _, ClipboardItem, Context, InteractiveElement as _, IntoElement,
-    KeyDownEvent, ListSizingBehavior, ListState, ParentElement as _, SharedString, Styled as _,
-    Window, div, list, px,
+    AnyElement, AppContext as _, ClipboardItem, Context, Focusable as _, InteractiveElement as _,
+    IntoElement, KeyDownEvent, ListSizingBehavior, ListState, ParentElement as _, SharedString,
+    Styled as _, Window, div, list, px,
 };
 use relay_core::{AgentMode, ChatMessage, ContentBlock, Role, ToolApproval, format_tokens_exact};
 use relay_engine::turn::context::{context_usage, session_tokens};
@@ -476,7 +477,7 @@ impl RelayApp {
                         .bg(crate::tokens::surface(&theme))
                         .px_4()
                         .py_3()
-                        .child(Icon::new(IconName::KeyRound).text_color(theme.primary))
+                        .child(Icon::new(IconName::KeyRound).text_color(theme.muted_foreground))
                         .child(
                             v_flex()
                                 .gap_0p5()
@@ -488,8 +489,9 @@ impl RelayApp {
                         )
                         .child(
                             Button::new("welcome-settings")
-                                .outline()
+                                .ghost()
                                 .small()
+                                .text_color(theme.muted_foreground)
                                 .label("Open settings")
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.open_settings(window, cx);
@@ -945,31 +947,25 @@ impl RelayApp {
                         meta.push(format_cost(cost));
                     }
                 }
-                if let Some(note) = message
-                    .model
-                    .as_deref()
-                    .and_then(relay_core::find_model)
-                    .map(|spec| spec.tagline.to_owned())
-                {
-                    meta.push(note);
-                }
-
                 block = block.child(
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(theme.muted_foreground)
-                                .text_ellipsis()
-                                .child(SharedString::from(meta.join(" · "))),
-                        )
+                        .when(!meta.is_empty(), |this| {
+                            this.child(
+                                div()
+                                    .text_xs()
+                                    .text_color(theme.muted_foreground)
+                                    .text_ellipsis()
+                                    .child(SharedString::from(meta.join(" · "))),
+                            )
+                        })
                         .when(!copy_text.trim().is_empty(), |this| {
                             this.child(
                                 Button::new(SharedString::from(format!("copy-{}", message.id)))
                                     .ghost()
                                     .small()
+                                    .opacity(0.55)
                                     .icon(Icon::new(IconName::Copy))
                                     .tooltip("Copy response")
                                     .on_click(cx.listener(move |_, _, window, cx| {
@@ -993,7 +989,7 @@ impl RelayApp {
 
     fn render_composer(
         &mut self,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
         composer: &gpui_kit::Entity<TextareaState>,
         can_send: bool,
@@ -1004,16 +1000,13 @@ impl RelayApp {
         let bundled_progress = self.bundled_status().progress;
         let mode = self.settings.agent_mode;
         let approval = self.settings.tool_approval;
-        // Plan is calm (info); Build is the brand accent. Neither reads as a
-        // warning or an error.
-        let outline = match mode {
-            AgentMode::Plan => theme.info,
-            AgentMode::Build => theme.primary,
-        };
-        let mode_label = mode.label();
-        let approval_select = self.chat.approval_select.clone();
-        let model_select = self.chat.model_select.clone();
-        let reasoning_select = self.chat.reasoning_select.clone();
+        // A neutral hairline at rest, one step stronger while the composer has
+        // focus. Mode is conveyed by the mode toggle alone.
+        let focused = composer
+            .read(cx)
+            .focus_handle(cx)
+            .contains_focused(window, cx);
+        let outline = if focused { theme.input } else { theme.border };
 
         let memory_notice = self.memory_notice.clone();
         // The card sits in the transcript, at its tool call, when that call is
@@ -1148,7 +1141,7 @@ impl RelayApp {
                                 this.attach_files(paths.0.to_vec(), cx);
                             }))
                             .rounded(crate::tokens::RADIUS_LG)
-                            .border_2()
+                            .border_1()
                             .border_color(outline)
                             .bg(crate::tokens::surface(&theme))
                             .overflow_hidden()
@@ -1440,178 +1433,188 @@ impl RelayApp {
                                         )
                                     })
                                     .child(Textarea::new(composer).appearance(false).bordered(false))
-                                    .child(
-                                        // Toolbar: mode, approvals and folder on the left;
-                                        // model, effort and the action cluster on the right.
-                                        // Groups wrap onto a second line on narrow windows.
-                                        h_flex()
-                                            .w_full()
-                                            .flex_wrap()
-                                            .justify_between()
-                                            .items_center()
-                                            .gap_x_2()
-                                            .gap_y_1()
-                                            .child(
-                                                h_flex()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child({
-
-                                                let mut btn = Button::new("mode-toggle")
-                                                    .small()
-                                                    .label(SharedString::from(format!(
-                                                        "{mode_label} · Ctrl+Tab"
-                                                    )))
-                                                    .tooltip(if mode == AgentMode::Plan {
-                                                        "Plan: read-only tools only"
-                                                    } else {
-                                                        "Build: can run tools with approval"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.toggle_agent_mode(window, cx);
-                                                        },
-                                                    ));
-                                                btn = if mode == AgentMode::Plan {
-                                                    btn.ghost()
-                                                } else {
-                                                    btn.outline()
-                                                };
-                                                btn
-                                            })
-                                                    .child(
-                                                div()
-                                                    .w(px(200.))
-                                                    .flex_shrink_0()
-                                                    .child(Select::new(&approval_select).appearance(false).w_full()),
-                                            )
-                                                    .child({
-                                                let home = relay_core::platform::home_dir();
-                                                let label = crate::workspace_folder::display_path(
-                                                    &self.workspace_folder,
-                                                    home.as_deref(),
-                                                );
-                                                let full = self.workspace_folder.display().to_string();
-                                                Button::new("workspace-folder")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(Icon::new(IconName::Folder))
-                                                    .label(SharedString::from(label))
-                                                    .tooltip(if streaming {
-                                                        SharedString::from(format!(
-                                                            "Workspace folder: {full} (locked while answering)"
-                                                        ))
-                                                    } else {
-                                                        SharedString::from(format!(
-                                                            "Workspace folder: {full}. Click to change."
-                                                        ))
-                                                    })
-                                                    .disabled(streaming)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_workspace_picker(window, cx);
-                                                    }))
-                                            })
-                                            )
-                                            .child(
-                                                h_flex()
-                                                    .flex_wrap()
-                                                    .items_center()
-                                                    .gap_1()
-                                                    .child(
-                                                        div()
-                                                            .w(px(176.))
-                                                            .flex_shrink_0()
-                                                            .child(
-                                                                Select::new(&model_select)
-                                                                    .appearance(false)
-                                                                    .menu_width(px(300.))
-                                                                    .w_full(),
-                                                            ),
-                                                    )
-                                                    .when_some(reasoning_select, |this, select| {
-                                                        this.child(
-                                                            div()
-                                                                .w(px(100.))
-                                                                .flex_shrink_0()
-                                                                .child(
-                                                                    Select::new(&select)
-                                                                        .appearance(false)
-                                                                        .w_full(),
-                                                                ),
-                                                        )
-                                                    })
-                                                    .child(
-                                                h_flex()
-                                                    .gap_0p5()
-                                                    .items_center()
-                                                    .p_0p5()
-                                                    .rounded(theme.radius)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .bg(theme.background)
-                                                    .child(
-                                                            Toggle::new("shell-toggle")
-                                                                .icon(
-                                                                    Icon::new(IconName::Terminal)
-                                                                        .small(),
-                                                                )
-                                                                .label("Shell")
-                                                                .checked(self.chat.terminal_open)
-                                                                .tooltip("Toggle shell · Ctrl+`")
-                                                                .on_click(cx.listener(
-                                                                    |this, _, window, cx| {
-                                                                        this.toggle_terminal(window, cx);
-                                                                    },
-                                                                )),
-                                                        )
-                                                        .child(
-                                                            div()
-                                                                .w(px(1.))
-                                                                .h(px(14.))
-                                                                .mx_0p5()
-                                                                .bg(theme.border),
-                                                        )
-                                                    .child(
-                                                        Button::new("attach-image")
-                                                            .ghost()
-                                                            .small()
-                                                            .icon(Icon::new(IconName::Plus))
-                                                            .tooltip("Attach image")
-                                                            .on_click(cx.listener(|this, _, window, cx| {
-                                                                this.open_attach_picker(window, cx);
-                                                            })),
-                                                    )
-                                                    .child(if streaming {
-                                                        Button::new("stop")
-                                                            .danger()
-                                                            .icon(Icon::new(IconName::Square))
-                                                            .tooltip("Stop generating")
-                                                            .on_click(cx.listener(
-                                                                |this, _, _, cx| {
-                                                                    this.stop_stream(cx);
-                                                                },
-                                                            ))
-                                                            .into_any_element()
-                                                    } else {
-                                                        Button::new("send")
-                                                            .primary()
-                                                            .icon(Icon::new(IconName::ArrowUp))
-                                                            .tooltip("Send")
-                                                            .disabled(!can_send)
-                                                            .on_click(cx.listener(
-                                                                |this, _, window, cx| {
-                                                                    this.send(window, cx);
-                                                                },
-                                                            ))
-                                                            .into_any_element()
-                                                    }),
-                                            ),
-                                            ),
-                                    ),
+                                    .child(self.render_composer_toolbar(window, cx, can_send, streaming)),
                             ),
                     ),
             )
+    }
+
+    /// The composer's bottom row. Every control shares one quiet style (a
+    /// borderless 24px ghost with muted text and a faint hover). Wide windows
+    /// get a single row; narrow ones get two, with model and effort on the
+    /// second row, left aligned, next to the actions.
+    fn render_composer_toolbar(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        can_send: bool,
+        streaming: bool,
+    ) -> impl IntoElement {
+        let theme = cx.theme().clone();
+        let muted = theme.muted_foreground;
+        let mode = self.settings.agent_mode;
+
+        // Width left for the composer: the window minus the sidebar and the
+        // transcript gutters, capped at the column width.
+        let sidebar = if self.sidebar_collapsed { 0. } else { 286. };
+        let available = (f32::from(window.viewport_size().width) - sidebar - 48.).min(900.);
+        let compact = available < ONE_ROW_TOOLBAR_MIN_WIDTH;
+
+        // A hollow dot for Plan, a filled one for Build: the only mode cue.
+        let dot = div()
+            .size(px(6.))
+            .rounded_full()
+            .border_1()
+            .border_color(muted)
+            .when(mode == AgentMode::Build, |this| this.bg(muted));
+        let mode_toggle = Button::new("mode-toggle")
+            .ghost()
+            .small()
+            .text_color(muted)
+            .tooltip(if mode == AgentMode::Plan {
+                "Plan: read-only tools only. Switch mode with Ctrl+Tab."
+            } else {
+                "Build: can run tools with approval. Switch mode with Ctrl+Tab."
+            })
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_agent_mode(window, cx);
+            }))
+            .child(dot)
+            .child(div().child(SharedString::from(mode.label())))
+            .into_any_element();
+
+        let approval = toolbar_slot("approval-slot", 196., &theme).child(
+            Select::new(&self.chat.approval_select)
+                .appearance(false)
+                .small()
+                .w_full()
+                .h_6()
+                .px_2(),
+        );
+
+        let home = relay_core::platform::home_dir();
+        let basename =
+            crate::workspace_folder::folder_basename(&self.workspace_folder, home.as_deref());
+        let full = crate::workspace_folder::display_path(&self.workspace_folder, home.as_deref());
+        let folder = Button::new("workspace-folder")
+            .ghost()
+            .small()
+            .text_color(muted)
+            .max_w(px(150.))
+            .icon(Icon::new(IconName::Folder))
+            .label(SharedString::from(basename))
+            .tooltip(if streaming {
+                SharedString::from(format!("Workspace folder: {full} (locked while answering)"))
+            } else {
+                SharedString::from(format!("Workspace folder: {full}. Click to change."))
+            })
+            .disabled(streaming)
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_workspace_picker(window, cx);
+            }))
+            .into_any_element();
+
+        let model = toolbar_slot("model-slot", 160., &theme)
+            .child(
+                Select::new(&self.chat.model_select)
+                    .appearance(false)
+                    .small()
+                    .menu_width(px(300.))
+                    .w_full()
+                    .h_6()
+                    .px_2(),
+            )
+            .into_any_element();
+        let effort = self.chat.reasoning_select.clone().map(|select| {
+            toolbar_slot("effort-slot", 88., &theme)
+                .child(
+                    Select::new(&select)
+                        .appearance(false)
+                        .small()
+                        .w_full()
+                        .h_6()
+                        .px_2(),
+                )
+                .into_any_element()
+        });
+
+        let shell = Button::new("shell-toggle")
+            .ghost()
+            .small()
+            .text_color(muted)
+            .icon(Icon::new(IconName::Terminal))
+            .label("Shell")
+            .selected(self.chat.terminal_open)
+            .tooltip("Toggle shell (Ctrl+`)")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.toggle_terminal(window, cx);
+            }))
+            .into_any_element();
+        let attach = Button::new("attach-image")
+            .ghost()
+            .small()
+            .text_color(muted)
+            .icon(Icon::new(IconName::Plus))
+            .tooltip("Attach image")
+            .on_click(cx.listener(|this, _, window, cx| {
+                this.open_attach_picker(window, cx);
+            }))
+            .into_any_element();
+        // Quiet while there is nothing to send; ink fill once there is.
+        let send = if streaming {
+            Button::new("stop")
+                .ghost()
+                .small()
+                .text_color(theme.danger)
+                .icon(Icon::new(IconName::Square))
+                .tooltip("Stop generating")
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.stop_stream(cx);
+                }))
+                .into_any_element()
+        } else {
+            let send = Button::new("send")
+                .small()
+                .icon(Icon::new(IconName::ArrowUp))
+                .tooltip("Send")
+                .disabled(!can_send)
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.send(window, cx);
+                }));
+            if can_send {
+                send.primary().into_any_element()
+            } else {
+                send.ghost().into_any_element()
+            }
+        };
+
+        let left = vec![mode_toggle, approval.into_any_element(), folder];
+        let mut pickers = vec![model];
+        pickers.extend(effort);
+        let actions = vec![shell, attach, send];
+
+        let row = || h_flex().w_full().items_center().gap_1();
+        let body = if compact {
+            v_flex()
+                .w_full()
+                .gap_1()
+                .child(row().children(left))
+                .child(
+                    row()
+                        .children(pickers)
+                        .child(div().flex_1())
+                        .children(actions),
+                )
+                .into_any_element()
+        } else {
+            row()
+                .children(left)
+                .child(div().flex_1())
+                .children(pickers)
+                .children(actions)
+                .into_any_element()
+        };
+        div().w_full().px_1p5().pb_1p5().child(body)
     }
 
     /// Open a read-only dialog with the exact system prompt a turn started
@@ -1689,6 +1692,26 @@ impl RelayApp {
 /// The divider drawn after the last message a compaction summarized. The
 /// messages above it are still saved and shown; the model no longer receives
 /// them verbatim.
+/// Composer content width, in pixels, at which the toolbar fits one row.
+const ONE_ROW_TOOLBAR_MIN_WIDTH: f32 = 720.;
+
+/// A fixed-width slot for a toolbar select: ghost-styled, muted text and the
+/// same faint hover wash as the toolbar buttons.
+fn toolbar_slot(
+    id: &'static str,
+    width: f32,
+    theme: &gpui_kit::component::Theme,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .w(px(width))
+        .h_6()
+        .flex_shrink_0()
+        .rounded(theme.radius)
+        .text_color(theme.muted_foreground)
+        .hover(|style| style.bg(theme.accent).text_color(theme.foreground))
+}
+
 fn compaction_divider(
     compaction: &relay_core::Compaction,
     cx: &mut Context<RelayApp>,
@@ -1736,7 +1759,7 @@ fn suggestion(
         .bg(crate::tokens::surface(theme))
         .p_3()
         .cursor_pointer()
-        .hover(|style| style.border_color(theme.primary))
+        .hover(|style| style.border_color(theme.input))
         .on_click(cx.listener(move |this, _, window, cx| match action {
             CardAction::FillPrompt => {
                 this.set_agent_mode(mode, cx);
@@ -1757,12 +1780,8 @@ fn suggestion(
                             this.child(
                                 div()
                                     .flex_none()
-                                    .rounded(theme.radius)
-                                    .border_1()
-                                    .border_color(theme.border)
-                                    .px_1p5()
                                     .text_xs()
-                                    .text_color(theme.muted_foreground)
+                                    .text_color(theme.muted_foreground.opacity(0.8))
                                     .child(mode.label()),
                             )
                         }),

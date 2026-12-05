@@ -43,6 +43,18 @@ pub fn display_path(path: &Path, home: Option<&Path>) -> String {
     path.display().to_string()
 }
 
+/// Short name for the composer chip: the folder's own name, `~` for the home
+/// directory itself, or the whole path when it has no final component.
+pub fn folder_basename(path: &Path, home: Option<&Path>) -> String {
+    if home == Some(path) {
+        return "~".to_owned();
+    }
+    path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    )
+}
+
 /// Error shown when a conversation's folder has been removed or renamed.
 pub fn missing_message(path: &Path) -> String {
     format!(
@@ -82,6 +94,17 @@ mod tests {
         );
         assert_eq!(draft_folder(Some("/gone"), Some(&home()), exists), home());
         assert_eq!(draft_folder(None, Some(&home()), exists), home());
+    }
+
+    #[test]
+    fn basename_is_the_folder_name_with_tilde_for_home() {
+        let h = home();
+        assert_eq!(folder_basename(&h, Some(&h)), "~");
+        assert_eq!(
+            folder_basename(Path::new("/home/ada/code/relay"), Some(&h)),
+            "relay"
+        );
+        assert_eq!(folder_basename(Path::new("/"), Some(&h)), "/");
     }
 
     #[test]

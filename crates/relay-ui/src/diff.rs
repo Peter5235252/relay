@@ -289,6 +289,7 @@ pub fn render(
                         Button::new(id)
                             .ghost()
                             .xsmall()
+                            .text_color(p.text_muted)
                             .label(toggle_label)
                             .on_click(on_toggle),
                     ),

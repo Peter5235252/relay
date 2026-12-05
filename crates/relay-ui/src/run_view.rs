@@ -470,24 +470,18 @@ impl RelayApp {
                 ));
             } else {
                 if step.name == "run_command" && !arg.is_empty() {
+                    // Command and output share one rule and one copy button.
                     body = body.child(self.code_box(
                         format!("cmd-{key}"),
                         &arg,
                         Some("$"),
-                        p.text,
+                        (!output.is_empty()).then_some(output.as_str()),
                         p,
                         cx,
                     ));
-                }
-                if !output.is_empty() {
-                    body = body.child(self.code_box(
-                        format!("out-{key}"),
-                        &output,
-                        None,
-                        p.text_muted,
-                        p,
-                        cx,
-                    ));
+                } else if !output.is_empty() {
+                    body =
+                        body.child(self.code_box(format!("out-{key}"), &output, None, None, p, cx));
                 }
             }
         } else if failed && !output.is_empty() {
@@ -497,7 +491,7 @@ impl RelayApp {
                 v_flex()
                     .w_full()
                     .border_l_1()
-                    .border_color(p.danger)
+                    .border_color(p.danger.opacity(0.5))
                     .pl_3()
                     .font_family(theme.mono_font_family.clone())
                     .text_xs()
@@ -522,12 +516,19 @@ impl RelayApp {
         id: String,
         text: &str,
         prompt: Option<&str>,
-        color: Hsla,
+        output: Option<&str>,
         p: &RelayPalette,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let theme = cx.theme().clone();
+        let color = if prompt.is_some() {
+            p.text
+        } else {
+            p.text_muted
+        };
         let shown = clip_output(text);
+        let copy_text = output.unwrap_or(text).to_owned();
+        let output = output.map(clip_output);
         div()
             .relative()
             .w_full()
@@ -546,6 +547,7 @@ impl RelayApp {
                     .line_height(px(18.))
                     .text_color(color)
                     .whitespace_normal()
+                    .when(output.is_some(), |this| this.gap_2().flex().flex_col())
                     .child(match prompt {
                         Some(prompt) => h_flex()
                             .gap_2()
@@ -559,6 +561,13 @@ impl RelayApp {
                             .child(div().flex_1().min_w_0().child(SharedString::from(shown)))
                             .into_any_element(),
                         None => div().child(SharedString::from(shown)).into_any_element(),
+                    })
+                    .when_some(output, |this, output| {
+                        this.child(
+                            div()
+                                .text_color(p.text_muted)
+                                .child(SharedString::from(output)),
+                        )
                     }),
             )
             .child(
@@ -567,7 +576,7 @@ impl RelayApp {
                     .top_0()
                     .right_0()
                     .opacity(0.6)
-                    .child(Self::copy_button(format!("copy-{id}"), text.to_owned(), cx)),
+                    .child(Self::copy_button(format!("copy-{id}"), copy_text, cx)),
             )
             .into_any_element()
     }
@@ -639,7 +648,7 @@ impl RelayApp {
                 "approval-cmd".to_owned(),
                 &arg,
                 Some("$"),
-                p.text,
+                None,
                 &p,
                 cx,
             ));

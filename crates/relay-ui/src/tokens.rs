@@ -201,12 +201,12 @@ impl RelayPalette {
 
     /// Faint success wash: added diff lines, finished steps.
     pub fn success_soft(&self) -> Hsla {
-        with_alpha(self.success, if self.dark { 0.09 } else { 0.07 })
+        with_alpha(self.success, if self.dark { 0.06 } else { 0.05 })
     }
 
     /// Faint danger wash: removed diff lines, failed output.
     pub fn danger_soft(&self) -> Hsla {
-        with_alpha(self.danger, if self.dark { 0.09 } else { 0.06 })
+        with_alpha(self.danger, if self.dark { 0.07 } else { 0.05 })
     }
 
     /// Hover fill for rows and ghost buttons.
