@@ -188,8 +188,9 @@ impl RelayApp {
                             .min_w_0()
                             .overflow_hidden()
                             .whitespace_nowrap()
-                            .text_sm()
-                            .font_medium()
+                            .font_family(crate::tokens::SERIF_FAMILY)
+                            .text_size(crate::tokens::TEXT_TITLE)
+                            .font_semibold()
                             .text_ellipsis()
                             .child(SharedString::from(transcript_title)),
                     )
@@ -261,7 +262,7 @@ impl RelayApp {
                         .rounded(theme.radius)
                         .border_1()
                         .border_color(theme.primary)
-                        .bg(theme.input)
+                        .bg(crate::tokens::surface(&theme))
                         .child(
                             v_flex()
                                 .gap_2()
@@ -315,7 +316,7 @@ impl RelayApp {
                         .rounded(theme.radius)
                         .border_1()
                         .border_color(theme.primary)
-                        .bg(theme.input)
+                        .bg(crate::tokens::surface(&theme))
                         .child(
                             v_flex()
                                 .gap_2()
@@ -461,23 +462,11 @@ impl RelayApp {
             .justify_center()
             .gap_5()
             .p_8()
+            .child(crate::brand::mark(&theme, px(56.)))
             .child(
                 div()
-                    .size(px(56.))
-                    .rounded(px(16.))
-                    .bg(theme.primary)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(
-                        Icon::new(IconName::Sparkles)
-                            .size_7()
-                            .text_color(theme.primary_foreground),
-                    ),
-            )
-            .child(
-                div()
-                    .text_2xl()
+                    .font_family(crate::tokens::SERIF_FAMILY)
+                    .text_size(crate::tokens::TEXT_DISPLAY)
                     .font_semibold()
                     .text_center()
                     .child("Put your models to work in a folder."),
@@ -502,7 +491,7 @@ impl RelayApp {
                         .rounded(theme.radius_lg)
                         .border_1()
                         .border_color(theme.border)
-                        .bg(theme.input)
+                        .bg(crate::tokens::surface(&theme))
                         .px_4()
                         .py_3()
                         .child(Icon::new(IconName::KeyRound).text_color(theme.primary))
@@ -783,19 +772,7 @@ impl RelayApp {
                     h_flex()
                         .gap_2()
                         .items_center()
-                        .child(
-                            div()
-                                .size_6()
-                                .rounded_full()
-                                .bg(theme.primary)
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_xs()
-                                .font_bold()
-                                .text_color(theme.primary_foreground)
-                                .child("R"),
-                        )
+                        .child(crate::brand::mark(&theme, px(24.)))
                         .child(
                             div()
                                 .text_sm()
@@ -956,7 +933,7 @@ impl RelayApp {
                                         } else {
                                             theme.border
                                         })
-                                        .bg(theme.muted)
+                                        .bg(crate::tokens::surface(&theme))
                                         .px_3()
                                         .py_2()
                                         .child(
@@ -1008,8 +985,8 @@ impl RelayApp {
                                                     this.child(
                                                         div()
                                                             .mt_1()
-                                                            .rounded(px(4.))
-                                                            .bg(theme.background)
+                                                            .rounded(crate::tokens::RADIUS_XS)
+                                                            .bg(theme.muted)
                                                             .px_2()
                                                             .py_1()
                                                             .text_xs()
@@ -1133,9 +1110,11 @@ impl RelayApp {
         let bundled_progress = self.bundled_status().progress;
         let mode = self.settings.agent_mode;
         let approval = self.settings.tool_approval;
+        // Plan is calm (info); Build is the brand accent. Neither reads as a
+        // warning or an error.
         let outline = match mode {
-            AgentMode::Plan => gpui_kit::rgb(0xeab308),  // yellow
-            AgentMode::Build => gpui_kit::rgb(0x3b82f6), // blue
+            AgentMode::Plan => theme.info,
+            AgentMode::Build => theme.primary,
         };
         let mode_label = mode.label();
         let approval_select = self.chat.approval_select.clone();
@@ -1171,7 +1150,7 @@ impl RelayApp {
                                 .rounded(theme.radius)
                                 .border_1()
                                 .border_color(theme.border)
-                                .bg(theme.input)
+                                .bg(crate::tokens::surface(&theme))
                                 .px_3()
                                 .py_2()
                                 .child(Icon::new(IconName::Info).text_color(theme.muted_foreground))
@@ -1214,7 +1193,7 @@ impl RelayApp {
                                 .rounded(theme.radius)
                                 .border_1()
                                 .border_color(theme.danger)
-                                .bg(theme.input)
+                                .bg(crate::tokens::surface(&theme))
                                 .px_3()
                                 .py_2()
                                 .child(Icon::new(IconName::CircleAlert).text_color(theme.danger))
@@ -1271,8 +1250,8 @@ impl RelayApp {
                             div()
                                 .rounded(theme.radius_lg)
                                 .border_1()
-                                .border_color(gpui_kit::rgb(0xf59e0b))
-                                .bg(theme.input)
+                                .border_color(theme.warning)
+                                .bg(crate::tokens::surface(&theme))
                                 .p_3()
                                 .child(
                                     v_flex()
@@ -1281,14 +1260,14 @@ impl RelayApp {
                                             h_flex()
                                                 .gap_2()
                                                 .items_center()
-                                                .child(Icon::new(IconName::TriangleAlert).text_color(gpui_kit::rgb(0xf59e0b)))
+                                                .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
                                                 .child(div().text_sm().font_semibold().child("Tool approval required"))
                                                 .when_some(agent, |this, agent| {
                                                     this.child(
                                                         div()
                                                             .text_xs()
                                                             .font_semibold()
-                                                            .text_color(gpui_kit::rgb(0xf59e0b))
+                                                            .text_color(theme.warning)
                                                             .child(SharedString::from(agent)),
                                                     )
                                                 })
@@ -1309,7 +1288,7 @@ impl RelayApp {
                                                     .rounded(theme.radius)
                                                     .border_1()
                                                     .border_color(theme.border)
-                                                    .bg(theme.background)
+                                                    .bg(theme.muted)
                                                     .px_2()
                                                     .py_1()
                                                     .text_xs()
@@ -1362,10 +1341,10 @@ impl RelayApp {
                             .on_drop(cx.listener(|this, paths: &gpui_kit::ExternalPaths, _window, cx| {
                                 this.attach_files(paths.0.to_vec(), cx);
                             }))
-                            .rounded(theme.radius_lg)
+                            .rounded(crate::tokens::RADIUS_LG)
                             .border_2()
                             .border_color(outline)
-                            .bg(theme.input)
+                            .bg(crate::tokens::surface(&theme))
                             .overflow_hidden()
                             .when(self.chat.terminal_open, |this| {
                                 let output = self
@@ -1515,7 +1494,7 @@ impl RelayApp {
                                                 .rounded(theme.radius)
                                                 .border_1()
                                                 .border_color(theme.border)
-                                                .bg(theme.input)
+                                                .bg(crate::tokens::surface(&theme))
                                                 .child(
                                                     div()
                                                         .text_sm()
@@ -1915,7 +1894,7 @@ fn suggestion(
         .rounded(theme.radius_lg)
         .border_1()
         .border_color(theme.border)
-        .bg(theme.input)
+        .bg(crate::tokens::surface(theme))
         .p_3()
         .cursor_pointer()
         .hover(|style| style.border_color(theme.primary))

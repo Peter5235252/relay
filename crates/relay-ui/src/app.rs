@@ -2175,26 +2175,11 @@ impl Render for RelayApp {
                         h_flex()
                             .gap_2()
                             .items_center()
-                            .child(
-                                div()
-                                    .size_5()
-                                    .rounded(theme.radius)
-                                    .bg(theme.primary)
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_xs()
-                                    .font_bold()
-                                    .text_color(theme.primary_foreground)
-                                    .child("R"),
-                            )
+                            .child(crate::brand::mark(&theme, px(20.)))
                             .child(div().text_sm().font_semibold().child("Relay"))
                             .when(self.is_offline(), |this| {
                                 this.child(
-                                    div()
-                                        .text_xs()
-                                        .text_color(gpui_kit::rgb(0xef4444))
-                                        .child("Offline"),
+                                    div().text_xs().text_color(theme.danger).child("Offline"),
                                 )
                             })
                             .child(

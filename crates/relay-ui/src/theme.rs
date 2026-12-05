@@ -28,7 +28,15 @@ fn with_alpha(mut color: Hsla, a: f32) -> Hsla {
 /// colors so surfaces and text contrast remain correct in both light and dark
 /// modes.
 pub fn apply_colors(settings: &AppSettings, cx: &mut App) {
-    let preset = settings.color_preset;
+    // Relay's warm palette first: every mode gets it, and a curated preset
+    // below only recolors the accent on top.
+    Theme::update(cx, crate::tokens::apply_palette);
+    apply_preset(settings.color_preset, cx);
+    // Last, because every `Theme::update` reinstalls the stock markdown style.
+    crate::markdown::install(cx);
+}
+
+fn apply_preset(preset: ColorPreset, cx: &mut App) {
     if preset == ColorPreset::Default {
         return;
     }
@@ -81,8 +89,8 @@ pub fn install_typography(cx: &mut App, settings: &relay_core::AppSettings) {
         theme.font_size = px(settings.font_size);
         theme.mono_font_family = settings.mono_font_family.clone().into();
         theme.mono_font_size = px((settings.font_size - 2.0).max(10.0));
-        theme.radius = px(8.);
-        theme.radius_lg = px(12.);
+        theme.radius = crate::tokens::RADIUS_SM;
+        theme.radius_lg = crate::tokens::RADIUS_MD;
         theme.cursor_blink = caret_blink();
     });
 }

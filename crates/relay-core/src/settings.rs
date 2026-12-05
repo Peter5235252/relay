@@ -305,8 +305,8 @@ impl Default for AppSettings {
             appearance: Appearance::System,
             agent_mode: AgentMode::Plan,
             tool_approval: ToolApproval::None,
-            font_family: "Fira Sans".to_owned(),
-            mono_font_family: "DejaVu Sans Mono".to_owned(),
+            font_family: "Inter".to_owned(),
+            mono_font_family: "JetBrains Mono".to_owned(),
             font_size: 15.0,
             color_preset: ColorPreset::Default,
             custom_instructions: String::new(),
@@ -356,10 +356,10 @@ impl AppSettings {
         self.compaction_trigger_tokens =
             crate::compaction::clamp_trigger(self.compaction_trigger_tokens);
         if self.font_family.trim().is_empty() {
-            self.font_family = "Fira Sans".to_owned();
+            self.font_family = "Inter".to_owned();
         }
         if self.mono_font_family.trim().is_empty() {
-            self.mono_font_family = "DejaVu Sans Mono".to_owned();
+            self.mono_font_family = "JetBrains Mono".to_owned();
         }
         self.ollama_base_url = normalize_url(&self.ollama_base_url);
         self.local_base_url = normalize_url(&self.local_base_url);

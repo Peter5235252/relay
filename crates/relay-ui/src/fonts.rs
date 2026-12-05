@@ -9,10 +9,10 @@ pub struct BundledFont {
 }
 
 pub const UI_FONTS: &[BundledFont] = &[
+    BundledFont { family: "Inter" },
     BundledFont {
         family: "Fira Sans",
     },
-    BundledFont { family: "Inter" },
     BundledFont {
         family: "Noto Sans",
     },
@@ -39,37 +39,46 @@ pub const MONO_FONTS: &[BundledFont] = &[
     },
 ];
 
-static FIRA_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/FiraSans-Regular.ttf");
-static JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
-static SOURCE_CODE_PRO_REGULAR: &[u8] = include_bytes!("../assets/fonts/SourceCodePro-Regular.ttf");
-static IBM_PLEX_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
+const FIRA_SANS_REGULAR: &[u8] = include_bytes!("../assets/fonts/FiraSans-Regular.ttf");
+const JETBRAINS_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Regular.ttf");
+const JETBRAINS_MONO_BOLD: &[u8] = include_bytes!("../assets/fonts/JetBrainsMono-Bold.ttf");
+const SOURCE_CODE_PRO_REGULAR: &[u8] = include_bytes!("../assets/fonts/SourceCodePro-Regular.ttf");
+const IBM_PLEX_MONO_REGULAR: &[u8] = include_bytes!("../assets/fonts/IBMPlexMono-Regular.ttf");
+const INTER_REGULAR: &[u8] = include_bytes!("../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/Inter-SemiBold.ttf");
+const SOURCE_SERIF_REGULAR: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-Regular.ttf");
+const SOURCE_SERIF_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/SourceSerif4-Semibold.ttf");
 
-/// Family used when nothing else is selected; always registered.
-const FALLBACK_FAMILY: &str = "Fira Sans";
+/// Families Relay's own design depends on (body, headings, code). They are
+/// always registered, whatever the user picked in settings.
+const BRAND_FAMILIES: [&str; 3] = ["Inter", "Source Serif 4", "JetBrains Mono"];
 
-/// Embedded font data for a family, if Relay bundles it. Other families
-/// (Inter, DejaVu, Fira Code, ...) come from the system.
-fn embedded_bytes(family: &str) -> Option<&'static [u8]> {
+/// Embedded font faces for a family, if Relay bundles it. Other families
+/// (Noto, DejaVu, Fira Code, ...) come from the system.
+fn embedded_faces(family: &str) -> &'static [&'static [u8]] {
     match family {
-        "Fira Sans" => Some(FIRA_SANS_REGULAR),
-        "JetBrains Mono" => Some(JETBRAINS_MONO_REGULAR),
-        "Source Code Pro" => Some(SOURCE_CODE_PRO_REGULAR),
-        "IBM Plex Mono" => Some(IBM_PLEX_MONO_REGULAR),
-        _ => None,
+        "Inter" => &[INTER_REGULAR, INTER_MEDIUM, INTER_SEMIBOLD],
+        "Source Serif 4" => &[SOURCE_SERIF_REGULAR, SOURCE_SERIF_SEMIBOLD],
+        "JetBrains Mono" => &[JETBRAINS_MONO_REGULAR, JETBRAINS_MONO_BOLD],
+        "Fira Sans" => &[FIRA_SANS_REGULAR],
+        "Source Code Pro" => &[SOURCE_CODE_PRO_REGULAR],
+        "IBM Plex Mono" => &[IBM_PLEX_MONO_REGULAR],
+        _ => &[],
     }
 }
 
-/// Embedded families the given selection needs: the fallback plus the chosen
-/// UI and mono fonts, when those are embedded.
+/// Embedded families the given selection needs: Relay's brand families plus
+/// the chosen UI and mono fonts, when those are embedded.
 fn needed_families(ui_family: &str, mono_family: &str) -> Vec<&'static str> {
-    let mut out = vec![FALLBACK_FAMILY];
+    let mut out = BRAND_FAMILIES.to_vec();
     for family in [ui_family, mono_family] {
         if let Some(known) = UI_FONTS
             .iter()
             .chain(MONO_FONTS)
             .map(|font| font.family)
             .find(|known| *known == family.trim())
-            && embedded_bytes(known).is_some()
+            && !embedded_faces(known).is_empty()
             && !out.contains(&known)
         {
             out.push(known);
@@ -94,10 +103,10 @@ pub fn register_for(cx: &gpui_kit::App, settings: &relay_core::AppSettings) {
         if registered.contains(&family) {
             continue;
         }
-        if let Some(bytes) = embedded_bytes(family) {
-            fonts.push(Cow::Borrowed(bytes));
-            added.push(family);
+        for bytes in embedded_faces(family) {
+            fonts.push(Cow::Borrowed(*bytes));
         }
+        added.push(family);
     }
     if fonts.is_empty() {
         return;
@@ -127,39 +136,42 @@ mod tests {
     use super::*;
 
     #[test]
-    fn defaults_need_only_the_fallback() {
+    fn defaults_need_only_the_brand_families() {
         assert_eq!(
-            needed_families("Fira Sans", "DejaVu Sans Mono"),
-            vec!["Fira Sans"]
+            needed_families("Inter", "JetBrains Mono"),
+            vec!["Inter", "Source Serif 4", "JetBrains Mono"]
         );
     }
 
     #[test]
     fn selected_embedded_fonts_are_added() {
         assert_eq!(
-            needed_families("Fira Sans", "JetBrains Mono"),
-            vec!["Fira Sans", "JetBrains Mono"]
-        );
-        assert_eq!(
-            needed_families("Inter", "IBM Plex Mono"),
-            vec!["Fira Sans", "IBM Plex Mono"]
+            needed_families("Fira Sans", "IBM Plex Mono"),
+            vec![
+                "Inter",
+                "Source Serif 4",
+                "JetBrains Mono",
+                "Fira Sans",
+                "IBM Plex Mono"
+            ]
         );
     }
 
     #[test]
     fn unknown_families_register_nothing_extra() {
-        assert_eq!(needed_families("Comic Sans", "Courier"), vec!["Fira Sans"]);
+        assert_eq!(needed_families("Comic Sans", "Courier"), BRAND_FAMILIES);
     }
 
     #[test]
-    fn every_embedded_family_is_selectable() {
+    fn every_embedded_family_is_selectable_or_brand() {
         for family in [
+            "Inter",
             "Fira Sans",
             "JetBrains Mono",
             "Source Code Pro",
             "IBM Plex Mono",
         ] {
-            assert!(embedded_bytes(family).is_some());
+            assert!(!embedded_faces(family).is_empty());
             assert!(
                 UI_FONTS
                     .iter()
@@ -167,6 +179,7 @@ mod tests {
                     .any(|font| font.family == family)
             );
         }
+        assert_eq!(embedded_faces("Source Serif 4").len(), 2);
     }
 
     /// Covers the patched GPUI text system (third_party/README.md): fonts added

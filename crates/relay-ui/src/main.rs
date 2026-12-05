@@ -6,6 +6,7 @@
 
 mod app;
 mod autostart;
+mod brand;
 mod bundled;
 mod chat;
 mod close;
@@ -15,6 +16,7 @@ mod image_cache;
 mod keys;
 mod launch;
 mod lifecycle;
+mod markdown;
 mod mcp;
 mod models;
 mod notify;
@@ -27,6 +29,7 @@ mod startup;
 mod streaming;
 mod terminal;
 mod theme;
+mod tokens;
 mod tray;
 mod vault;
 mod welcome;

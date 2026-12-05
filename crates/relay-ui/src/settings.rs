@@ -1823,7 +1823,13 @@ fn textarea(
 fn section(title: &'static str, description: &'static str, theme: &Theme) -> impl IntoElement {
     v_flex()
         .gap_1()
-        .child(div().text_lg().font_semibold().child(title))
+        .child(
+            div()
+                .font_family(crate::tokens::SERIF_FAMILY)
+                .text_size(crate::tokens::TEXT_TITLE)
+                .font_semibold()
+                .child(title),
+        )
         .when(!description.is_empty(), |this| {
             this.child(
                 div()
@@ -1841,6 +1847,7 @@ fn card(theme: &Theme) -> gpui_kit::Div {
         .rounded(theme.radius_lg)
         .border_1()
         .border_color(theme.border)
+        .bg(crate::tokens::surface(theme))
         .p_4()
 }
 
