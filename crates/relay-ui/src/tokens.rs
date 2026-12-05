@@ -66,11 +66,10 @@ fn with_alpha(mut color: Hsla, alpha: f32) -> Hsla {
 /// Relay's signature accent. The single swappable brand token: change
 /// [`Accent::DEFAULT`] (or wire a picker to the other presets) and the whole
 /// app follows.
-// The alternates are named presets kept for the final-accent decision; no UI
-// selects them yet.
-#[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Accent {
+    /// Warm ink on paper, warm off-white on charcoal: no signature color.
+    Neutral,
     Teal,
     Indigo,
     Moss,
@@ -79,11 +78,12 @@ pub enum Accent {
 
 impl Accent {
     /// The accent Relay ships with.
-    pub const DEFAULT: Self = Self::Teal;
+    pub const DEFAULT: Self = Self::Neutral;
 
     /// The accent color for a mode, tuned for contrast on that mode's paper.
     pub fn color(self, dark: bool) -> Hsla {
         let (light, night) = match self {
+            Self::Neutral => (0x2B2824, 0xE6E1D8),
             Self::Teal => (0x1F6F6B, 0x52B5AE),
             Self::Indigo => (0x3D4BA0, 0xA3AEF2),
             Self::Moss => (0x5B7A3A, 0xA2C877),
@@ -95,7 +95,9 @@ impl Accent {
     /// Text on a solid accent fill. Saffron and the dark accents are light
     /// enough to need dark text.
     pub fn on_color(self, dark: bool) -> Hsla {
-        if dark || self == Self::Saffron {
+        if self == Self::Neutral {
+            hex(if dark { 0x1A1917 } else { 0xFFFEFC })
+        } else if dark || self == Self::Saffron {
             hex(0x14201F)
         } else {
             hex(0xFFFFFF)
@@ -143,10 +145,10 @@ impl RelayPalette {
                 text_muted: hex(0x9A948A),
                 accent: accent.color(true),
                 on_accent: accent.on_color(true),
-                success: hex(0x86C197),
-                warning: hex(0xE2B458),
-                danger: hex(0xE5826F),
-                info: hex(0x86AEDB),
+                success: hex(0x8DB297),
+                warning: hex(0xCBAA6E),
+                danger: hex(0xCF8A7C),
+                info: hex(0x92A9C4),
             }
         } else {
             Self {
@@ -161,17 +163,50 @@ impl RelayPalette {
                 text_muted: hex(0x6B665E),
                 accent: accent.color(false),
                 on_accent: accent.on_color(false),
-                success: hex(0x3E7B50),
-                warning: hex(0xA86A12),
-                danger: hex(0xB23B2B),
-                info: hex(0x35669E),
+                success: hex(0x4A7054),
+                warning: hex(0x94662A),
+                danger: hex(0xA24A3C),
+                info: hex(0x3F6285),
             }
         }
     }
 
-    /// Soft accent wash for selected rows and highlights.
+    /// Whether the accent is (nearly) colorless, as the default ink/off-white.
+    pub fn accent_is_neutral(&self) -> bool {
+        // HSL chroma: saturation scaled by how far lightness is from the ends.
+        self.accent.s * (1.0 - (2.0 * self.accent.l - 1.0).abs()) < 0.1
+    }
+
+    /// Soft accent wash for selected rows and highlights. A neutral accent
+    /// gets a gentler warm-gray wash so selections do not turn heavy.
     pub fn accent_soft(&self) -> Hsla {
-        with_alpha(self.accent, if self.dark { 0.20 } else { 0.12 })
+        let alpha = match (self.accent_is_neutral(), self.dark) {
+            (true, true) => 0.10,
+            (true, false) => 0.07,
+            (false, true) => 0.20,
+            (false, false) => 0.12,
+        };
+        with_alpha(self.accent, alpha)
+    }
+
+    /// Link color: the accent, or info blue when the accent is neutral (ink
+    /// links would be indistinguishable from body text).
+    pub fn link(&self) -> Hsla {
+        if self.accent_is_neutral() {
+            self.info
+        } else {
+            self.accent
+        }
+    }
+
+    /// Faint success wash: added diff lines, finished steps.
+    pub fn success_soft(&self) -> Hsla {
+        with_alpha(self.success, if self.dark { 0.09 } else { 0.07 })
+    }
+
+    /// Faint danger wash: removed diff lines, failed output.
+    pub fn danger_soft(&self) -> Hsla {
+        with_alpha(self.danger, if self.dark { 0.09 } else { 0.06 })
     }
 
     /// Hover fill for rows and ghost buttons.
@@ -197,6 +232,15 @@ pub fn apply_palette(theme: &mut Theme) {
     let dark = p.dark;
     // `mix_oklab`'s factor weights the receiver, so the base color gets 1 - t.
     let toward_text = |c: Hsla, t: f32| c.mix_oklab(p.text, 1.0 - t);
+    // Hover and active shades of the accent: toward the text color, except a
+    // neutral accent already is the text color, so it moves toward the paper.
+    let accent_shade = |t: f32| {
+        if p.accent_is_neutral() {
+            p.accent.mix_oklab(p.background, 1.0 - t)
+        } else {
+            toward_text(p.accent, t)
+        }
+    };
     let c = &mut theme.colors;
 
     c.background = p.background;
@@ -221,16 +265,16 @@ pub fn apply_palette(theme: &mut Theme) {
     c.group_box_foreground = p.text;
 
     c.primary = p.accent;
-    c.primary_hover = toward_text(p.accent, 0.12);
-    c.primary_active = toward_text(p.accent, 0.22);
+    c.primary_hover = accent_shade(0.14);
+    c.primary_active = accent_shade(0.26);
     c.primary_foreground = p.on_accent;
     c.button_primary = p.accent;
     c.button_primary_hover = c.primary_hover;
     c.button_primary_active = c.primary_active;
     c.button_primary_foreground = p.on_accent;
-    c.link = p.accent;
-    c.link_hover = toward_text(p.accent, 0.15);
-    c.link_active = toward_text(p.accent, 0.25);
+    c.link = p.link();
+    c.link_hover = toward_text(p.link(), 0.15);
+    c.link_active = toward_text(p.link(), 0.25);
     c.progress_bar = p.accent;
     c.slider_bar = p.accent;
     c.slider_thumb = p.accent;
@@ -330,12 +374,12 @@ fn hex_alpha_transparent() -> Hsla {
 fn highlight_theme(p: &RelayPalette) -> gpui_kit::component::highlighter::HighlightTheme {
     let (keyword, string, function, number, comment, type_, property, tag, punct) = if p.dark {
         (
-            "#C79BD1", "#A8CB84", "#7CCBC4", "#E5A96F", "#8A8478", "#E3BC7C", "#92B3E2", "#E88F7C",
+            "#B59DBE", "#A3B98B", "#8DB5AE", "#CCA173", "#8A8478", "#CDB382", "#93A9C7", "#CD8F82",
             "#A9A398",
         )
     } else {
         (
-            "#8A4B80", "#4A7A38", "#1F6F6B", "#B05F1B", "#948D81", "#8A5A1A", "#3A5E91", "#A4402E",
+            "#7D4F75", "#52703F", "#2F6A66", "#9A6024", "#7E766A", "#83602A", "#465F85", "#93473A",
             "#6B665E",
         )
     };
@@ -409,9 +453,24 @@ mod tests {
     }
 
     #[test]
-    fn default_accent_is_the_mockup_teal() {
-        assert_eq!(Accent::DEFAULT.color(false), hex(0x1F6F6B));
-        assert_eq!(Accent::DEFAULT.color(true), hex(0x52B5AE));
+    fn default_accent_is_neutral_ink_and_off_white() {
+        assert_eq!(Accent::DEFAULT, Accent::Neutral);
+        assert_eq!(Accent::DEFAULT.color(false), hex(0x2B2824));
+        assert_eq!(Accent::DEFAULT.color(true), hex(0xE6E1D8));
+        assert!(RelayPalette::new(false, Accent::DEFAULT).accent_is_neutral());
+        assert!(RelayPalette::new(true, Accent::DEFAULT).accent_is_neutral());
+        assert!(!RelayPalette::new(false, Accent::Teal).accent_is_neutral());
+    }
+
+    #[test]
+    fn neutral_accent_text_contrasts_and_links_stay_blue() {
+        for dark in [false, true] {
+            let p = RelayPalette::new(dark, Accent::DEFAULT);
+            assert!((p.accent.l - p.on_accent.l).abs() > 0.6);
+            assert_eq!(p.link(), p.info);
+        }
+        let teal = RelayPalette::new(false, Accent::Teal);
+        assert_eq!(teal.link(), teal.accent);
     }
 
     #[test]

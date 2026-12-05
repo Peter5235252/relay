@@ -133,8 +133,6 @@ impl RelayApp {
         let theme = cx.theme().clone();
         let title = self.conversation_title.clone();
         let streaming = self.is_streaming();
-        let model_select = self.chat.model_select.clone();
-        let reasoning_select = self.chat.reasoning_select.clone();
         let composer = self.chat.composer.clone();
         let can_send =
             !composer.read(cx).value().trim().is_empty() || !self.pending_attachments.is_empty();
@@ -199,22 +197,6 @@ impl RelayApp {
                             .min_w_0()
                             .items_center()
                             .gap_2()
-                            .child(
-                                // Fixed at a comfortable width, but it may
-                                // shrink on a very narrow window.
-                                div()
-                                    .w(px(244.))
-                                    .min_w(px(140.))
-                                    .child(Select::new(&model_select).w_full()),
-                            )
-                            .when_some(reasoning_select, |this, select| {
-                                this.child(
-                                    div()
-                                        .w(px(124.))
-                                        .flex_shrink_0()
-                                        .child(Select::new(&select).w_full()),
-                                )
-                            })
                             .child(
                                 Button::new("copy-conversation")
                                     .ghost()
@@ -898,7 +880,7 @@ impl RelayApp {
                                     state
                                 }
                             };
-                            let view = TextView::new(&state);
+                            let view = TextView::new(&state).code_block_actions(code_block_actions);
                             block = block.child(
                                 div()
                                     .min_h(px(24.))
@@ -906,101 +888,13 @@ impl RelayApp {
                             );
                         }
                         Segment::Tools(indices) => {
-                            let mut tools_col = v_flex().gap_2();
-                            for index in indices {
-                                let ContentBlock::ToolUse {
-                                    id,
-                                    name,
-                                    arguments: args,
-                                } = &message.blocks[index]
-                                else {
-                                    continue;
-                                };
-                                let result = tool_results.get(id);
-                                let running = result.is_none();
-                                let arg_summary = tool_arg_summary(name, args);
-                                let failed = result.is_some_and(|(_, is_error)| *is_error);
-                                let out_text =
-                                    result.map(|(output, _)| output.clone()).unwrap_or_default();
-                                let short_out = truncate_preview(&out_text, 600);
-                                tools_col = tools_col.child(
-                                    div()
-                                        .w_full()
-                                        .rounded(theme.radius)
-                                        .border_1()
-                                        .border_color(if running {
-                                            theme.primary
-                                        } else {
-                                            theme.border
-                                        })
-                                        .bg(crate::tokens::surface(&theme))
-                                        .px_3()
-                                        .py_2()
-                                        .child(
-                                            v_flex()
-                                                .gap_1()
-                                                .child(
-                                                    h_flex()
-                                                        .gap_2()
-                                                        .items_center()
-                                                        .child(
-                                                            Icon::new(IconName::Terminal)
-                                                                .small()
-                                                                .text_color(theme.muted_foreground),
-                                                        )
-                                                        .child(
-                                                            div().text_xs().font_semibold().child(
-                                                                SharedString::from(name.clone()),
-                                                            ),
-                                                        )
-                                                        .when(running, |this| {
-                                                            this.child(Spinner::new().xsmall())
-                                                        })
-                                                        .when(!running, |this| {
-                                                            this.child(if failed {
-                                                                Icon::new(IconName::CircleAlert)
-                                                                    .small()
-                                                                    .text_color(theme.danger)
-                                                            } else {
-                                                                Icon::new(IconName::CircleCheck)
-                                                                    .small()
-                                                                    .text_color(theme.success)
-                                                            })
-                                                        })
-                                                        .when(!arg_summary.is_empty(), |this| {
-                                                            this.child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(
-                                                                        theme.muted_foreground,
-                                                                    )
-                                                                    .text_ellipsis()
-                                                                    .child(SharedString::from(
-                                                                        arg_summary,
-                                                                    )),
-                                                            )
-                                                        }),
-                                                )
-                                                .when(!short_out.is_empty(), |this| {
-                                                    this.child(
-                                                        div()
-                                                            .mt_1()
-                                                            .rounded(crate::tokens::RADIUS_XS)
-                                                            .bg(theme.muted)
-                                                            .px_2()
-                                                            .py_1()
-                                                            .text_xs()
-                                                            .font_family(
-                                                                theme.mono_font_family.clone(),
-                                                            )
-                                                            .whitespace_normal()
-                                                            .child(SharedString::from(short_out)),
-                                                    )
-                                                }),
-                                        ),
-                                );
-                            }
-                            block = block.child(tools_col);
+                            block = block.child(self.render_run(
+                                message,
+                                &indices,
+                                &tool_results,
+                                streaming,
+                                cx,
+                            ));
                         }
                     }
                 }
@@ -1118,16 +1012,18 @@ impl RelayApp {
         };
         let mode_label = mode.label();
         let approval_select = self.chat.approval_select.clone();
+        let model_select = self.chat.model_select.clone();
+        let reasoning_select = self.chat.reasoning_select.clone();
 
         let memory_notice = self.memory_notice.clone();
-        let pending = self.pending_approval.as_ref().map(|req| {
-            (
-                req.call.name.clone(),
-                tool_arg_summary(&req.call.name, &req.call.arguments),
-                req.preview.clone(),
-                req.agent.clone(),
-            )
-        });
+        // The card sits in the transcript, at its tool call, when that call is
+        // visible there; otherwise (a sub-agent's call) it sits above the composer.
+        let approval_card = if self.approval_is_inline() {
+            None
+        } else {
+            self.render_approval_card(true, cx)
+                .map(|card| div().w_full().pb_2().child(card))
+        };
 
         v_flex()
             .flex_none()
@@ -1244,97 +1140,7 @@ impl RelayApp {
                                 ),
                         )
                     })
-                    .when_some(pending, |this, (name, arg, preview, agent)| {
-                        let detail = if arg.is_empty() { name.clone() } else { format!("{name}: {arg}") };
-                        this.child(
-                            div()
-                                .rounded(theme.radius_lg)
-                                .border_1()
-                                .border_color(theme.warning)
-                                .bg(crate::tokens::surface(&theme))
-                                .p_3()
-                                .child(
-                                    v_flex()
-                                        .gap_2()
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .child(Icon::new(IconName::TriangleAlert).text_color(theme.warning))
-                                                .child(div().text_sm().font_semibold().child("Tool approval required"))
-                                                .when_some(agent, |this, agent| {
-                                                    this.child(
-                                                        div()
-                                                            .text_xs()
-                                                            .font_semibold()
-                                                            .text_color(theme.warning)
-                                                            .child(SharedString::from(agent)),
-                                                    )
-                                                })
-                                                .child(div().text_xs().text_color(theme.muted_foreground).child(SharedString::from(detail))),
-                                        )
-                                        .when_some(preview, |this, preview| {
-                                            // Colored unified diff in a height-capped,
-                                            // scrollable monospace block.
-                                            let add = theme.success;
-                                            let del = theme.danger;
-                                            let fg = theme.foreground;
-                                            let muted = theme.muted_foreground;
-                                            this.child(
-                                                div()
-                                                    .id("approval-preview")
-                                                    .max_h(px(220.))
-                                                    .overflow_y_scroll()
-                                                    .rounded(theme.radius)
-                                                    .border_1()
-                                                    .border_color(theme.border)
-                                                    .bg(theme.muted)
-                                                    .px_2()
-                                                    .py_1()
-                                                    .text_xs()
-                                                    .font_family(theme.mono_font_family.clone())
-                                                    .children(preview.lines().map(|line| {
-                                                        let color = if line.starts_with("+++") || line.starts_with("---") {
-                                                            muted
-                                                        } else if line.starts_with('+') {
-                                                            add
-                                                        } else if line.starts_with('-') {
-                                                            del
-                                                        } else {
-                                                            fg
-                                                        };
-                                                        div()
-                                                            .whitespace_nowrap()
-                                                            .text_color(color)
-                                                            .child(SharedString::from(line.to_owned()))
-                                                    })),
-                                            )
-                                        })
-                                        .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .child(
-                                                    Button::new("approve-tool")
-                                                        .primary()
-                                                        .small()
-                                                        .label("Allow")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.respond_tool_approval(true, cx);
-                                                        })),
-                                                )
-                                                .child(
-                                                    Button::new("deny-tool")
-                                                        .danger()
-                                                        .small()
-                                                        .label("Deny")
-                                                        .on_click(cx.listener(|this, _, _, cx| {
-                                                            this.respond_tool_approval(false, cx);
-                                                        })),
-                                                ),
-                                        ),
-                                ),
-                        )
-                    })
+                    .children(approval_card)
                     .child(
                         v_flex()
                             .id("composer-box")
@@ -1530,94 +1336,29 @@ impl RelayApp {
                                             }
                                         },
                                     ))
-                                    .child(
-                                            h_flex()
-                                                .gap_2()
-                                                .items_center()
-                                                .px_1()
-                                                .child({
-
-                                                let mut btn = Button::new("mode-toggle")
-                                                    .small()
-                                                    .label(SharedString::from(format!(
-                                                        "{mode_label} · Ctrl+Tab"
-                                                    )))
-                                                    .tooltip(if mode == AgentMode::Plan {
-                                                        "Plan: read-only tools only"
-                                                    } else {
-                                                        "Build: can run tools with approval"
-                                                    })
-                                                    .on_click(cx.listener(
-                                                        |this, _, window, cx| {
-                                                            this.toggle_agent_mode(window, cx);
-                                                        },
-                                                    ));
-                                                btn = if mode == AgentMode::Plan {
-                                                    btn.ghost()
-                                                } else {
-                                                    btn.outline()
-                                                };
-                                                btn
-                                            })
-                                            .child(
-                                                div()
-                                                    .w(px(220.))
-                                                    .flex_shrink_0()
-                                                    .child(Select::new(&approval_select).w_full()),
-                                            )
-                                            .child({
-                                                let home = relay_core::platform::home_dir();
-                                                let label = crate::workspace_folder::display_path(
-                                                    &self.workspace_folder,
-                                                    home.as_deref(),
-                                                );
-                                                let full = self.workspace_folder.display().to_string();
-                                                Button::new("workspace-folder")
-                                                    .ghost()
-                                                    .small()
-                                                    .icon(Icon::new(IconName::Folder))
-                                                    .label(SharedString::from(label))
-                                                    .tooltip(if streaming {
-                                                        SharedString::from(format!(
-                                                            "Workspace folder: {full} (locked while answering)"
-                                                        ))
-                                                    } else {
-                                                        SharedString::from(format!(
-                                                            "Workspace folder: {full}. Click to change."
-                                                        ))
-                                                    })
-                                                    .disabled(streaming)
-                                                    .on_click(cx.listener(|this, _, window, cx| {
-                                                        this.open_workspace_picker(window, cx);
-                                                    }))
-                                            })
-                                            .when(
-                                                mode == AgentMode::Build
-                                                    && approval == ToolApproval::All,
-                                                |this| {
-                                                    this.child(
-                                                        h_flex()
-                                                            .gap_1()
-                                                            .items_center()
+                                    .when(
+                                        mode == AgentMode::Build && approval == ToolApproval::All,
+                                        |this| {
+                                            this.child(
+                                                h_flex()
+                                                    .gap_1()
+                                                    .items_center()
+                                                    .px_1()
+                                                    .child(
+                                                        Icon::new(IconName::TriangleAlert)
+                                                            .xsmall()
+                                                            .text_color(theme.danger),
+                                                    )
+                                                    .child(
+                                                        div()
                                                             .flex_1()
                                                             .min_w_0()
-                                                            .child(
-                                                                Icon::new(
-                                                                    IconName::TriangleAlert,
-                                                                )
-                                                                .xsmall()
-                                                                .text_color(theme.danger),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(theme.danger)
-                                                                    .text_ellipsis()
-                                                                    .child("Auto-approve all: destructive commands may run without approval (prompt injection risk)."),
-                                                            ),
-                                                    )
-                                                },
-                                            ),
+                                                            .text_xs()
+                                                            .text_color(theme.danger)
+                                                            .child("Auto-approve all: destructive commands may run without approval (prompt injection risk)."),
+                                                    ),
+                                            )
+                                        },
                                     )
                                     .when(!self.pending_attachments.is_empty(), |this| {
                                         let staged: Vec<(usize, relay_engine::turn::attachments::Attachment)> = self
@@ -1700,10 +1441,107 @@ impl RelayApp {
                                     })
                                     .child(Textarea::new(composer).appearance(false).bordered(false))
                                     .child(
+                                        // Toolbar: mode, approvals and folder on the left;
+                                        // model, effort and the action cluster on the right.
+                                        // Groups wrap onto a second line on narrow windows.
                                         h_flex()
-                                            .justify_end()
+                                            .w_full()
+                                            .flex_wrap()
+                                            .justify_between()
                                             .items_center()
+                                            .gap_x_2()
+                                            .gap_y_1()
                                             .child(
+                                                h_flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child({
+
+                                                let mut btn = Button::new("mode-toggle")
+                                                    .small()
+                                                    .label(SharedString::from(format!(
+                                                        "{mode_label} · Ctrl+Tab"
+                                                    )))
+                                                    .tooltip(if mode == AgentMode::Plan {
+                                                        "Plan: read-only tools only"
+                                                    } else {
+                                                        "Build: can run tools with approval"
+                                                    })
+                                                    .on_click(cx.listener(
+                                                        |this, _, window, cx| {
+                                                            this.toggle_agent_mode(window, cx);
+                                                        },
+                                                    ));
+                                                btn = if mode == AgentMode::Plan {
+                                                    btn.ghost()
+                                                } else {
+                                                    btn.outline()
+                                                };
+                                                btn
+                                            })
+                                                    .child(
+                                                div()
+                                                    .w(px(200.))
+                                                    .flex_shrink_0()
+                                                    .child(Select::new(&approval_select).appearance(false).w_full()),
+                                            )
+                                                    .child({
+                                                let home = relay_core::platform::home_dir();
+                                                let label = crate::workspace_folder::display_path(
+                                                    &self.workspace_folder,
+                                                    home.as_deref(),
+                                                );
+                                                let full = self.workspace_folder.display().to_string();
+                                                Button::new("workspace-folder")
+                                                    .ghost()
+                                                    .small()
+                                                    .icon(Icon::new(IconName::Folder))
+                                                    .label(SharedString::from(label))
+                                                    .tooltip(if streaming {
+                                                        SharedString::from(format!(
+                                                            "Workspace folder: {full} (locked while answering)"
+                                                        ))
+                                                    } else {
+                                                        SharedString::from(format!(
+                                                            "Workspace folder: {full}. Click to change."
+                                                        ))
+                                                    })
+                                                    .disabled(streaming)
+                                                    .on_click(cx.listener(|this, _, window, cx| {
+                                                        this.open_workspace_picker(window, cx);
+                                                    }))
+                                            })
+                                            )
+                                            .child(
+                                                h_flex()
+                                                    .flex_wrap()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .child(
+                                                        div()
+                                                            .w(px(176.))
+                                                            .flex_shrink_0()
+                                                            .child(
+                                                                Select::new(&model_select)
+                                                                    .appearance(false)
+                                                                    .menu_width(px(300.))
+                                                                    .w_full(),
+                                                            ),
+                                                    )
+                                                    .when_some(reasoning_select, |this, select| {
+                                                        this.child(
+                                                            div()
+                                                                .w(px(100.))
+                                                                .flex_shrink_0()
+                                                                .child(
+                                                                    Select::new(&select)
+                                                                        .appearance(false)
+                                                                        .w_full(),
+                                                                ),
+                                                        )
+                                                    })
+                                                    .child(
                                                 h_flex()
                                                     .gap_0p5()
                                                     .items_center()
@@ -1768,6 +1606,7 @@ impl RelayApp {
                                                             ))
                                                             .into_any_element()
                                                     }),
+                                            ),
                                             ),
                                     ),
                             ),
@@ -1938,45 +1777,34 @@ fn suggestion(
         .into_any_element()
 }
 
-fn tool_arg_summary(name: &str, args: &serde_json::Value) -> String {
-    match name {
-        "run_command" => args
-            .get("command")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned(),
-        "grep" | "glob" => args
-            .get("pattern")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned(),
-        "read_file" | "list_dir" | "write_file" | "edit_file" => args
-            .get("path")
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .trim()
-            .to_owned(),
-        _ => {
-            let s = args.to_string();
-            if s == "{}" || s == "null" {
-                String::new()
-            } else {
-                truncate_preview(&s, 80)
-            }
-        }
-    }
-}
-
-fn truncate_preview(s: &str, max: usize) -> String {
-    let s = s.trim();
-    if s.chars().count() <= max {
-        return s.to_owned();
-    }
-    let mut out: String = s.chars().take(max).collect();
-    out.push('…');
-    out
+/// The corner of a fenced code block: its language, then a copy button.
+fn code_block_actions(
+    block: &gpui_kit::base::text::CodeBlock,
+    _window: &mut Window,
+    cx: &mut gpui_kit::App,
+) -> AnyElement {
+    let p = crate::tokens::palette(cx);
+    let code = block.code().to_string();
+    h_flex()
+        .gap_1()
+        .items_center()
+        .opacity(0.65)
+        .when_some(
+            block.lang().filter(|lang| !lang.is_empty()),
+            |this, lang| this.child(div().text_xs().text_color(p.text_muted).child(lang)),
+        )
+        .child(
+            Button::new("copy-code")
+                .ghost()
+                .xsmall()
+                .icon(Icon::new(IconName::Copy))
+                .tooltip("Copy code")
+                .on_click(move |_, window, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(code.clone()));
+                    window.push_notification("Copied to clipboard", cx);
+                }),
+        )
+        .into_any_element()
 }
 
 fn format_cost(cost: f64) -> String {

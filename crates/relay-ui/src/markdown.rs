@@ -19,7 +19,9 @@ fn style(cx: &App) -> TextViewStyle {
     let mut code_block = StyleRefinement::default()
         .bg(p.surface)
         .border_color(p.border)
-        .rounded(RADIUS_MD);
+        .rounded(RADIUS_MD)
+        // Room for the language label and copy button in the top corner.
+        .pt(px(34.));
     code_block.corner_radii.top_left = Some(RADIUS_MD.into());
     code_block.corner_radii.top_right = Some(RADIUS_MD.into());
     code_block.corner_radii.bottom_left = Some(RADIUS_MD.into());
@@ -41,7 +43,7 @@ fn style(cx: &App) -> TextViewStyle {
     TextViewStyle::default()
         .with_foreground(p.text)
         .with_muted_foreground(p.text_muted)
-        .with_link(p.accent)
+        .with_link(p.link())
         .with_selection(theme.selection)
         .with_code_background(p.surface)
         .with_border(p.border)

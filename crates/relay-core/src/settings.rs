@@ -134,7 +134,7 @@ use crate::tool::{AgentMode, McpServerConfig, ToolApproval};
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ColorPreset {
-    /// Use the default Relay/kit theme accents.
+    /// Relay's neutral warm ink (light) / off-white (dark) accent.
     #[default]
     Default,
     /// Blue accents.
@@ -149,11 +149,19 @@ pub enum ColorPreset {
     Violet,
     /// Neutral graphite accents.
     Graphite,
+    /// Relay's original teal accent.
+    RelayTeal,
+    /// Indigo accents.
+    Indigo,
+    /// Moss green accents.
+    Moss,
+    /// Saffron accents.
+    Saffron,
 }
 
 impl ColorPreset {
     /// All presets in display order.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 11] = [
         Self::Default,
         Self::Ocean,
         Self::Forest,
@@ -161,6 +169,10 @@ impl ColorPreset {
         Self::Amber,
         Self::Violet,
         Self::Graphite,
+        Self::RelayTeal,
+        Self::Indigo,
+        Self::Moss,
+        Self::Saffron,
     ];
 
     /// Stable id for persistence and lookups.
@@ -173,6 +185,10 @@ impl ColorPreset {
             Self::Amber => "amber",
             Self::Violet => "violet",
             Self::Graphite => "graphite",
+            Self::RelayTeal => "relay_teal",
+            Self::Indigo => "indigo",
+            Self::Moss => "moss",
+            Self::Saffron => "saffron",
         }
     }
 
@@ -186,6 +202,10 @@ impl ColorPreset {
             Self::Amber => "Amber",
             Self::Violet => "Violet",
             Self::Graphite => "Graphite",
+            Self::RelayTeal => "Relay teal",
+            Self::Indigo => "Indigo",
+            Self::Moss => "Moss",
+            Self::Saffron => "Saffron",
         }
     }
 }
@@ -203,6 +223,10 @@ impl std::str::FromStr for ColorPreset {
             "amber" | "orange" => Self::Amber,
             "violet" | "purple" => Self::Violet,
             "graphite" | "slate" | "neutral" => Self::Graphite,
+            "relay teal" | "relay_teal" | "relay-teal" => Self::RelayTeal,
+            "indigo" => Self::Indigo,
+            "moss" => Self::Moss,
+            "saffron" => Self::Saffron,
             _ => Self::Default,
         })
     }
@@ -457,6 +481,32 @@ impl ProviderKeys {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn color_presets_keep_legacy_names_and_round_trip() {
+        use std::str::FromStr as _;
+        for (id, preset) in [
+            ("default", ColorPreset::Default),
+            ("ocean", ColorPreset::Ocean),
+            ("forest", ColorPreset::Forest),
+            ("graphite", ColorPreset::Graphite),
+        ] {
+            let parsed: ColorPreset =
+                serde_json::from_str(&format!("\"{id}\"")).unwrap_or_default();
+            assert_eq!(parsed, preset);
+        }
+        let mut ids = std::collections::HashSet::new();
+        for preset in ColorPreset::ALL {
+            assert!(ids.insert(preset.id()));
+            assert_eq!(
+                serde_json::to_string(&preset).ok(),
+                Some(format!("\"{}\"", preset.id()))
+            );
+            assert_eq!(ColorPreset::from_str(preset.label()), Ok(preset));
+        }
+        // "teal" stays an alias of Forest; the original teal is "Relay teal".
+        assert_eq!(ColorPreset::from_str("teal"), Ok(ColorPreset::Forest));
+    }
+
     use super::*;
 
     fn load(json: &str) -> AppSettings {

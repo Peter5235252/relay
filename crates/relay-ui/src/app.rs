@@ -91,6 +91,9 @@ pub struct ChatState {
     pub(crate) thinking_states: HashMap<String, Entity<TextViewState>>,
     /// Reasoning blocks (by block key) that are expanded.
     pub(crate) expanded: HashSet<String>,
+    /// Edit diffs rebuilt from finished tool calls, keyed
+    /// `<message id>#diff-<call id>`; `None` is a call with no diff.
+    pub(crate) diffs: HashMap<String, Option<Arc<crate::diff::Diff>>>,
     /// Virtualized transcript: one list item per message.
     pub(crate) transcript: ListState,
     pub(crate) presets: Vec<PersonalityPreset>,
@@ -113,6 +116,7 @@ impl ChatState {
             gpui_kit::ImageSource::Image(image).remove_asset(cx);
         }
         self.expanded.clear();
+        self.diffs.clear();
     }
 
     /// Point the transcript at a conversation of `len` messages, scrolled to
@@ -129,6 +133,7 @@ impl ChatState {
         self.thinking_states
             .retain(|key, _| !key.starts_with(&prefix));
         self.expanded.retain(|key| !key.starts_with(&prefix));
+        self.diffs.retain(|key, _| !key.starts_with(&prefix));
     }
 }
 
@@ -353,6 +358,7 @@ impl RelayApp {
                 image_cache: BoundedCache::new(IMAGE_CACHE_BYTES),
                 thinking_states: HashMap::new(),
                 expanded: HashSet::new(),
+                diffs: HashMap::new(),
                 transcript: ListState::new(0, ListAlignment::Top, px(300.)),
                 presets,
                 terminal_open: false,

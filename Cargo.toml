@@ -30,7 +30,7 @@ relay-daemon = { path = "crates/relay-daemon" }
 
 # The GPUI Kit release pins its matching GPUI snapshot. Keep this exact: mixing
 # snapshots breaks the pre-1.0 GPUI API.
-gpui-kit = "=0.9.1"
+gpui-kit = { version = "=0.9.1", features = ["syntect"] }
 
 base64 = "0.22"
 bytes = "1"
