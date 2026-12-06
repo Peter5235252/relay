@@ -20,7 +20,7 @@ use gpui_kit::{
     Styled as _, Window, div, list, px,
 };
 use relay_core::{AgentMode, ChatMessage, ContentBlock, Role, ToolApproval, format_tokens_exact};
-use relay_engine::turn::context::{context_usage, session_tokens};
+use relay_engine::turn::context::context_usage;
 
 use crate::app::RelayApp;
 use crate::models;
@@ -345,7 +345,7 @@ impl RelayApp {
             .child(self.render_usage_footer(cx))
     }
 
-    /// Persistent bottom strip with the current context meter and session totals.
+    /// Persistent bottom strip with the current context meter.
     ///
     /// The context figure prefers provider-reported usage and falls back to a
     /// character-based estimate while a response is still in flight.
@@ -361,28 +361,29 @@ impl RelayApp {
             .usage_cache
             .get()
             .filter(|(key, ..)| *key == fingerprint);
-        let (meter, totals) = match cached {
-            Some((_, meter, totals)) => (meter, totals),
+        let meter = match cached {
+            Some((_, meter)) => meter,
             None => {
                 let meter = context_usage(self.messages.iter().map(|m| &**m), window);
-                let totals = session_tokens(self.messages.iter().map(|m| &**m));
-                self.usage_cache.set(Some((fingerprint, meter, totals)));
-                (meter, totals)
+                self.usage_cache.set(Some((fingerprint, meter)));
+                meter
             }
         };
         let used = meter.used;
         let percent = meter.percent;
-        let total_in = totals.input;
-        let total_out = totals.output;
-        let session_total = totals.total();
         let ratio = (percent / 100.0).clamp(0.0, 1.0);
         let percent_label = format!("{percent:.2}%");
+        // The fill carries the state: muted normally, warning as the context
+        // nears the compaction trigger, danger near the hard ceiling.
+        let trigger =
+            relay_core::effective_trigger(self.settings.compaction_trigger_tokens, window);
         let bar_color = if percent >= 90.0 {
             theme.danger
+        } else if used.saturating_mul(10) >= u64::from(trigger).saturating_mul(9) {
+            theme.warning
         } else {
-            theme.primary
+            theme.muted_foreground
         };
-        let has_usage = totals.has_reported();
 
         h_flex()
             .flex_none()
@@ -394,11 +395,6 @@ impl RelayApp {
             .border_color(theme.border)
             .text_xs()
             .text_color(theme.muted_foreground)
-            .child(div().size(px(6.)).rounded_full().bg(if percent >= 90.0 {
-                theme.danger
-            } else {
-                theme.success
-            }))
             .child(div().child(SharedString::from(format!(
                 "Context {} / {} tokens ({percent_label})",
                 format_tokens_exact(used),
@@ -419,17 +415,6 @@ impl RelayApp {
                             .rounded_full(),
                     ),
             )
-            .child(div().flex_1())
-            .child(div().child(SharedString::from(if has_usage {
-                format!(
-                    "Session {} tokens · {} in / {} out",
-                    format_tokens_exact(session_total),
-                    format_tokens_exact(total_in),
-                    format_tokens_exact(total_out)
-                )
-            } else {
-                format!("Session {} tokens", format_tokens_exact(session_total))
-            })))
     }
 
     fn render_welcome(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

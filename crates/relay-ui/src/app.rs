@@ -199,15 +199,10 @@ pub struct RelayApp {
     stream_render: Coalescer,
     stream_render_task: Option<Task<()>>,
     first_frame_traced: bool,
-    /// Last computed context meter and session totals, keyed by a fingerprint
+    /// Last computed context meter, keyed by a fingerprint
     /// of the transcript (see `chat::messages_fingerprint`).
-    pub(crate) usage_cache: std::cell::Cell<
-        Option<(
-            u64,
-            relay_engine::turn::context::ContextUsage,
-            relay_engine::turn::context::SessionTokens,
-        )>,
-    >,
+    pub(crate) usage_cache:
+        std::cell::Cell<Option<(u64, relay_engine::turn::context::ContextUsage)>>,
     /// A dismissible message shown above the composer.
     pub(crate) notice: Option<String>,
     /// The agent's latest memory change, shown above the composer with an Undo
